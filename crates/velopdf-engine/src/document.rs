@@ -426,10 +426,53 @@ impl Document {
         }
     }
 
+    /// Return a stream dictionary with indirect `/Filter` and `/DecodeParms` resolved.
+    pub fn resolve_stream_filter_dict(&self, dict: &Dict) -> Dict {
+        let mut resolved_dict = dict.clone();
+        if let Some(f) = dict.get("Filter") {
+            if f.as_ref().is_some() {
+                if let Ok(rf) = self.resolve(f) {
+                    resolved_dict.insert("Filter".to_string(), rf);
+                }
+            }
+        }
+        if let Some(dp) = dict.get("DecodeParms") {
+            if let Ok(rdp) = self.resolve(dp) {
+                let final_dp = match rdp {
+                    PdfObject::Array(arr) => PdfObject::Array(
+                        arr.into_iter()
+                            .map(|item| {
+                                if item.as_ref().is_some() {
+                                    self.resolve(&item).unwrap_or(item)
+                                } else {
+                                    item
+                                }
+                            })
+                            .collect(),
+                    ),
+                    other => other,
+                };
+                resolved_dict.insert("DecodeParms".to_string(), final_dp);
+            }
+        }
+        resolved_dict
+    }
+
     /// Decrypt and decode a PDF stream using its `/Filter` pipeline.
     pub fn decode_stream(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Result<Vec<u8>> {
         let raw = self.raw_stream_bytes(stm, obj_ref);
-        decode_stream_bytes(&raw, &stm.dict, &self.limits)
+        let needs_resolve = stm.dict.get("Filter").is_some_and(|o| o.as_ref().is_some())
+            || stm.dict.get("DecodeParms").is_some_and(|o| {
+                o.as_ref().is_some()
+                    || o.as_array()
+                        .is_some_and(|a| a.iter().any(|x| x.as_ref().is_some()))
+            });
+        if needs_resolve {
+            let rdict = self.resolve_stream_filter_dict(&stm.dict);
+            decode_stream_bytes(&raw, &rdict, &self.limits)
+        } else {
+            decode_stream_bytes(&raw, &stm.dict, &self.limits)
+        }
     }
 
     /// Iterative traversal of the `/Pages` tree (safe against cycles and extreme depth).

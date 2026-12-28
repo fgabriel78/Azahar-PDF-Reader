@@ -240,13 +240,12 @@ impl Shading {
                     let t2 = (-b - sqrt_d) / (2.0 * a);
                     let tmax = t1.max(t2);
                     let tmin = t1.min(t2);
-                    if r0 + tmax * dr >= 0.0 && (0.0..=1.0).contains(&tmax) {
+                    let valid = |s: f64| {
+                        r0 + s * dr >= 0.0 && (s >= 0.0 || extend[0]) && (s <= 1.0 || extend[1])
+                    };
+                    if valid(tmax) {
                         tmax
-                    } else if r0 + tmin * dr >= 0.0 && (0.0..=1.0).contains(&tmin) {
-                        tmin
-                    } else if r0 + tmax * dr >= 0.0 {
-                        tmax
-                    } else if r0 + tmin * dr >= 0.0 {
+                    } else if valid(tmin) {
                         tmin
                     } else {
                         return None;
@@ -775,7 +774,20 @@ pub fn parse_patch_mesh(
             c[2] = c2;
             c[3] = c3;
             if is_tensor {
-                p[4..16].copy_from_slice(&np[..12]);
+                // ISO 32000 §8.7.4.5.8: continuation patches provide the remaining 8 boundary
+                // points in Coons order followed by the 4 interior control points (p11, p12, p22, p21).
+                p[7] = np[0];
+                p[11] = np[1];
+                p[15] = np[2];
+                p[14] = np[3];
+                p[13] = np[4];
+                p[12] = np[5];
+                p[8] = np[6];
+                p[4] = np[7];
+                p[5] = np[8];
+                p[6] = np[9];
+                p[10] = np[10];
+                p[9] = np[11];
             } else {
                 let mut raw12 = [(0.0, 0.0); 16];
                 raw12[0..4].copy_from_slice(&p[0..4]);

@@ -127,6 +127,7 @@ const EXPERT_ENCODING: &[(u8, u16)] = &[
 #[derive(Debug, Clone, Default)]
 pub struct CffOrType1Font {
     pub glyphs_by_name: HashMap<String, Path>,
+    pub glyph_widths_by_name: HashMap<String, f64>,
     pub glyphs_by_cid: HashMap<u16, Path>,
     pub glyphs_by_gid: Vec<Path>,
     pub builtin_encoding: HashMap<u8, String>,
@@ -135,11 +136,35 @@ pub struct CffOrType1Font {
 }
 
 impl CffOrType1Font {
+    pub fn width(&self, name: Option<&str>, code: u16) -> Option<f64> {
+        if let Some(n) = name {
+            if let Some(&w) = self.glyph_widths_by_name.get(n) {
+                return Some(w);
+            }
+        }
+        if code < 256 {
+            if let Some(n) = self.builtin_encoding.get(&(code as u8)) {
+                if let Some(&w) = self.glyph_widths_by_name.get(n) {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+
     pub fn outline(&self, name: Option<&str>, code: u16, limits: &Limits) -> Option<Path> {
         let _ = limits;
         if let Some(n) = name {
             if let Some(p) = self.glyphs_by_name.get(n) {
                 return Some(p.clone());
+            }
+            if crate::font::glyph_name_to_char(n) == Some(' ') {
+                return Some(
+                    self.glyphs_by_name
+                        .get("space")
+                        .cloned()
+                        .unwrap_or_default(),
+                );
             }
         }
         if code < 256 {
@@ -149,7 +174,11 @@ impl CffOrType1Font {
                 }
             }
         }
-        self.glyphs_by_gid.get(code as usize).cloned()
+        if name.is_none() && self.builtin_encoding.is_empty() {
+            self.glyphs_by_gid.get(code as usize).cloned()
+        } else {
+            None
+        }
     }
 
     pub fn outline_cid(&self, cid: u16) -> Option<Path> {
@@ -317,6 +346,7 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
             in_flex: false,
             n_stems: 0,
             has_width: false,
+            glyph_width: None,
             ops: 0,
             seac: None,
             limits,
@@ -729,6 +759,7 @@ struct CharStringRunner<'a> {
     in_flex: bool,
     n_stems: usize,
     has_width: bool,
+    glyph_width: Option<f64>,
     ops: usize,
     seac: Option<SeacReq>,
     limits: &'a Limits,
@@ -771,7 +802,7 @@ impl<'a> CharStringRunner<'a> {
             y2 * self.scale,
             x3 * self.scale,
             y3 * self.scale,
-            0.008,
+            0.0015,
             self.limits,
         );
     }
@@ -1186,6 +1217,7 @@ impl<'a> CharStringRunner<'a> {
                             if self.stack.len() >= 4 {
                                 self.x = self.stack[0];
                                 self.y = self.stack[1];
+                                self.glyph_width = Some(self.stack[2]);
                             }
                             self.stack.clear();
                         }
@@ -1275,7 +1307,11 @@ impl<'a> CharStringRunner<'a> {
                 }
                 13 => {
                     // hsbw (sbx, wx)
-                    if !self.stack.is_empty() {
+                    if self.stack.len() >= 2 {
+                        self.x = self.stack[0];
+                        self.y = 0.0;
+                        self.glyph_width = Some(self.stack[1]);
+                    } else if !self.stack.is_empty() {
                         self.x = self.stack[0];
                         self.y = 0.0;
                     }
@@ -1361,15 +1397,70 @@ fn subr_bias(count: usize) -> isize {
     }
 }
 
+/// Unwrap PFB (Printer Font Binary) packets (`0x80 0x01`/`0x02`/`0x03`) into flat Type 1 bytes.
+fn unwrap_pfb(data: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    if data.len() < 6 || data[0] != 0x80 || data[1] != 0x01 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    let mut len1 = 0usize;
+    let mut len2 = 0usize;
+    while pos + 2 <= data.len() && data[pos] == 0x80 {
+        let seg_type = data[pos + 1];
+        if seg_type == 0x03 {
+            break;
+        }
+        if pos + 6 > data.len() {
+            break;
+        }
+        let seg_len = u32::from_le_bytes([
+            data[pos + 2],
+            data[pos + 3],
+            data[pos + 4],
+            data[pos + 5],
+        ]) as usize;
+        pos += 6;
+        let end = pos.saturating_add(seg_len).min(data.len());
+        let chunk = &data[pos..end];
+        if seg_type == 0x01 && len2 == 0 {
+            len1 += chunk.len();
+        } else if seg_type == 0x02 {
+            len2 += chunk.len();
+        }
+        out.extend_from_slice(chunk);
+        pos = end;
+    }
+    (!out.is_empty()).then_some((out, len1, len2))
+}
+
 /// Decrypt and parse a Type 1 (`FontFile`) font program with `eexec` decryption.
 pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Option<CffOrType1Font> {
-    let eexec_start = if len1 > 0 && len1 < data.len() {
-        len1
-    } else {
-        find_subslice(data, b"eexec").map(|p| p + 5)?
+    let pfb_unwrapped = unwrap_pfb(data);
+    let (data, len1, len2) = match pfb_unwrapped {
+        Some((ref buf, l1, l2)) => (buf.as_slice(), l1, l2),
+        None => (data, len1, len2),
     };
+    // Prefer explicit `eexec` marker over Length1, since some encoders miscount Length1.
+    let eexec_start = find_subslice(data, b"eexec")
+        .map(|p| p + 5)
+        .or_else(|| (len1 > 0 && len1 < data.len()).then_some(len1))?;
     let header = &data[..eexec_start.min(data.len())];
-    let scale = parse_type1_font_matrix_scale(header).unwrap_or(0.001);
+    let font_mat = parse_type1_font_matrix(header).unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
+    let scale = font_mat[0].abs().max(1e-9);
+    let needs_mat_xform = font_mat[1].abs() > 1e-9
+        || font_mat[2].abs() > 1e-9
+        || (font_mat[0] - font_mat[3]).abs() > 1e-9
+        || font_mat[4].abs() > 1e-9
+        || font_mat[5].abs() > 1e-9;
+    let extra_mat = [
+        font_mat[0] / scale,
+        font_mat[1] / scale,
+        font_mat[2] / scale,
+        font_mat[3] / scale,
+        font_mat[4],
+        font_mat[5],
+    ];
     let builtin_encoding = parse_type1_encoding(header);
 
     let eexec_end = if len2 > 0 && eexec_start + len2 <= data.len() {
@@ -1485,6 +1576,7 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
                                 in_flex: false,
                                 n_stems: 0,
                                 has_width: false,
+                                glyph_width: None,
                                 ops: 0,
                                 seac: None,
                                 limits,
@@ -1495,7 +1587,20 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
                             if let Some(req) = runner.seac {
                                 seac_fixups.push((name.clone(), req));
                             }
-                            font.glyphs_by_name.insert(name, runner.path);
+                            let path = if needs_mat_xform {
+                                runner.path.transform(extra_mat)
+                            } else {
+                                runner.path
+                            };
+                            if let Some(cid) = parse_cid_glyph_name(&name) {
+                                font.glyphs_by_cid.insert(cid, path.clone());
+                            }
+                            if let Some(wx) = runner.glyph_width {
+                                font.glyph_widths_by_name
+                                    .insert(name.clone(), wx * font.scale * 1000.0);
+                            }
+                            font.glyphs_by_gid.push(path.clone());
+                            font.glyphs_by_name.insert(name, path);
                         }
                         i = abs + n_bytes;
                         continue;
@@ -1517,14 +1622,36 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
     (!font.glyphs_by_name.is_empty()).then_some(font)
 }
 
-fn parse_type1_font_matrix_scale(header: &[u8]) -> Option<f64> {
+fn parse_cid_glyph_name(name: &str) -> Option<u16> {
+    let rest = name
+        .strip_prefix("cid")
+        .or_else(|| name.strip_prefix("gid"))
+        .or_else(|| name.strip_prefix('g'))
+        .or_else(|| name.strip_prefix('C'))?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        rest.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_type1_font_matrix(header: &[u8]) -> Option<[f64; 6]> {
     let pos = find_subslice(header, b"/FontMatrix")?;
     let rest = &header[pos + 11..];
     let lb = rest.iter().position(|&b| b == b'[' || b == b'{')?;
     let rb = rest[lb + 1..].iter().position(|&b| b == b']' || b == b'}')?;
     let inside = std::str::from_utf8(&rest[lb + 1..lb + 1 + rb]).ok()?;
-    let sx: f64 = inside.split_whitespace().next()?.parse().ok()?;
-    (sx.abs() > 1e-9 && sx.is_finite()).then_some(sx)
+    let nums: Vec<f64> = inside
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.len() >= 6 && nums[0].abs() > 1e-9 && nums.iter().all(|v| v.is_finite()) {
+        Some([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]])
+    } else if let Some(&sx) = nums.first() {
+        (sx.abs() > 1e-9 && sx.is_finite()).then_some([sx, 0.0, 0.0, sx, 0.0, 0.0])
+    } else {
+        None
+    }
 }
 
 fn parse_type1_encoding(header: &[u8]) -> HashMap<u8, String> {

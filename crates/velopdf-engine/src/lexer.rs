@@ -317,6 +317,9 @@ impl<'a> Lexer<'a> {
                     if matches!(next, Token::ArrayEnd) {
                         break;
                     }
+                    if matches!(next, Token::Keyword(ref k) if k == "-" || k == "+") {
+                        continue;
+                    }
                     arr.push(self.parse_object_from_token(next, depth + 1)?);
                 }
                 Ok(PdfObject::Array(arr))
