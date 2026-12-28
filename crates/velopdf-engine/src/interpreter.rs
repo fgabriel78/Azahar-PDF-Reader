@@ -47,7 +47,7 @@ enum ActiveFont {
 #[derive(Clone)]
 struct GraphicsState {
     ctm: [f64; 6],
-    clip: Option<ClipMask>,
+    clip: Option<Arc<ClipMask>>,
     smask: Option<Vec<u8>>, // Per-pixel soft mask alpha (same size as pixmap), replaces previous
     stroke_cs: ColorSpace,
     fill_cs: ColorSpace,
@@ -436,7 +436,7 @@ fn render_annotations(
             initial_ctm: ctm,
             gstate: GraphicsState {
                 ctm,
-                clip: clip_mask,
+                clip: clip_mask.map(Arc::new),
                 ..Default::default()
             },
             gstate_stack: Vec::new(),
@@ -516,19 +516,19 @@ impl<'a> Interpreter<'a> {
         self.oc_stack.iter().any(|&v| !v)
     }
 
-    fn effective_clip(&self) -> Option<ClipMask> {
+    fn effective_clip(&self) -> Option<Arc<ClipMask>> {
         match (&self.gstate.clip, &self.gstate.smask) {
             (None, None) => None,
-            (Some(c), None) => Some(c.clone()),
-            (None, Some(sm)) => Some(ClipMask {
-                width: self.pixmap.width,
-                height: self.pixmap.height,
-                alpha: sm.clone(),
-            }),
+            (Some(c), None) => Some(Arc::clone(c)),
+            (None, Some(sm)) => Some(Arc::new(ClipMask::from_alpha(
+                self.pixmap.width,
+                self.pixmap.height,
+                sm.clone(),
+            ))),
             (Some(c), Some(sm)) => {
-                let mut m = c.clone();
+                let mut m = (**c).clone();
                 m.intersect_mask(sm);
-                Some(m)
+                Some(Arc::new(m))
             }
         }
     }
@@ -1130,14 +1130,15 @@ impl<'a> Interpreter<'a> {
                         &ko,
                         1.0,
                         self.gstate.blend_mode,
-                        eff_clip.as_ref(),
+                        eff_clip.as_deref(),
                     );
                 }
             } else {
                 if do_fill {
                     if let Some(pat_name) = self.gstate.fill_pattern.clone() {
                         let mut pat_clip = eff_clip
-                            .clone()
+                            .as_deref()
+                            .cloned()
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
                             cm.intersect_path(&dev_path, rule);
@@ -1151,7 +1152,7 @@ impl<'a> Interpreter<'a> {
                             rgb,
                             self.gstate.fill_alpha,
                             self.gstate.blend_mode,
-                            eff_clip.as_ref(),
+                            eff_clip.as_deref(),
                             self.knockout,
                         );
                     }
@@ -1166,7 +1167,8 @@ impl<'a> Interpreter<'a> {
                     )?;
                     if let Some(pat_name) = self.gstate.stroke_pattern.clone() {
                         let mut pat_clip = eff_clip
-                            .clone()
+                            .as_deref()
+                            .cloned()
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
                             cm.intersect_path(&outline, FillRule::NonZero);
@@ -1186,7 +1188,7 @@ impl<'a> Interpreter<'a> {
                             rgb,
                             self.gstate.stroke_alpha * dash_alpha,
                             self.gstate.blend_mode,
-                            eff_clip.as_ref(),
+                            eff_clip.as_deref(),
                             self.knockout,
                         );
                     }
@@ -1203,10 +1205,10 @@ impl<'a> Interpreter<'a> {
 
     fn apply_clip_path(&mut self, dev_path: &Path, rule: FillRule) {
         if let Some(ref mut mask) = self.gstate.clip {
-            mask.intersect_path(dev_path, rule);
+            Arc::make_mut(mask).intersect_path(dev_path, rule);
         } else if let Some(mut mask) = ClipMask::full(self.pixmap.width, self.pixmap.height) {
             mask.intersect_path(dev_path, rule);
-            self.gstate.clip = Some(mask);
+            self.gstate.clip = Some(Arc::new(mask));
         }
     }
 
@@ -1393,7 +1395,7 @@ impl<'a> Interpreter<'a> {
             initial_ctm: self.initial_ctm,
             gstate: GraphicsState {
                 ctm,
-                clip: bbox_clip,
+                clip: bbox_clip.map(Arc::new),
                 ..Default::default()
             },
             gstate_stack: Vec::new(),
@@ -1653,7 +1655,7 @@ impl<'a> Interpreter<'a> {
 
                                     let mut gs = GraphicsState {
                                         ctm: tile_ctm,
-                                        clip: Some(tile_clip),
+                                        clip: Some(Arc::new(tile_clip)),
                                         fill_alpha: 1.0,
                                         stroke_alpha: 1.0,
                                         blend_mode: BlendMode::Normal,
@@ -1789,7 +1791,7 @@ impl<'a> Interpreter<'a> {
 
                                     let mut gs = GraphicsState {
                                         ctm: cell_ctm,
-                                        clip: Some(cell_clip),
+                                        clip: Some(Arc::new(cell_clip)),
                                         fill_alpha: 1.0,
                                         stroke_alpha: 1.0,
                                         blend_mode: BlendMode::Normal,
@@ -2726,7 +2728,8 @@ impl<'a> Interpreter<'a> {
                     if do_fill {
                         if let Some(pat_name) = self.gstate.fill_pattern.clone() {
                             let mut pat_clip = eff_clip
-                                .clone()
+                                .as_deref()
+                                .cloned()
                                 .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                             if let Some(ref mut cm) = pat_clip {
                                 cm.intersect_path(&dev_outline, FillRule::NonZero);
@@ -2740,7 +2743,7 @@ impl<'a> Interpreter<'a> {
                                 rgb,
                                 self.gstate.fill_alpha,
                                 self.gstate.blend_mode,
-                                eff_clip.as_ref(),
+                                eff_clip.as_deref(),
                                 self.knockout,
                             );
                         }
@@ -2763,7 +2766,8 @@ impl<'a> Interpreter<'a> {
                         ) {
                             if let Some(pat_name) = self.gstate.stroke_pattern.clone() {
                                 let mut pat_clip = eff_clip
-                                    .clone()
+                                    .as_deref()
+                                    .cloned()
                                     .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                                 if let Some(ref mut cm) = pat_clip {
                                     cm.intersect_path(&st, FillRule::NonZero);
@@ -2783,7 +2787,7 @@ impl<'a> Interpreter<'a> {
                                     rgb,
                                     self.gstate.stroke_alpha * da,
                                     self.gstate.blend_mode,
-                                    eff_clip.as_ref(),
+                                    eff_clip.as_deref(),
                                     self.knockout,
                                 );
                             }
@@ -3016,7 +3020,7 @@ impl<'a> Interpreter<'a> {
             self.gstate.ctm,
             self.gstate.fill_alpha,
             self.gstate.blend_mode,
-            eff_clip.as_ref(),
+            eff_clip.as_deref(),
             self.limits,
         );
     }
@@ -3445,7 +3449,7 @@ impl<'a> Interpreter<'a> {
                         gy0,
                         saved.fill_alpha,
                         saved.blend_mode,
-                        comp_clip.as_ref(),
+                        comp_clip.as_deref(),
                     );
                 }
             }
@@ -3782,11 +3786,11 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    let mask = ClipMask {
-                        width: self.pixmap.width,
-                        height: self.pixmap.height,
-                        alpha: mask_buf,
-                    };
+                    let mask = ClipMask::from_alpha(
+                        self.pixmap.width,
+                        self.pixmap.height,
+                        mask_buf,
+                    );
                     self.paint_pattern(&pat_name, resources, &mask, self.gstate.fill_alpha, false);
                 }
                 return Ok(());
@@ -3804,7 +3808,7 @@ impl<'a> Interpreter<'a> {
             self.gstate.ctm,
             self.gstate.fill_alpha,
             self.gstate.blend_mode,
-            eff_clip.as_ref(),
+            eff_clip.as_deref(),
             hi_ref,
         );
         Ok(())

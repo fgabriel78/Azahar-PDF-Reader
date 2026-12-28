@@ -1,7 +1,7 @@
 {
   "id": "azahar",
   "orden": 99,
-  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2 vía hayro-jbig2 y JPEG 2000 vía hayro-jpeg2000 (MIT/Apache-2.0)",
+  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2/JPX vía hayro, Standard-14 vía pdf-standard-fonts (MIT/BSD-3-Clause)",
   "autor": "fgabriel78",
   "repo": "https://github.com/fgabriel78/Azahar-PDF-Reader",
   "comando": "estandar",
@@ -11,6 +11,12 @@
       "tipo": "piezas",
       "que": "decodificadores JBIG2 y JPEG 2000 puros en Rust mediante hayro-jbig2 y hayro-jpeg2000 (MIT/Apache-2.0)",
       "prueba": "https://crates.io/crates/hayro-jpeg2000"
+    },
+    {
+      "de": "pdfium",
+      "tipo": "piezas",
+      "que": "fuentes PDF Standard-14 (Foxit/PDFium BSD-3-Clause vía pdf-standard-fonts) y tabla LUT CMYK 9x9x9x9 muestreada del perfil por defecto de PDFium",
+      "prueba": "https://github.com/fgabriel78/Azahar-PDF-Reader/blob/main/crates/velopdf-engine/src/cmyk_lut.rs"
     }
   ]
 }

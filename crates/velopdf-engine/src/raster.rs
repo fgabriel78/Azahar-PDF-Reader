@@ -94,26 +94,96 @@ impl Pixmap {
         let Some(bounds) = path.bounds() else {
             return;
         };
-        let y_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
-        let y_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
-        let x_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
-        let x_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
+        let mut y_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
+        let mut y_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
+        let mut x_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
+        let mut x_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
+        if let Some(c) = clip {
+            x_min = x_min.max(c.bx0);
+            x_max = x_max.min(c.bx1);
+            y_min = y_min.max(c.by0);
+            y_max = y_max.min(c.by1);
+        }
         if y_min >= y_max || x_min >= x_max {
             return;
         }
 
-        let edges = build_edges(path);
+        // Fast path: axis-aligned opaque rectangle covering [x_min..x_max] x [y_min..y_max].
+        if !knockout
+            && blend_mode == BlendMode::Normal
+            && alpha >= 0.999
+            && path_covers_rect(path, x_min as f64, y_min as f64, x_max as f64, y_max as f64)
+        {
+            let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let px_rgba = [sr, sg, sb, 255u8];
+            let clip_slice = clip.map(|c| c.alpha.as_slice());
+            for y in y_min..y_max {
+                let row_off = y * w;
+                let dst_row = &mut self.data[row_off * 4..(row_off + w) * 4];
+                if let Some(cs) = clip_slice {
+                    for x in x_min..x_max {
+                        let ca = cs[row_off + x];
+                        if ca == 0 {
+                            continue;
+                        }
+                        let off = x * 4;
+                        if ca == 255 {
+                            dst_row[off..off + 4].copy_from_slice(&px_rgba);
+                        } else {
+                            let a = ca as u32;
+                            let inv = 255 - a;
+                            dst_row[off] = ((sr as u32 * a + dst_row[off] as u32 * inv + 127) / 255) as u8;
+                            dst_row[off + 1] = ((sg as u32 * a + dst_row[off + 1] as u32 * inv + 127) / 255) as u8;
+                            dst_row[off + 2] = ((sb as u32 * a + dst_row[off + 2] as u32 * inv + 127) / 255) as u8;
+                            dst_row[off + 3] = ((255 * a + dst_row[off + 3] as u32 * inv + 127) / 255) as u8;
+                        }
+                    }
+                } else {
+                    for x in x_min..x_max {
+                        let off = x * 4;
+                        dst_row[off..off + 4].copy_from_slice(&px_rgba);
+                    }
+                }
+            }
+            return;
+        }
+
+        let edges = build_edges_clipped(path, y_min as f64, y_max as f64);
         if edges.is_empty() {
             return;
         }
 
         let row_count = y_max - y_min;
         let clip_slice = clip.map(|c| c.alpha.as_slice());
-        let parallel = row_count >= 64 && edges.len() >= 128;
 
-        let paint_row = |y: usize, row_data: &mut [u8]| {
-            let mut cov = vec![0.0f32; x_max - x_min];
-            rasterize_row_coverage(&edges, y, x_min, x_max, rule, &mut cov);
+        // Bucket edges into vertical bands when edge count is large (e.g., `ovillo` with 1M edges)
+        // so each scanline only inspects edges intersecting its band.
+        const BAND_H: usize = 16;
+        let use_buckets = edges.len() >= 1024 && row_count >= BAND_H;
+        let n_bands = (row_count + BAND_H - 1) / BAND_H;
+        let band_buckets: Vec<Vec<usize>> = if use_buckets {
+            let mut b = vec![Vec::new(); n_bands];
+            for (ei, e) in edges.iter().enumerate() {
+                let b0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / BAND_H;
+                let b1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / BAND_H)
+                    .min(n_bands - 1);
+                for slot in &mut b[b0.min(n_bands - 1)..=b1] {
+                    slot.push(ei);
+                }
+            }
+            b
+        } else {
+            Vec::new()
+        };
+
+        let paint_row = |y: usize, row_data: &mut [u8], cov: &mut [f32], xings: &mut Vec<(f64, i32)>, band_edges: Option<&[usize]>| {
+            cov.fill(0.0);
+            match band_edges {
+                Some(idxs) => rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, cov, xings),
+                None => rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, cov, xings),
+            }
             let row_off = y * w;
             for (dx, &c) in cov.iter().enumerate() {
                 if c <= 0.0 {
@@ -158,14 +228,38 @@ impl Pixmap {
         let start_byte = y_min * w * 4;
         let end_byte = y_max * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
-        if parallel {
+        let parallel = row_count >= 64 && edges.len() >= 128;
+        if use_buckets {
             slice
-                .par_chunks_mut(w * 4)
+                .par_chunks_mut(w * 4 * BAND_H)
                 .enumerate()
-                .for_each(|(dy, row_data)| paint_row(y_min + dy, row_data));
+                .for_each(|(bi, band_data)| {
+                    let idxs = &band_buckets[bi];
+                    if idxs.is_empty() {
+                        return;
+                    }
+                    let mut cov = vec![0.0f32; x_max - x_min];
+                    let mut xings = Vec::with_capacity(64);
+                    for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
+                        paint_row(y_min + bi * BAND_H + dy, row_data, &mut cov, &mut xings, Some(idxs));
+                    }
+                });
+        } else if parallel {
+            slice
+                .par_chunks_mut(w * 4 * BAND_H)
+                .enumerate()
+                .for_each(|(bi, band_data)| {
+                    let mut cov = vec![0.0f32; x_max - x_min];
+                    let mut xings = Vec::with_capacity(64);
+                    for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
+                        paint_row(y_min + bi * BAND_H + dy, row_data, &mut cov, &mut xings, None);
+                    }
+                });
         } else {
+            let mut cov = vec![0.0f32; x_max - x_min];
+            let mut xings = Vec::with_capacity(32);
             for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
-                paint_row(y_min + dy, row_data);
+                paint_row(y_min + dy, row_data, &mut cov, &mut xings, None);
             }
         }
     }
@@ -531,12 +625,17 @@ impl Pixmap {
     }
 }
 
-/// 8-bit alpha clipping mask intersected in-place to handle long chains of clips cleanly (`cebolla`).
+/// 8-bit alpha clipping mask intersected in-place with an incrementally maintained
+/// active bounding box `(bx0..bx1, by0..by1)` to handle long chains of clips cleanly (`cebolla`).
 #[derive(Debug, Clone)]
 pub struct ClipMask {
     pub width: u32,
     pub height: u32,
     pub alpha: Vec<u8>,
+    pub bx0: usize,
+    pub by0: usize,
+    pub bx1: usize,
+    pub by1: usize,
 }
 
 impl ClipMask {
@@ -546,76 +645,40 @@ impl ClipMask {
             width,
             height,
             alpha: vec![255u8; len],
+            bx0: 0,
+            by0: 0,
+            bx1: width as usize,
+            by1: height as usize,
         })
     }
 
-    /// Intersect this mask in place with the filled coverage of `path`.
-    pub fn intersect_path(&mut self, path: &Path, rule: FillRule) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let edges = build_edges(path);
-        if edges.is_empty() {
-            self.alpha.fill(0);
-            return;
-        }
-        let bounds = path.bounds().unwrap_or([0.0, 0.0, 0.0, 0.0]);
-        let y_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
-        let y_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
-        let x_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
-        let x_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
-
-        // Zero rows outside path bounds
-        self.alpha[..y_min * w].fill(0);
-        if y_max < h {
-            self.alpha[y_max * w..].fill(0);
-        }
-
-        if y_min >= y_max || x_min >= x_max {
-            self.alpha.fill(0);
-            return;
-        }
-
-        // Fast skip if mask is already completely empty.
-        if self.alpha.iter().all(|&a| a == 0) {
-            return;
-        }
-        let slice = &mut self.alpha[y_min * w..y_max * w];
-        let parallel = (y_max - y_min) >= 64 && edges.len() >= 128;
-        let work = |(dy, row): (usize, &mut [u8])| {
-            let y = y_min + dy;
-            row[..x_min].fill(0);
-            row[x_max..].fill(0);
-            let mut cov = vec![0.0f32; x_max - x_min];
-            rasterize_row_coverage(&edges, y, x_min, x_max, rule, &mut cov);
-            for (dx, &c) in cov.iter().enumerate() {
-                let x = x_min + dx;
-                let prev = row[x] as f32 / 255.0;
-                row[x] = (prev * c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
+    pub fn from_alpha(width: u32, height: u32, alpha: Vec<u8>) -> Self {
+        let mut m = Self {
+            width,
+            height,
+            alpha,
+            bx0: 0,
+            by0: 0,
+            bx1: width as usize,
+            by1: height as usize,
         };
-        if parallel {
-            slice.par_chunks_mut(w).enumerate().for_each(work);
-        } else {
-            slice.chunks_mut(w).enumerate().for_each(work);
-        }
+        m.recompute_bounds(0, 0, width as usize, height as usize);
+        m
     }
 
-    pub fn intersect_mask(&mut self, other: &[u8]) {
-        for (a, &b) in self.alpha.iter_mut().zip(other.iter()) {
-            *a = ((*a as u16 * b as u16 + 127) / 255) as u8;
-        }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bx0 >= self.bx1 || self.by0 >= self.by1
     }
 
-    /// Tight bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of pixels with `alpha > 0`.
-    pub fn non_zero_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+    fn recompute_bounds(&mut self, rx0: usize, ry0: usize, rx1: usize, ry1: usize) {
         let w = self.width as usize;
-        let h = self.height as usize;
-        let mut min_x = w;
-        let mut max_x = 0usize;
-        let mut min_y = h;
-        let mut max_y = 0usize;
-        for y in 0..h {
-            let row = &self.alpha[y * w..(y + 1) * w];
+        let mut min_x = rx1;
+        let mut max_x = rx0;
+        let mut min_y = ry1;
+        let mut max_y = ry0;
+        for y in ry0..ry1 {
+            let row = &self.alpha[y * w + rx0..y * w + rx1];
             if let Some(first) = row.iter().position(|&a| a > 0) {
                 let last = row.iter().rposition(|&a| a > 0).unwrap_or(first);
                 if y < min_y {
@@ -624,16 +687,232 @@ impl ClipMask {
                 if y + 1 > max_y {
                     max_y = y + 1;
                 }
-                if first < min_x {
-                    min_x = first;
+                let fx = rx0 + first;
+                let lx = rx0 + last + 1;
+                if fx < min_x {
+                    min_x = fx;
                 }
-                if last + 1 > max_x {
-                    max_x = last + 1;
+                if lx > max_x {
+                    max_x = lx;
                 }
             }
         }
         if min_x < max_x && min_y < max_y {
-            Some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+            self.bx0 = min_x;
+            self.by0 = min_y;
+            self.bx1 = max_x;
+            self.by1 = max_y;
+        } else {
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+        }
+    }
+
+    /// Intersect this mask in place with the filled coverage of `path`.
+    pub fn intersect_path(&mut self, path: &Path, rule: FillRule) {
+        if self.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let old_x0 = self.bx0;
+        let old_y0 = self.by0;
+        let old_x1 = self.bx1;
+        let old_y1 = self.by1;
+
+        let Some(bounds) = path.bounds() else {
+            for y in old_y0..old_y1 {
+                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+            }
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            return;
+        };
+        let py_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
+        let py_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
+        let px_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
+        let px_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
+
+        let iy0 = old_y0.max(py_min);
+        let iy1 = old_y1.min(py_max);
+        let ix0 = old_x0.max(px_min);
+        let ix1 = old_x1.min(px_max);
+
+        // Zero only the previously active rows outside the new intersection bounds.
+        for y in old_y0..iy0.min(old_y1) {
+            self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+        }
+        for y in iy1.max(old_y0)..old_y1 {
+            self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+        }
+
+        if iy0 >= iy1 || ix0 >= ix1 {
+            for y in iy0..iy1 {
+                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+            }
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            return;
+        }
+
+        let edges = build_edges_clipped(path, iy0 as f64, iy1 as f64);
+        if edges.is_empty() {
+            for y in iy0..iy1 {
+                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+            }
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            return;
+        }
+
+        // Exact Jordan-curve fast path: if no edge of `path` intersects the active box
+        // [ix0..ix1] x [iy0..iy1], the entire box is either 100% inside (no-op) or 100% outside (empty).
+        let rx0 = ix0 as f64;
+        let ry0 = iy0 as f64;
+        let rx1 = ix1 as f64;
+        let ry1 = iy1 as f64;
+        let mut any_edge_in_box = false;
+        for e in &edges {
+            let x_at_y0 = e.x0;
+            let x_at_y1 = e.x0 + (e.y1 - e.y0) * e.inv_slope;
+            let ex_min = x_at_y0.min(x_at_y1);
+            let ex_max = x_at_y0.max(x_at_y1);
+            if ex_max <= rx0 || ex_min >= rx1 {
+                continue;
+            }
+            // Refine segment y-interval clipped to [ry0, ry1]
+            let cy0 = e.y0.max(ry0);
+            let cy1 = e.y1.min(ry1);
+            if cy1 <= cy0 {
+                continue;
+            }
+            let cx0 = e.x0 + (cy0 - e.y0) * e.inv_slope;
+            let cx1 = e.x0 + (cy1 - e.y0) * e.inv_slope;
+            if cx0.max(cx1) > rx0 && cx0.min(cx1) < rx1 {
+                any_edge_in_box = true;
+                break;
+            }
+        }
+        if !any_edge_in_box {
+            // Test center point of [ix0..ix1] x [iy0..iy1] by ray-casting to +x.
+            let tx = 0.5 * (rx0 + rx1);
+            let ty = 0.5 * (ry0 + ry1);
+            let mut winding = 0i32;
+            let mut parity = 0i32;
+            for e in &edges {
+                if ty >= e.y0 && ty < e.y1 {
+                    let x = e.x0 + (ty - e.y0) * e.inv_slope;
+                    if x < tx {
+                        winding += e.dir;
+                        parity ^= 1;
+                    }
+                }
+            }
+            let inside = match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => (parity & 1) != 0,
+            };
+            if inside {
+                // Zero only the strips outside [ix0..ix1] if the box shrank horizontally.
+                if ix0 > old_x0 || ix1 < old_x1 {
+                    for y in iy0..iy1 {
+                        self.alpha[y * w + old_x0..y * w + ix0].fill(0);
+                        self.alpha[y * w + ix1..y * w + old_x1].fill(0);
+                    }
+                    self.recompute_bounds(ix0, iy0, ix1, iy1);
+                } else if iy0 > old_y0 || iy1 < old_y1 {
+                    self.recompute_bounds(ix0, iy0, ix1, iy1);
+                }
+                return;
+            } else {
+                for y in iy0..iy1 {
+                    self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+                }
+                self.bx0 = 0;
+                self.by0 = 0;
+                self.bx1 = 0;
+                self.by1 = 0;
+                return;
+            }
+        }
+
+        let slice = &mut self.alpha[iy0 * w..iy1 * w];
+        let parallel = (iy1 - iy0) >= 64 && edges.len() >= 128;
+        if parallel {
+            slice.par_chunks_mut(w).enumerate().for_each(|(dy, row)| {
+                let y = iy0 + dy;
+                row[old_x0..ix0].fill(0);
+                row[ix1..old_x1].fill(0);
+                let mut cov = vec![0.0f32; ix1 - ix0];
+                let mut xings = Vec::with_capacity(32);
+                rasterize_row_coverage_buf(&edges, y, ix0, ix1, rule, &mut cov, &mut xings);
+                for (dx, &c) in cov.iter().enumerate() {
+                    let x = ix0 + dx;
+                    let prev = row[x];
+                    if prev > 0 {
+                        row[x] = (prev as f32 * c + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            });
+        } else {
+            let mut cov = vec![0.0f32; ix1 - ix0];
+            let mut xings = Vec::with_capacity(32);
+            for (dy, row) in slice.chunks_mut(w).enumerate() {
+                let y = iy0 + dy;
+                row[old_x0..ix0].fill(0);
+                row[ix1..old_x1].fill(0);
+                cov.fill(0.0);
+                rasterize_row_coverage_buf(&edges, y, ix0, ix1, rule, &mut cov, &mut xings);
+                for (dx, &c) in cov.iter().enumerate() {
+                    let x = ix0 + dx;
+                    let prev = row[x];
+                    if prev > 0 {
+                        row[x] = (prev as f32 * c + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        self.recompute_bounds(ix0, iy0, ix1, iy1);
+    }
+
+    pub fn intersect_mask(&mut self, other: &[u8]) {
+        if self.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        for y in self.by0..self.by1 {
+            let off = y * w;
+            for x in self.bx0..self.bx1 {
+                let i = off + x;
+                if let Some(&b) = other.get(i) {
+                    let a = self.alpha[i];
+                    if a > 0 {
+                        self.alpha[i] = ((a as u16 * b as u16 + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+        self.recompute_bounds(self.bx0, self.by0, self.bx1, self.by1);
+    }
+
+    /// Tight bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of pixels with `alpha > 0`.
+    #[inline]
+    pub fn non_zero_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        if self.bx0 < self.bx1 && self.by0 < self.by1 {
+            Some((
+                self.bx0 as u32,
+                self.by0 as u32,
+                self.bx1 as u32,
+                self.by1 as u32,
+            ))
         } else {
             None
         }
@@ -649,7 +928,39 @@ struct Edge {
     inv_slope: f64,
 }
 
-fn build_edges(path: &Path) -> Vec<Edge> {
+fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if path.subpaths.len() != 1 {
+        return false;
+    }
+    let pts = &path.subpaths[0].points;
+    let n = pts.len();
+    // Accept 4-point (or 5-point closed) axis-aligned rectangle.
+    let m = if n == 5 && (pts[0].0 - pts[4].0).abs() < 1e-6 && (pts[0].1 - pts[4].1).abs() < 1e-6 {
+        4
+    } else if n == 4 {
+        4
+    } else {
+        return false;
+    };
+    let mut rx0 = f64::INFINITY;
+    let mut ry0 = f64::INFINITY;
+    let mut rx1 = f64::NEG_INFINITY;
+    let mut ry1 = f64::NEG_INFINITY;
+    for i in 0..m {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % m];
+        if (ax - bx).abs() > 1e-6 && (ay - by).abs() > 1e-6 {
+            return false;
+        }
+        rx0 = rx0.min(ax);
+        ry0 = ry0.min(ay);
+        rx1 = rx1.max(ax);
+        ry1 = ry1.max(ay);
+    }
+    rx0 <= x0 + 1e-6 && ry0 <= y0 + 1e-6 && rx1 >= x1 - 1e-6 && ry1 >= y1 - 1e-6
+}
+
+fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {
     let mut edges = Vec::new();
     for sp in &path.subpaths {
         let n = sp.points.len();
@@ -670,6 +981,9 @@ fn build_edges(path: &Path) -> Vec<Edge> {
                 std::mem::swap(&mut y0, &mut y1);
                 -1
             };
+            if y1 <= clip_y0 || y0 >= clip_y1 {
+                continue;
+            }
             edges.push(Edge {
                 x0,
                 y0,
@@ -682,19 +996,17 @@ fn build_edges(path: &Path) -> Vec<Edge> {
     edges
 }
 
-/// 4× vertical supersampled analytic scanline rasterizer (smooth anti-aliased edges + exact coverage).
-fn rasterize_row_coverage(
+/// 4× vertical supersampled analytic scanline rasterizer (reusing caller buffers).
+fn rasterize_row_coverage_buf(
     edges: &[Edge],
     y: usize,
     x_min: usize,
     x_max: usize,
     rule: FillRule,
     out_cov: &mut [f32],
+    xings: &mut Vec<(f64, i32)>,
 ) {
     const SAMPLES_Y: usize = 4;
-    let width = x_max - x_min;
-    let mut xings: Vec<(f64, i32)> = Vec::new();
-
     for sy in 0..SAMPLES_Y {
         let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES_Y as f64;
         xings.clear();
@@ -704,57 +1016,92 @@ fn rasterize_row_coverage(
                 xings.push((x, e.dir));
             }
         }
-        if xings.is_empty() {
-            continue;
-        }
-        xings.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut winding = 0i32;
-        let mut parity = 0i32;
-        let mut i = 0;
-        let x_min_f = x_min as f64;
-        let x_max_f = x_max as f64;
-
-        while i < xings.len() {
-            let x_start = xings[i].0;
-            let inside_before = match rule {
-                FillRule::NonZero => winding != 0,
-                FillRule::EvenOdd => (parity & 1) != 0,
-            };
-            winding += xings[i].1;
-            parity ^= 1;
-            let inside_after = match rule {
-                FillRule::NonZero => winding != 0,
-                FillRule::EvenOdd => (parity & 1) != 0,
-            };
-            let _ = inside_before;
-            if inside_after && i + 1 < xings.len() {
-                let x_end = xings[i + 1].0;
-                if x_end > x_start && x_end > x_min_f && x_start < x_max_f {
-                    let s = x_start.max(x_min_f);
-                    let e = x_end.min(x_max_f);
-                    let px_start = (s.floor() as usize).clamp(x_min, x_max - 1);
-                    let px_end = ((e.ceil() as usize).saturating_sub(1)).clamp(px_start, x_max - 1);
-                    let inv_sy = 1.0 / SAMPLES_Y as f32;
-                    if px_start == px_end {
-                        out_cov[px_start - x_min] += (e - s) as f32 * inv_sy;
-                    } else {
-                        out_cov[px_start - x_min] += ((px_start + 1) as f64 - s) as f32 * inv_sy;
-                        for px in (px_start + 1)..px_end {
-                            out_cov[px - x_min] += inv_sy;
-                        }
-                        out_cov[px_end - x_min] += (e - px_end as f64) as f32 * inv_sy;
-                    }
-                }
-            }
-            i += 1;
-        }
+        accumulate_xings(xings, x_min, x_max, rule, out_cov, 1.0 / SAMPLES_Y as f32);
     }
-
     for c in out_cov.iter_mut() {
         if *c > 1.0 {
             *c = 1.0;
         }
     }
-    let _ = width;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_row_coverage_indexed(
+    edges: &[Edge],
+    idxs: &[usize],
+    y: usize,
+    x_min: usize,
+    x_max: usize,
+    rule: FillRule,
+    out_cov: &mut [f32],
+    xings: &mut Vec<(f64, i32)>,
+) {
+    const SAMPLES_Y: usize = 4;
+    for sy in 0..SAMPLES_Y {
+        let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES_Y as f64;
+        xings.clear();
+        for &ei in idxs {
+            let e = &edges[ei];
+            if fy >= e.y0 && fy < e.y1 {
+                let x = e.x0 + (fy - e.y0) * e.inv_slope;
+                xings.push((x, e.dir));
+            }
+        }
+        accumulate_xings(xings, x_min, x_max, rule, out_cov, 1.0 / SAMPLES_Y as f32);
+    }
+    for c in out_cov.iter_mut() {
+        if *c > 1.0 {
+            *c = 1.0;
+        }
+    }
+}
+
+#[inline]
+fn accumulate_xings(
+    xings: &mut [(f64, i32)],
+    x_min: usize,
+    x_max: usize,
+    rule: FillRule,
+    out_cov: &mut [f32],
+    inv_sy: f32,
+) {
+    if xings.is_empty() {
+        return;
+    }
+    xings.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut winding = 0i32;
+    let mut parity = 0i32;
+    let mut i = 0;
+    let x_min_f = x_min as f64;
+    let x_max_f = x_max as f64;
+
+    while i < xings.len() {
+        let x_start = xings[i].0;
+        winding += xings[i].1;
+        parity ^= 1;
+        let inside_after = match rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => (parity & 1) != 0,
+        };
+        if inside_after && i + 1 < xings.len() {
+            let x_end = xings[i + 1].0;
+            if x_end > x_start && x_end > x_min_f && x_start < x_max_f {
+                let s = x_start.max(x_min_f);
+                let e = x_end.min(x_max_f);
+                let px_start = (s.floor() as usize).clamp(x_min, x_max - 1);
+                let px_end = ((e.ceil() as usize).saturating_sub(1)).clamp(px_start, x_max - 1);
+                if px_start == px_end {
+                    out_cov[px_start - x_min] += (e - s) as f32 * inv_sy;
+                } else {
+                    out_cov[px_start - x_min] += ((px_start + 1) as f64 - s) as f32 * inv_sy;
+                    for px in (px_start + 1)..px_end {
+                        out_cov[px - x_min] += inv_sy;
+                    }
+                    out_cov[px_end - x_min] += (e - px_end as f64) as f32 * inv_sy;
+                }
+            }
+        }
+        i += 1;
+    }
 }
