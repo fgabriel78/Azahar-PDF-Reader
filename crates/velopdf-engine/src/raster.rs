@@ -175,34 +175,117 @@ impl Pixmap {
         if self.width != src.width || self.height != src.height {
             return;
         }
-        let n = (self.width as usize) * (self.height as usize);
-        for i in 0..n {
-            let off = i * 4;
-            let sa = (src.data[off + 3] as f32 / 255.0) * alpha;
-            if sa <= 0.0005 {
-                continue;
+        self.composite_over_at(src, 0, 0, alpha, mode, clip);
+    }
+
+    /// Composite a smaller pixmap `src` onto `self` starting at `(dst_x, dst_y)`,
+    /// clipping to `self` bounds and multiplying source alpha by `alpha` and `clip`.
+    pub fn composite_over_at(
+        &mut self,
+        src: &Pixmap,
+        dst_x: u32,
+        dst_y: u32,
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+    ) {
+        if dst_x >= self.width || dst_y >= self.height || alpha <= 0.0 {
+            return;
+        }
+        let copy_w = src.width.min(self.width - dst_x) as usize;
+        let copy_h = src.height.min(self.height - dst_y) as usize;
+        let dw = self.width as usize;
+        let sw = src.width as usize;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+
+        for sy in 0..copy_h {
+            let dy = dst_y as usize + sy;
+            let dst_row_off = dy * dw;
+            let src_row_off = sy * sw;
+            for sx in 0..copy_w {
+                let soff = (src_row_off + sx) * 4;
+                let sa = (src.data[soff + 3] as f32 / 255.0) * alpha;
+                if sa <= 0.0005 {
+                    continue;
+                }
+                let dx = dst_x as usize + sx;
+                let ca = clip_slice
+                    .map(|cs| cs[dst_row_off + dx] as f32 / 255.0)
+                    .unwrap_or(1.0);
+                let eff_a = sa * ca;
+                if eff_a <= 0.0005 {
+                    continue;
+                }
+                let doff = (dst_row_off + dx) * 4;
+                let bd = [
+                    self.data[doff] as f32 / 255.0,
+                    self.data[doff + 1] as f32 / 255.0,
+                    self.data[doff + 2] as f32 / 255.0,
+                    self.data[doff + 3] as f32 / 255.0,
+                ];
+                let srgb = [
+                    src.data[soff] as f32 / 255.0,
+                    src.data[soff + 1] as f32 / 255.0,
+                    src.data[soff + 2] as f32 / 255.0,
+                ];
+                let out = blend_pixel(bd, srgb, eff_a, mode);
+                self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-            let ca = clip.map(|c| c.alpha[i] as f32 / 255.0).unwrap_or(1.0);
-            let eff_a = sa * ca;
-            if eff_a <= 0.0005 {
-                continue;
+        }
+    }
+
+    /// Blit `src` over `self` at signed offset `(dst_x, dst_y)` using Normal blend and alpha 1.0.
+    pub fn blit_over_signed(&mut self, src: &Pixmap, dst_x: i64, dst_y: i64) {
+        let dw = self.width as i64;
+        let dh = self.height as i64;
+        let sw = src.width as i64;
+        let sh = src.height as i64;
+        let x0 = dst_x.max(0);
+        let y0 = dst_y.max(0);
+        let x1 = (dst_x + sw).min(dw);
+        let y1 = (dst_y + sh).min(dh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let d_stride = self.width as usize;
+        let s_stride = src.width as usize;
+        for dy in y0..y1 {
+            let sy = (dy - dst_y) as usize;
+            let dst_row = dy as usize * d_stride;
+            let src_row = sy * s_stride;
+            for dx in x0..x1 {
+                let sx = (dx - dst_x) as usize;
+                let soff = (src_row + sx) * 4;
+                let sa_u8 = src.data[soff + 3];
+                if sa_u8 == 0 {
+                    continue;
+                }
+                let doff = (dst_row + dx as usize) * 4;
+                if sa_u8 == 255 {
+                    self.data[doff..doff + 4].copy_from_slice(&src.data[soff..soff + 4]);
+                    continue;
+                }
+                let bd = [
+                    self.data[doff] as f32 / 255.0,
+                    self.data[doff + 1] as f32 / 255.0,
+                    self.data[doff + 2] as f32 / 255.0,
+                    self.data[doff + 3] as f32 / 255.0,
+                ];
+                let srgb = [
+                    src.data[soff] as f32 / 255.0,
+                    src.data[soff + 1] as f32 / 255.0,
+                    src.data[soff + 2] as f32 / 255.0,
+                ];
+                let sa = sa_u8 as f32 / 255.0;
+                let out = blend_pixel(bd, srgb, sa, BlendMode::Normal);
+                self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-            let bd = [
-                self.data[off] as f32 / 255.0,
-                self.data[off + 1] as f32 / 255.0,
-                self.data[off + 2] as f32 / 255.0,
-                self.data[off + 3] as f32 / 255.0,
-            ];
-            let srgb = [
-                src.data[off] as f32 / 255.0,
-                src.data[off + 1] as f32 / 255.0,
-                src.data[off + 2] as f32 / 255.0,
-            ];
-            let out = blend_pixel(bd, srgb, eff_a, mode);
-            self.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            self.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            self.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            self.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -403,6 +486,39 @@ impl ClipMask {
     pub fn intersect_mask(&mut self, other: &[u8]) {
         for (a, &b) in self.alpha.iter_mut().zip(other.iter()) {
             *a = ((*a as u16 * b as u16 + 127) / 255) as u8;
+        }
+    }
+
+    /// Tight bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of pixels with `alpha > 0`.
+    pub fn non_zero_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            let row = &self.alpha[y * w..(y + 1) * w];
+            if let Some(first) = row.iter().position(|&a| a > 0) {
+                let last = row.iter().rposition(|&a| a > 0).unwrap_or(first);
+                if y < min_y {
+                    min_y = y;
+                }
+                if y + 1 > max_y {
+                    max_y = y + 1;
+                }
+                if first < min_x {
+                    min_x = first;
+                }
+                if last + 1 > max_x {
+                    max_x = last + 1;
+                }
+            }
+        }
+        if min_x < max_x && min_y < max_y {
+            Some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+        } else {
+            None
         }
     }
 }

@@ -1,37 +1,136 @@
-//! Pure-Rust CFF (Type1C) and Type 1 (`eexec`) font outline parsers.
+//! Pure-Rust CFF (Type1C & CIDFontType0C) and Type 1 (`eexec`) font outline parsers.
 //!
-//! Extracts glyph outlines from `/FontFile3 /Subtype /Type1C` and `/FontFile` streams
-//! into `Path`, with strict recursion/operator limits for hostile PDF safety.
+//! Extracts glyph outlines from `/FontFile3` (`/Subtype /Type1C` and `/CIDFontType0C`)
+//! and `/FontFile` streams into `Path`, with strict recursion/operator limits for hostile PDF safety.
 
 use std::collections::HashMap;
 
 use crate::limits::Limits;
 use crate::path::Path;
 
-const MAX_CS_DEPTH: usize = 16;
-const MAX_CS_OPS: usize = 10_000;
+const MAX_CS_DEPTH: usize = 24;
+const MAX_CS_OPS: usize = 20_000;
 
-/// Standard CFF strings table (partial common prefix; indices >= 391 come from String INDEX).
+/// Complete 391-entry Adobe CFF Standard Strings table (SIDs 0..=390).
+const STD_STRINGS: &[&str] = &[
+    ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent",
+    "ampersand", "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma",
+    "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question",
+    "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+    "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+    "bracketright", "asciicircum", "underscore", "quoteleft", "a", "b", "c", "d", "e", "f",
+    "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w",
+    "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde", "exclamdown", "cent",
+    "sterling", "fraction", "yen", "florin", "section", "currency", "quotesingle",
+    "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright", "fi", "fl", "endash",
+    "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet", "quotesinglbase",
+    "quotedblbase", "quotedblright", "guillemotright", "ellipsis", "perthousand",
+    "questiondown", "grave", "acute", "circumflex", "tilde", "macron", "breve", "dotaccent",
+    "dieresis", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "emdash", "AE",
+    "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine", "ae", "dotlessi", "lslash",
+    "oslash", "oe", "germandbls", "onesuperior", "logicalnot", "mu", "trademark", "Eth",
+    "onehalf", "plusminus", "Thorn", "onequarter", "divide", "brokenbar", "degree", "thorn",
+    "threequarters", "twosuperior", "registered", "minus", "eth", "multiply", "threesuperior",
+    "copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring", "Atilde",
+    "Ccedilla", "Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex",
+    "Idieresis", "Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis", "Ograve",
+    "Otilde", "Scaron", "Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute", "Ydieresis",
+    "Zcaron", "aacute", "acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla",
+    "eacute", "ecircumflex", "edieresis", "egrave", "iacute", "icircumflex", "idieresis",
+    "igrave", "ntilde", "oacute", "ocircumflex", "odieresis", "ograve", "otilde", "scaron",
+    "uacute", "ucircumflex", "udieresis", "ugrave", "yacute", "ydieresis", "zcaron",
+    "exclamsmall", "Hungarumlautsmall", "dollaroldstyle", "dollarsuperior", "ampersandsmall",
+    "Acutesmall", "parenleftsuperior", "parenrightsuperior", "twodotenleader",
+    "onedotenleader", "zerooldstyle", "oneoldstyle", "twooldstyle", "threeoldstyle",
+    "fouroldstyle", "fiveoldstyle", "sixoldstyle", "sevenoldstyle", "eightoldstyle",
+    "nineoldstyle", "commasuperior", "threequartersemdash", "periodsuperior",
+    "questionsmall", "asuperior", "bsuperior", "centsuperior", "dsuperior", "esuperior",
+    "isuperior", "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior", "ssuperior",
+    "tsuperior", "ff", "ffi", "ffl", "parenleftinferior", "parenrightinferior",
+    "Circumflexsmall", "hyphensuperior", "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall",
+    "Esmall", "Fsmall", "Gsmall", "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall",
+    "Nsmall", "Osmall", "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall",
+    "Wsmall", "Xsmall", "Ysmall", "Zsmall", "colonmonetary", "onefitted", "rupiah",
+    "Tildesmall", "exclamdownsmall", "centoldstyle", "Lslashsmall", "Scaronsmall",
+    "Zcaronsmall", "Dieresissmall", "Brevesmall", "Caronsmall", "Dotaccentsmall",
+    "Macronsmall", "figuredash", "hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall",
+    "questiondownsmall", "oneeighth", "threeeighths", "fiveeighths", "seveneighths",
+    "onethird", "twothirds", "zerosuperior", "foursuperior", "fivesuperior", "sixsuperior",
+    "sevensuperior", "eightsuperior", "ninesuperior", "zeroinferior", "oneinferior",
+    "twoinferior", "threeinferior", "fourinferior", "fiveinferior", "sixinferior",
+    "seveninferior", "eightinferior", "nineinferior", "centinferior", "dollarinferior",
+    "periodinferior", "commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall",
+    "Atildesmall", "Adieresissmall", "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall",
+    "Eacutesmall", "Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall",
+    "Icircumflexsmall", "Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall",
+    "Oacutesmall", "Ocircumflexsmall", "Otildesmall", "Odieresissmall", "OEsmall",
+    "Oslashsmall", "Ugravesmall", "Uacutesmall", "Ucircumflexsmall", "Udieresissmall",
+    "Yacutesmall", "Thornsmall", "Ydieresissmall", "001.000", "001.001", "001.002", "001.003",
+    "Black", "Bold", "Book", "Light", "Medium", "Regular", "Roman", "Semibold",
+];
+
 fn std_string(sid: u16) -> Option<&'static str> {
-    const TABLE: &[&str] = &[
-        ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent",
-        "ampersand", "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma",
-        "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six",
-        "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question",
-        "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-        "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
-        "bracketright", "asciicircum", "underscore", "quoteleft", "a", "b", "c", "d", "e", "f",
-        "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w",
-        "x", "y", "z",
-    ];
-    TABLE.get(sid as usize).copied()
+    STD_STRINGS.get(sid as usize).copied()
 }
 
-/// Parsed bare CFF or Type 1 font holding glyph outlines indexed by glyph name and GID.
+/// Predefined CFF Expert charset SIDs (excluding GID 0 = .notdef).
+const EXPERT_CHARSET: &[u16] = &[
+    1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242,
+    243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258,
+    259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 271, 272, 273, 274,
+    275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
+    293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310,
+    311, 312, 313, 314, 315, 316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325,
+    326, 150, 164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
+    341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358,
+    359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376,
+    377, 378,
+];
+
+/// Predefined CFF Expert Subset charset SIDs (excluding GID 0 = .notdef).
+const EXPERT_SUBSET_CHARSET: &[u16] = &[
+    1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242, 243, 244, 245, 246,
+    247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263,
+    264, 265, 266, 109, 110, 267, 268, 269, 270, 272, 300, 301, 302, 305, 314, 315, 158, 155,
+    163, 320, 321, 322, 323, 324, 325, 326, 150, 164, 169, 327, 328, 329, 330, 331, 332, 333,
+    334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346,
+];
+
+/// Adobe CFF Appendix C / PostScript Expert Encoding table (code -> CFF Standard String SID).
+const EXPERT_ENCODING: &[(u8, u16)] = &[
+    (32, 1), (33, 229), (34, 230), (36, 231), (37, 232), (38, 233), (39, 234), (40, 235),
+    (41, 236), (42, 237), (43, 238), (44, 13), (45, 14), (46, 15), (47, 99),
+    (48, 239), (49, 240), (50, 241), (51, 242), (52, 243), (53, 244), (54, 245), (55, 246),
+    (56, 247), (57, 248),
+    (58, 27), (59, 28), (60, 249), (61, 250), (62, 251), (63, 252),
+    (65, 253), (66, 254), (67, 255), (68, 256), (69, 257), (73, 258), (76, 259), (77, 260),
+    (78, 261), (79, 262), (82, 263), (83, 264), (84, 265),
+    (86, 266), (87, 109), (88, 110), (89, 267), (90, 268),
+    (91, 269), (93, 270), (94, 271), (95, 272), (96, 273),
+    (97, 274), (98, 275), (99, 276), (100, 277), (101, 278), (102, 279), (103, 280),
+    (104, 281), (105, 282), (106, 283), (107, 284), (108, 285), (109, 286), (110, 287),
+    (111, 288), (112, 289), (113, 290), (114, 291), (115, 292), (116, 293), (117, 294),
+    (118, 295), (119, 296), (120, 297), (121, 298), (122, 299),
+    (123, 300), (124, 301), (125, 302), (126, 303),
+    (161, 304), (162, 305), (163, 306), (166, 307), (167, 308), (168, 309), (169, 310),
+    (170, 311), (172, 312), (175, 313), (178, 314), (179, 315), (188, 158), (189, 155),
+    (190, 163), (191, 319), (194, 316), (195, 317), (196, 318),
+    (224, 347), (225, 348), (226, 349), (227, 350), (228, 351), (229, 352), (230, 353),
+    (231, 354), (232, 355), (233, 356), (234, 357), (235, 358), (236, 359), (237, 360),
+    (238, 361), (239, 362), (240, 363), (241, 364), (242, 365), (243, 366), (244, 367),
+    (245, 368), (246, 369), (247, 370), (248, 371), (249, 372), (250, 373), (251, 374),
+    (252, 375), (253, 376), (254, 377), (255, 378),
+];
+
+/// Parsed bare CFF or Type 1 font holding glyph outlines indexed by glyph name, CID, and GID.
 #[derive(Debug, Clone, Default)]
 pub struct CffOrType1Font {
     pub glyphs_by_name: HashMap<String, Path>,
+    pub glyphs_by_cid: HashMap<u16, Path>,
     pub glyphs_by_gid: Vec<Path>,
+    pub builtin_encoding: HashMap<u8, String>,
+    pub is_cid: bool,
     pub scale: f64,
 }
 
@@ -43,11 +142,38 @@ impl CffOrType1Font {
                 return Some(p.clone());
             }
         }
+        if code < 256 {
+            if let Some(n) = self.builtin_encoding.get(&(code as u8)) {
+                if let Some(p) = self.glyphs_by_name.get(n) {
+                    return Some(p.clone());
+                }
+            }
+        }
         self.glyphs_by_gid.get(code as usize).cloned()
+    }
+
+    pub fn outline_cid(&self, cid: u16) -> Option<Path> {
+        if let Some(p) = self.glyphs_by_cid.get(&cid) {
+            return Some(p.clone());
+        }
+        self.glyphs_by_gid.get(cid as usize).cloned()
     }
 }
 
-/// Parse a bare CFF (`Type1C`) font program.
+struct FontDictInfo<'a> {
+    local_subrs: Vec<&'a [u8]>,
+    scale: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SeacReq {
+    adx: f64,
+    ady: f64,
+    bchar: u8,
+    achar: u8,
+}
+
+/// Parse a bare CFF (`Type1C` or `CIDFontType0C`) font program.
 pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
     if data.len() < 4 {
         return None;
@@ -62,17 +188,31 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
     let (gsubrs, _) = read_cff_index(data, after_strings).unwrap_or((Vec::new(), after_strings));
 
     let top = top_dicts.first()?;
-    let mut charset_off: Option<usize> = None;
+    let mut charset_off: usize = 0; // default ISOAdobe
+    let mut encoding_off: usize = 0; // default StandardEncoding
     let mut charstrings_off: Option<usize> = None;
     let mut private_info: Option<(usize, usize)> = None;
     let mut matrix_scale = 0.001f64;
+    let mut top_has_matrix = false;
+    let mut is_cid = false;
+    let mut fd_array_off: Option<usize> = None;
+    let mut fd_select_off: Option<usize> = None;
 
     parse_cff_dict(top, |op, ops| match op {
-        15 => charset_off = ops.first().map(|&v| v as usize),
-        17 => charstrings_off = ops.first().map(|&v| v as usize),
+        15 => {
+            if let Some(&v) = ops.first() {
+                charset_off = v.max(0.0) as usize;
+            }
+        }
+        16 => {
+            if let Some(&v) = ops.first() {
+                encoding_off = v.max(0.0) as usize;
+            }
+        }
+        17 => charstrings_off = ops.first().map(|&v| v.max(0.0) as usize),
         18 => {
             if ops.len() >= 2 {
-                private_info = Some((ops[1] as usize, ops[0] as usize));
+                private_info = Some((ops[1].max(0.0) as usize, ops[0].max(0.0) as usize));
             }
         }
         1207 => {
@@ -80,9 +220,13 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
             if let Some(&sx) = ops.first() {
                 if sx.abs() > 1e-9 && sx.is_finite() {
                     matrix_scale = sx;
+                    top_has_matrix = true;
                 }
             }
         }
+        1230 => is_cid = true, // ROS (12, 30)
+        1236 => fd_array_off = ops.first().map(|&v| v.max(0.0) as usize), // FDArray (12, 36)
+        1237 => fd_select_off = ops.first().map(|&v| v.max(0.0) as usize), // FDSelect (12, 37)
         _ => {}
     });
 
@@ -90,21 +234,42 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
     let (charstrings, _) = read_cff_index(data, cs_off)?;
     let n_glyphs = charstrings.len();
 
-    let mut local_subrs: Vec<&[u8]> = Vec::new();
-    if let Some((poff, psize)) = private_info {
-        if poff + psize <= data.len() {
-            let pdict = &data[poff..poff + psize];
-            let mut subr_rel = None;
-            parse_cff_dict(pdict, |op, ops| {
-                if op == 19 {
-                    subr_rel = ops.first().map(|&v| v as usize);
-                }
-            });
-            if let Some(rel) = subr_rel {
-                if let Some((ls, _)) = read_cff_index(data, poff.saturating_add(rel)) {
-                    local_subrs = ls;
+    let default_local_subrs = read_private_subrs(data, private_info);
+    let mut fd_infos: Vec<FontDictInfo<'_>> = Vec::new();
+    let mut gid_to_fd: Vec<usize> = Vec::new();
+
+    if is_cid {
+        if let Some(fda_off) = fd_array_off {
+            if let Some((fds, _)) = read_cff_index(data, fda_off) {
+                for fd_bytes in fds {
+                    let mut pinfo = None;
+                    let mut fd_scale = matrix_scale;
+                    parse_cff_dict(fd_bytes, |op, ops| match op {
+                        18 => {
+                            if ops.len() >= 2 {
+                                pinfo = Some((ops[1].max(0.0) as usize, ops[0].max(0.0) as usize));
+                            }
+                        }
+                        1207 => {
+                            if let Some(&sx) = ops.first() {
+                                if sx.abs() > 1e-9 && sx.is_finite() {
+                                    // Per Adobe CFF Spec §18, FDArray FontMatrix concatenates with Top DICT FontMatrix.
+                                    let prod = matrix_scale * sx;
+                                    fd_scale = if top_has_matrix && prod.abs() >= 1e-5 { prod } else { sx };
+                                }
+                            }
+                        }
+                        _ => {}
+                    });
+                    fd_infos.push(FontDictInfo {
+                        local_subrs: read_private_subrs(data, pinfo),
+                        scale: fd_scale,
+                    });
                 }
             }
+        }
+        if let Some(fds_off) = fd_select_off {
+            gid_to_fd = parse_fd_select(data, fds_off, n_glyphs);
         }
     }
 
@@ -120,20 +285,262 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
         }
     };
 
-    let mut gid_to_name: Vec<String> = vec![String::new(); n_glyphs];
-    if n_glyphs > 0 {
-        gid_to_name[0] = ".notdef".to_string();
+    // Parse charset (GID -> SID for non-CID, or GID -> CID for CID-keyed CFF).
+    let gid_to_sid = parse_cff_charset(data, charset_off, n_glyphs);
+
+    let mut font = CffOrType1Font {
+        is_cid,
+        scale: matrix_scale,
+        ..Default::default()
+    };
+
+    let mut seac_fixups: Vec<(usize, SeacReq)> = Vec::new();
+    for (gid, cs) in charstrings.iter().enumerate() {
+        let (lsubrs, scale) = if is_cid && !fd_infos.is_empty() {
+            let fd_idx = gid_to_fd.get(gid).copied().unwrap_or(0);
+            if let Some(info) = fd_infos.get(fd_idx) {
+                (info.local_subrs.as_slice(), info.scale)
+            } else {
+                (default_local_subrs.as_slice(), matrix_scale)
+            }
+        } else {
+            (default_local_subrs.as_slice(), matrix_scale)
+        };
+        let mut runner = CharStringRunner {
+            path: Path::new(),
+            x: 0.0,
+            y: 0.0,
+            scale,
+            stack: Vec::with_capacity(48),
+            ps_stack: Vec::with_capacity(8),
+            flex_pts: Vec::new(),
+            in_flex: false,
+            n_stems: 0,
+            has_width: false,
+            ops: 0,
+            seac: None,
+            limits,
+            local_subrs: lsubrs,
+            global_subrs: &gsubrs,
+        };
+        let _ = runner.exec_type2(cs, 0);
+        if let Some(req) = runner.seac {
+            seac_fixups.push((gid, req));
+        }
+        if is_cid {
+            let cid = gid_to_sid.get(gid).copied().unwrap_or(gid as u16);
+            font.glyphs_by_cid.insert(cid, runner.path.clone());
+        } else if let Some(&sid) = gid_to_sid.get(gid) {
+            let name = get_str(sid);
+            if !name.is_empty() {
+                font.glyphs_by_name.insert(name, runner.path.clone());
+            }
+        }
+        font.glyphs_by_gid.push(runner.path);
     }
-    if let Some(off) = charset_off {
-        if off > 2 && off < data.len() {
+
+    // Parse built-in encoding for non-CID CFF fonts.
+    if !is_cid {
+        match encoding_off {
+            0 => {
+                for (code, name) in crate::font::standard_encoding_names() {
+                    font.builtin_encoding.insert(code, name.to_string());
+                }
+            }
+            1 => {
+                for &(code, sid) in EXPERT_ENCODING {
+                    if let Some(name) = std_string(sid) {
+                        font.builtin_encoding.insert(code, name.to_string());
+                    }
+                }
+            }
+            off if off > 1 && off < data.len() => {
+                let raw_fmt = data[off];
+                let fmt = raw_fmt & 0x7F;
+                let has_supp = (raw_fmt & 0x80) != 0;
+                let mut p = off + 1;
+                if fmt == 0 && p < data.len() {
+                    let n_codes = data[p] as usize;
+                    p += 1;
+                    for k in 0..n_codes {
+                        if p >= data.len() {
+                            break;
+                        }
+                        let code = data[p];
+                        p += 1;
+                        let gid = k + 1;
+                        if let Some(&sid) = gid_to_sid.get(gid) {
+                            let name = get_str(sid);
+                            if !name.is_empty() {
+                                font.builtin_encoding.insert(code, name);
+                            }
+                        }
+                    }
+                } else if fmt == 1 && p < data.len() {
+                    let n_ranges = data[p] as usize;
+                    p += 1;
+                    let mut gid = 1usize;
+                    for _ in 0..n_ranges {
+                        if p + 1 >= data.len() {
+                            break;
+                        }
+                        let first = data[p];
+                        let n_left = data[p + 1] as usize;
+                        p += 2;
+                        for k in 0..=n_left {
+                            if gid >= n_glyphs {
+                                break;
+                            }
+                            if let Some(code) = first.checked_add(k as u8) {
+                                if let Some(&sid) = gid_to_sid.get(gid) {
+                                    let name = get_str(sid);
+                                    if !name.is_empty() {
+                                        font.builtin_encoding.insert(code, name);
+                                    }
+                                }
+                            }
+                            gid += 1;
+                        }
+                    }
+                }
+                if has_supp && p < data.len() {
+                    let n_sups = data[p] as usize;
+                    p += 1;
+                    for _ in 0..n_sups {
+                        if p + 2 >= data.len() {
+                            break;
+                        }
+                        let code = data[p];
+                        let sid = u16::from_be_bytes([data[p + 1], data[p + 2]]);
+                        p += 3;
+                        let name = get_str(sid);
+                        if !name.is_empty() {
+                            font.builtin_encoding.insert(code, name);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Apply Type 2 `seac` composite accents.
+        for (gid, req) in seac_fixups {
+            if let Some(mut comp) = build_seac_path(&font.glyphs_by_name, req, matrix_scale) {
+                if let Some(slot) = font.glyphs_by_gid.get_mut(gid) {
+                    *slot = comp.clone();
+                }
+                if let Some(&sid) = gid_to_sid.get(gid) {
+                    let name = get_str(sid);
+                    if !name.is_empty() {
+                        font.glyphs_by_name.insert(name, std::mem::take(&mut comp));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(font)
+}
+
+fn read_private_subrs<'a>(data: &'a [u8], private_info: Option<(usize, usize)>) -> Vec<&'a [u8]> {
+    let Some((poff, psize)) = private_info else {
+        return Vec::new();
+    };
+    if poff.saturating_add(psize) > data.len() {
+        return Vec::new();
+    }
+    let pdict = &data[poff..poff + psize];
+    let mut subr_rel = None;
+    parse_cff_dict(pdict, |op, ops| {
+        if op == 19 {
+            subr_rel = ops.first().map(|&v| v.max(0.0) as usize);
+        }
+    });
+    if let Some(rel) = subr_rel {
+        if let Some((ls, _)) = read_cff_index(data, poff.saturating_add(rel)) {
+            return ls;
+        }
+    }
+    Vec::new()
+}
+
+fn parse_fd_select(data: &[u8], off: usize, n_glyphs: usize) -> Vec<usize> {
+    if off >= data.len() {
+        return vec![0; n_glyphs];
+    }
+    let fmt = data[off];
+    let mut out = vec![0usize; n_glyphs];
+    match fmt {
+        0 => {
+            let avail = (data.len() - (off + 1)).min(n_glyphs);
+            for gid in 0..avail {
+                out[gid] = data[off + 1 + gid] as usize;
+            }
+        }
+        3 => {
+            if off + 3 > data.len() {
+                return out;
+            }
+            let n_ranges = u16::from_be_bytes([data[off + 1], data[off + 2]]) as usize;
+            let mut p = off + 3;
+            for _ in 0..n_ranges {
+                if p + 5 > data.len() {
+                    break;
+                }
+                let first = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+                let fd = data[p + 2] as usize;
+                let next_first = u16::from_be_bytes([data[p + 3], data[p + 4]]) as usize;
+                p += 3;
+                let lo = first.min(n_glyphs);
+                let hi = next_first.min(n_glyphs);
+                for slot in &mut out[lo..hi] {
+                    *slot = fd;
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_cff_charset(data: &[u8], charset_off: usize, n_glyphs: usize) -> Vec<u16> {
+    let mut gid_to_sid = vec![0u16; n_glyphs];
+    if n_glyphs == 0 {
+        return gid_to_sid;
+    }
+    match charset_off {
+        0 => {
+            // ISOAdobe predefined charset (SIDs 1..=228)
+            for gid in 1..n_glyphs.min(229) {
+                gid_to_sid[gid] = gid as u16;
+            }
+        }
+        1 => {
+            for (i, &sid) in EXPERT_CHARSET.iter().enumerate() {
+                let gid = i + 1;
+                if gid >= n_glyphs {
+                    break;
+                }
+                gid_to_sid[gid] = sid;
+            }
+        }
+        2 => {
+            for (i, &sid) in EXPERT_SUBSET_CHARSET.iter().enumerate() {
+                let gid = i + 1;
+                if gid >= n_glyphs {
+                    break;
+                }
+                gid_to_sid[gid] = sid;
+            }
+        }
+        off if off > 2 && off < data.len() => {
             let fmt = data[off];
             let mut p = off + 1;
             let mut gid = 1usize;
             match fmt {
                 0 => {
                     while gid < n_glyphs && p + 1 < data.len() {
-                        let sid = u16::from_be_bytes([data[p], data[p + 1]]);
-                        gid_to_name[gid] = get_str(sid);
+                        gid_to_sid[gid] = u16::from_be_bytes([data[p], data[p + 1]]);
                         gid += 1;
                         p += 2;
                     }
@@ -147,7 +554,7 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
                             if gid >= n_glyphs {
                                 break;
                             }
-                            gid_to_name[gid] = get_str(sid.saturating_add(k as u16));
+                            gid_to_sid[gid] = sid.saturating_add(k as u16);
                             gid += 1;
                         }
                     }
@@ -161,7 +568,7 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
                             if gid >= n_glyphs {
                                 break;
                             }
-                            gid_to_name[gid] = get_str(sid.saturating_add(k as u16));
+                            gid_to_sid[gid] = sid.saturating_add(k as u16);
                             gid += 1;
                         }
                     }
@@ -169,33 +576,20 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
                 _ => {}
             }
         }
+        _ => {}
     }
+    gid_to_sid
+}
 
-    let mut font = CffOrType1Font {
-        scale: matrix_scale,
-        ..Default::default()
-    };
-    for (gid, cs) in charstrings.iter().enumerate() {
-        let mut runner = CharStringRunner {
-            path: Path::new(),
-            x: 0.0,
-            y: 0.0,
-            scale: matrix_scale,
-            stack: Vec::with_capacity(48),
-            n_stems: 0,
-            ops: 0,
-            limits,
-            local_subrs: &local_subrs,
-            global_subrs: &gsubrs,
-        };
-        let _ = runner.exec_type2(cs, 0);
-        if gid < gid_to_name.len() && !gid_to_name[gid].is_empty() {
-            font.glyphs_by_name
-                .insert(gid_to_name[gid].clone(), runner.path.clone());
-        }
-        font.glyphs_by_gid.push(runner.path);
-    }
-    Some(font)
+fn build_seac_path(glyphs: &HashMap<String, Path>, req: SeacReq, scale: f64) -> Option<Path> {
+    let bname = crate::font::standard_encoding_name(req.bchar)?;
+    let aname = crate::font::standard_encoding_name(req.achar)?;
+    let base = glyphs.get(bname)?;
+    let accent = glyphs.get(aname)?;
+    let mut out = base.clone();
+    let shifted = accent.transform([1.0, 0.0, 0.0, 1.0, req.adx * scale, req.ady * scale]);
+    out.append(&shifted);
+    Some(out)
 }
 
 fn read_cff_index(data: &[u8], offset: usize) -> Option<(Vec<&[u8]>, usize)> {
@@ -280,7 +674,6 @@ fn parse_cff_dict(bytes: &[u8], mut on_op: impl FnMut(u16, &[f64])) {
                 i += 5;
             }
             30 => {
-                // Real number nibbles
                 i += 1;
                 let mut s = String::new();
                 'nib: while i < bytes.len() {
@@ -331,8 +724,13 @@ struct CharStringRunner<'a> {
     y: f64,
     scale: f64,
     stack: Vec<f64>,
+    ps_stack: Vec<f64>,
+    flex_pts: Vec<(f64, f64)>,
+    in_flex: bool,
     n_stems: usize,
+    has_width: bool,
     ops: usize,
+    seac: Option<SeacReq>,
     limits: &'a Limits,
     local_subrs: &'a [&'a [u8]],
     global_subrs: &'a [&'a [u8]],
@@ -342,7 +740,11 @@ impl<'a> CharStringRunner<'a> {
     fn rmove(&mut self, dx: f64, dy: f64) {
         self.x += dx;
         self.y += dy;
-        self.path.move_to(self.x * self.scale, self.y * self.scale);
+        if self.in_flex {
+            self.flex_pts.push((self.x, self.y));
+        } else {
+            self.path.move_to(self.x * self.scale, self.y * self.scale);
+        }
     }
 
     fn rline(&mut self, dx: f64, dy: f64) {
@@ -374,6 +776,22 @@ impl<'a> CharStringRunner<'a> {
         );
     }
 
+    #[inline]
+    fn strip_opt_width(&mut self, odd_means_width: bool) -> usize {
+        if !self.has_width {
+            self.has_width = true;
+            let has = if odd_means_width {
+                self.stack.len() % 2 == 1
+            } else {
+                self.stack.len() % 2 == 0
+            };
+            if has && !self.stack.is_empty() {
+                return 1;
+            }
+        }
+        0
+    }
+
     fn exec_type2(&mut self, cs: &[u8], depth: usize) -> Option<()> {
         if depth > MAX_CS_DEPTH {
             return None;
@@ -388,21 +806,24 @@ impl<'a> CharStringRunner<'a> {
             match b {
                 1 | 3 | 18 | 23 => {
                     // hstem / vstem / hstemhm / vstemhm
-                    self.n_stems += self.stack.len() / 2;
+                    let start = self.strip_opt_width(true);
+                    self.n_stems += self.stack.len().saturating_sub(start) / 2;
                     self.stack.clear();
                     i += 1;
                 }
                 19 | 20 => {
                     // hintmask / cntrmask
-                    self.n_stems += self.stack.len() / 2;
+                    let start = self.strip_opt_width(true);
+                    self.n_stems += self.stack.len().saturating_sub(start) / 2;
                     self.stack.clear();
                     i += 1 + (self.n_stems + 7) / 8;
                 }
                 4 => {
                     // vmoveto
-                    let n = self.stack.len();
-                    let dy = self.stack.get(n.saturating_sub(1)).copied().unwrap_or(0.0);
-                    self.rmove(0.0, dy);
+                    let start = self.strip_opt_width(false);
+                    if let Some(&dy) = self.stack.get(start) {
+                        self.rmove(0.0, dy);
+                    }
                     self.stack.clear();
                     i += 1;
                 }
@@ -416,23 +837,9 @@ impl<'a> CharStringRunner<'a> {
                     self.stack.clear();
                     i += 1;
                 }
-                6 => {
-                    // hlineto
-                    let mut horiz = true;
-                    let vals = std::mem::take(&mut self.stack);
-                    for v in vals {
-                        if horiz {
-                            self.rline(v, 0.0);
-                        } else {
-                            self.rline(0.0, v);
-                        }
-                        horiz = !horiz;
-                    }
-                    i += 1;
-                }
-                7 => {
-                    // vlineto
-                    let mut horiz = false;
+                6 | 7 => {
+                    // hlineto / vlineto
+                    let mut horiz = b == 6;
                     let vals = std::mem::take(&mut self.stack);
                     for v in vals {
                         if horiz {
@@ -462,7 +869,6 @@ impl<'a> CharStringRunner<'a> {
                     i += 1;
                 }
                 10 => {
-                    // callsubr
                     if let Some(idx) = self.stack.pop() {
                         let bias = subr_bias(self.local_subrs.len());
                         let real = idx as isize + bias;
@@ -472,26 +878,144 @@ impl<'a> CharStringRunner<'a> {
                     }
                     i += 1;
                 }
-                11 => return Some(()), // return
+                11 => return Some(()),
+                12 => {
+                    let sub = cs.get(i + 1).copied().unwrap_or(0);
+                    i += 2;
+                    match sub {
+                        34 if self.stack.len() >= 7 => {
+                            // hflex
+                            let s = std::mem::take(&mut self.stack);
+                            self.rcurve(s[0], 0.0, s[1], s[2], s[3], 0.0);
+                            self.rcurve(s[4], 0.0, s[5], -s[2], s[6], 0.0);
+                        }
+                        35 if self.stack.len() >= 12 => {
+                            // flex
+                            let s = std::mem::take(&mut self.stack);
+                            self.rcurve(s[0], s[1], s[2], s[3], s[4], s[5]);
+                            self.rcurve(s[6], s[7], s[8], s[9], s[10], s[11]);
+                        }
+                        36 if self.stack.len() >= 9 => {
+                            // hflex1
+                            let s = std::mem::take(&mut self.stack);
+                            let dy_end = -(s[1] + s[3] + s[7]);
+                            self.rcurve(s[0], s[1], s[2], s[3], s[4], 0.0);
+                            self.rcurve(s[5], 0.0, s[6], s[7], s[8], dy_end);
+                        }
+                        37 if self.stack.len() >= 11 => {
+                            // flex1
+                            let s = std::mem::take(&mut self.stack);
+                            let dx_sum = s[0] + s[2] + s[4] + s[6] + s[8];
+                            let dy_sum = s[1] + s[3] + s[5] + s[7] + s[9];
+                            let (dx6, dy6) = if dx_sum.abs() > dy_sum.abs() {
+                                (s[10], -dy_sum)
+                            } else {
+                                (-dx_sum, s[10])
+                            };
+                            self.rcurve(s[0], s[1], s[2], s[3], s[4], s[5]);
+                            self.rcurve(s[6], s[7], s[8], s[9], dx6, dy6);
+                        }
+                        _ => {
+                            self.stack.clear();
+                        }
+                    }
+                }
                 14 => {
+                    // endchar (optional width + optional seac 4 args)
+                    let rem_len = self.stack.len();
+                    let start = if !self.has_width && (rem_len == 1 || rem_len == 5) {
+                        self.has_width = true;
+                        1
+                    } else {
+                        0
+                    };
+                    if rem_len >= start + 4 {
+                        self.seac = Some(SeacReq {
+                            adx: self.stack[start],
+                            ady: self.stack[start + 1],
+                            bchar: self.stack[start + 2] as u8,
+                            achar: self.stack[start + 3] as u8,
+                        });
+                    }
                     self.path.close();
-                    return Some(()); // endchar
+                    return Some(());
                 }
                 21 => {
                     // rmoveto
-                    let n = self.stack.len();
-                    if n >= 2 {
-                        self.rmove(self.stack[n - 2], self.stack[n - 1]);
+                    let start = self.strip_opt_width(true);
+                    if self.stack.len() >= start + 2 {
+                        self.rmove(self.stack[start], self.stack[start + 1]);
                     }
                     self.stack.clear();
                     i += 1;
                 }
                 22 => {
                     // hmoveto
-                    let n = self.stack.len();
-                    let dx = self.stack.get(n.saturating_sub(1)).copied().unwrap_or(0.0);
-                    self.rmove(dx, 0.0);
+                    let start = self.strip_opt_width(false);
+                    if let Some(&dx) = self.stack.get(start) {
+                        self.rmove(dx, 0.0);
+                    }
                     self.stack.clear();
+                    i += 1;
+                }
+                24 => {
+                    // rcurveline
+                    let s = std::mem::take(&mut self.stack);
+                    let mut k = 0;
+                    while k + 7 < s.len() {
+                        self.rcurve(s[k], s[k + 1], s[k + 2], s[k + 3], s[k + 4], s[k + 5]);
+                        k += 6;
+                    }
+                    if k + 1 < s.len() {
+                        self.rline(s[k], s[k + 1]);
+                    }
+                    i += 1;
+                }
+                25 => {
+                    // rlinecurve
+                    let s = std::mem::take(&mut self.stack);
+                    let mut k = 0;
+                    while k + 7 < s.len() {
+                        self.rline(s[k], s[k + 1]);
+                        k += 2;
+                    }
+                    if k + 5 < s.len() {
+                        self.rcurve(s[k], s[k + 1], s[k + 2], s[k + 3], s[k + 4], s[k + 5]);
+                    }
+                    i += 1;
+                }
+                26 => {
+                    // vvcurveto
+                    let s = std::mem::take(&mut self.stack);
+                    let mut k = 0;
+                    let mut dx1 = if s.len() % 4 == 1 {
+                        k = 1;
+                        s[0]
+                    } else {
+                        0.0
+                    };
+                    while k + 3 < s.len() {
+                        self.rcurve(dx1, s[k], s[k + 1], s[k + 2], 0.0, s[k + 3]);
+                        dx1 = 0.0;
+                        k += 4;
+                    }
+                    i += 1;
+                }
+                27 => {
+                    // hhcurveto
+                    let s = std::mem::take(&mut self.stack);
+                    let mut k = 0;
+                    let mut dy1 = if s.len() % 4 == 1 {
+                        k = 1;
+                        s[0]
+                    } else {
+                        0.0
+                    };
+                    while k + 3 < s.len() {
+                        self.rcurve(s[k], dy1, s[k + 1], s[k + 2], s[k + 3], 0.0);
+                        dy1 = 0.0;
+                        k += 4;
+                    }
                     i += 1;
                 }
                 28 => {
@@ -503,13 +1027,29 @@ impl<'a> CharStringRunner<'a> {
                     i += 3;
                 }
                 29 => {
-                    // callgsubr
                     if let Some(idx) = self.stack.pop() {
                         let bias = subr_bias(self.global_subrs.len());
                         let real = idx as isize + bias;
                         if real >= 0 && (real as usize) < self.global_subrs.len() {
                             self.exec_type2(self.global_subrs[real as usize], depth + 1);
                         }
+                    }
+                    i += 1;
+                }
+                30 | 31 => {
+                    // vhcurveto (30) / hvcurveto (31)
+                    let s = std::mem::take(&mut self.stack);
+                    let mut k = 0;
+                    let mut horiz = b == 31;
+                    while k + 3 < s.len() {
+                        let extra = if k + 5 == s.len() { s[k + 4] } else { 0.0 };
+                        if horiz {
+                            self.rcurve(s[k], 0.0, s[k + 1], s[k + 2], extra, s[k + 3]);
+                        } else {
+                            self.rcurve(0.0, s[k], s[k + 1], s[k + 2], s[k + 3], extra);
+                        }
+                        horiz = !horiz;
+                        k += if k + 5 == s.len() { 5 } else { 4 };
                     }
                     i += 1;
                 }
@@ -534,16 +1074,12 @@ impl<'a> CharStringRunner<'a> {
                     i += 2;
                 }
                 255 => {
-                    // 16.16 fixed point
                     if i + 5 > cs.len() {
                         break;
                     }
                     let raw = i32::from_be_bytes([cs[i + 1], cs[i + 2], cs[i + 3], cs[i + 4]]);
                     self.stack.push(raw as f64 / 65536.0);
                     i += 5;
-                }
-                12 => {
-                    i += 2;
                 }
                 _ => i += 1,
             }
@@ -568,8 +1104,9 @@ impl<'a> CharStringRunner<'a> {
                     i += 1;
                 }
                 4 => {
-                    let dy = self.stack.last().copied().unwrap_or(0.0);
-                    self.rmove(0.0, dy);
+                    if let Some(&dy) = self.stack.last() {
+                        self.rmove(0.0, dy);
+                    }
                     self.stack.clear();
                     i += 1;
                 }
@@ -581,14 +1118,16 @@ impl<'a> CharStringRunner<'a> {
                     i += 1;
                 }
                 6 => {
-                    let dx = self.stack.first().copied().unwrap_or(0.0);
-                    self.rline(dx, 0.0);
+                    if let Some(&dx) = self.stack.first() {
+                        self.rline(dx, 0.0);
+                    }
                     self.stack.clear();
                     i += 1;
                 }
                 7 => {
-                    let dy = self.stack.first().copied().unwrap_or(0.0);
-                    self.rline(0.0, dy);
+                    if let Some(&dy) = self.stack.first() {
+                        self.rline(0.0, dy);
+                    }
                     self.stack.clear();
                     i += 1;
                 }
@@ -625,21 +1164,121 @@ impl<'a> CharStringRunner<'a> {
                     let sub = cs.get(i + 1).copied().unwrap_or(0);
                     i += 2;
                     match sub {
+                        0 | 1 | 2 => {
+                            // dotsection / vstem3 / hstem3
+                            self.stack.clear();
+                        }
+                        6 => {
+                            // seac: asb adx ady bchar achar
+                            if self.stack.len() >= 5 {
+                                let n = self.stack.len();
+                                self.seac = Some(SeacReq {
+                                    adx: self.stack[n - 4] - self.stack[n - 5],
+                                    ady: self.stack[n - 3],
+                                    bchar: self.stack[n - 2] as u8,
+                                    achar: self.stack[n - 1] as u8,
+                                });
+                            }
+                            self.stack.clear();
+                        }
                         7 => {
-                            // sbw
+                            // sbw: sbx sby wx wy
+                            if self.stack.len() >= 4 {
+                                self.x = self.stack[0];
+                                self.y = self.stack[1];
+                            }
                             self.stack.clear();
                         }
                         12 => {
                             // div
-                            if let (Some(b_v), Some(a_v)) = (self.stack.pop(), self.stack.pop()) {
-                                self.stack.push(if b_v != 0.0 { a_v / b_v } else { 0.0 });
+                            if let (Some(bv), Some(av)) = (self.stack.pop(), self.stack.pop()) {
+                                self.stack.push(if bv != 0.0 { av / bv } else { 0.0 });
                             }
+                        }
+                        16 => {
+                            // callothersubr: arg1..argN n othersubr#
+                            if self.stack.len() >= 2 {
+                                let othersubr = self.stack.pop().unwrap_or(0.0) as i32;
+                                let n_args = (self.stack.pop().unwrap_or(0.0) as usize)
+                                    .min(self.stack.len());
+                                let start = self.stack.len() - n_args;
+                                let args: Vec<f64> = self.stack.drain(start..).collect();
+                                match othersubr {
+                                    1 => {
+                                        self.in_flex = true;
+                                        self.flex_pts.clear();
+                                    }
+                                    2 => {
+                                        // Flex point captured by preceding rmoveto
+                                    }
+                                    0 => {
+                                        self.in_flex = false;
+                                        if self.flex_pts.len() >= 7 {
+                                            let p = &self.flex_pts;
+                                            self.path.cubic_to(
+                                                p[1].0 * self.scale,
+                                                p[1].1 * self.scale,
+                                                p[2].0 * self.scale,
+                                                p[2].1 * self.scale,
+                                                p[3].0 * self.scale,
+                                                p[3].1 * self.scale,
+                                                0.008,
+                                                self.limits,
+                                            ).ok();
+                                            self.path.cubic_to(
+                                                p[4].0 * self.scale,
+                                                p[4].1 * self.scale,
+                                                p[5].0 * self.scale,
+                                                p[5].1 * self.scale,
+                                                p[6].0 * self.scale,
+                                                p[6].1 * self.scale,
+                                                0.008,
+                                                self.limits,
+                                            ).ok();
+                                            self.x = p[6].0;
+                                            self.y = p[6].1;
+                                        }
+                                        self.flex_pts.clear();
+                                        // Push final x, y onto ps_stack in reverse for subsequent pops
+                                        if args.len() >= 3 {
+                                            self.ps_stack.push(args[2]);
+                                            self.ps_stack.push(args[1]);
+                                        }
+                                    }
+                                    3 => {
+                                        // Hint replacement: push 3
+                                        self.ps_stack.push(3.0);
+                                    }
+                                    _ => {
+                                        for v in args.into_iter().rev() {
+                                            self.ps_stack.push(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        17 => {
+                            // pop
+                            let v = self.ps_stack.pop().unwrap_or(0.0);
+                            self.stack.push(v);
+                        }
+                        33 => {
+                            // setcurrentpoint
+                            if self.stack.len() >= 2 {
+                                self.x = self.stack[self.stack.len() - 2];
+                                self.y = self.stack[self.stack.len() - 1];
+                            }
+                            self.stack.clear();
                         }
                         _ => {}
                     }
                 }
                 13 => {
-                    // hsbw (lsb, wx)
+                    // hsbw (sbx, wx)
+                    if !self.stack.is_empty() {
+                        self.x = self.stack[0];
+                        self.y = 0.0;
+                    }
                     self.stack.clear();
                     i += 1;
                 }
@@ -655,8 +1294,25 @@ impl<'a> CharStringRunner<'a> {
                     i += 1;
                 }
                 22 => {
-                    let dx = self.stack.first().copied().unwrap_or(0.0);
-                    self.rmove(dx, 0.0);
+                    if let Some(&dx) = self.stack.first() {
+                        self.rmove(dx, 0.0);
+                    }
+                    self.stack.clear();
+                    i += 1;
+                }
+                30 => {
+                    // vhcurveto: dy1 dx2 dy2 dx3
+                    if self.stack.len() >= 4 {
+                        self.rcurve(0.0, self.stack[0], self.stack[1], self.stack[2], self.stack[3], 0.0);
+                    }
+                    self.stack.clear();
+                    i += 1;
+                }
+                31 => {
+                    // hvcurveto: dx1 dx2 dy2 dy3
+                    if self.stack.len() >= 4 {
+                        self.rcurve(self.stack[0], 0.0, self.stack[1], self.stack[2], 0.0, self.stack[3]);
+                    }
                     self.stack.clear();
                     i += 1;
                 }
@@ -712,6 +1368,10 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
     } else {
         find_subslice(data, b"eexec").map(|p| p + 5)?
     };
+    let header = &data[..eexec_start.min(data.len())];
+    let scale = parse_type1_font_matrix_scale(header).unwrap_or(0.001);
+    let builtin_encoding = parse_type1_encoding(header);
+
     let eexec_end = if len2 > 0 && eexec_start + len2 <= data.len() {
         eexec_start + len2
     } else {
@@ -746,13 +1406,24 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
     }
     let body = &dec[4..]; // skip 4 random eexec prefix bytes
 
-    // Parse /lenIV (default 4)
     let len_iv = find_int_after(body, b"/lenIV").unwrap_or(4).max(0) as usize;
 
-    // Extract /Subrs if present
+    // Extract /Subrs if present (stop before /CharStrings, duplicate /Subrs, or `noaccess`).
     let mut subrs_owned: Vec<Vec<u8>> = Vec::new();
     if let Some(sp) = find_subslice(body, b"/Subrs") {
-        let slice = &body[sp..];
+        let rest = &body[sp..];
+        let after_hdr = 6.min(rest.len());
+        let mut sub_end = rest.len();
+        if let Some(pos) = find_subslice(&rest[after_hdr..], b"/CharStrings") {
+            sub_end = sub_end.min(after_hdr + pos);
+        }
+        if let Some(pos) = find_subslice(&rest[after_hdr..], b"/Subrs") {
+            sub_end = sub_end.min(after_hdr + pos);
+        }
+        if let Some(pos) = find_subslice(&rest[after_hdr..], b"noaccess") {
+            sub_end = sub_end.min(after_hdr + pos);
+        }
+        let slice = &rest[..sub_end];
         let count = find_int_after(slice, b"/Subrs").unwrap_or(0).clamp(0, 4096) as usize;
         subrs_owned.resize(count, Vec::new());
         let mut p = 0;
@@ -765,7 +1436,7 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
                 let abs = start + bin_start;
                 if idx < subrs_owned.len() && abs + n_bytes <= slice.len() {
                     let dec_cs = decrypt_type1(&slice[abs..abs + n_bytes], 4330);
-                    if len_iv < dec_cs.len() {
+                    if len_iv <= dec_cs.len() {
                         subrs_owned[idx] = dec_cs[len_iv..].to_vec();
                     }
                     p = abs + n_bytes;
@@ -781,13 +1452,15 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
     let cs_pos = find_subslice(body, b"/CharStrings")?;
     let cs_slice = &body[cs_pos..];
     let mut font = CffOrType1Font {
-        scale: 0.001,
+        builtin_encoding,
+        scale,
         ..Default::default()
     };
+    let mut seac_fixups: Vec<(String, SeacReq)> = Vec::new();
 
     let mut i = 0;
     while i < cs_slice.len() {
-        if cs_slice[i] == b'/' && cs_slice[i..].starts_with(b"/") {
+        if cs_slice[i] == b'/' {
             let name_start = i + 1;
             let mut j = name_start;
             while j < cs_slice.len() && !matches!(cs_slice[j], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
@@ -807,13 +1480,21 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
                                 y: 0.0,
                                 scale: font.scale,
                                 stack: Vec::with_capacity(32),
+                                ps_stack: Vec::with_capacity(8),
+                                flex_pts: Vec::new(),
+                                in_flex: false,
                                 n_stems: 0,
+                                has_width: false,
                                 ops: 0,
+                                seac: None,
                                 limits,
                                 local_subrs: &subr_refs,
                                 global_subrs: &[],
                             };
                             let _ = runner.exec_type1(&dec_cs[len_iv..], 0);
+                            if let Some(req) = runner.seac {
+                                seac_fixups.push((name.clone(), req));
+                            }
                             font.glyphs_by_name.insert(name, runner.path);
                         }
                         i = abs + n_bytes;
@@ -827,7 +1508,59 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
         }
     }
 
+    for (name, req) in seac_fixups {
+        if let Some(comp) = build_seac_path(&font.glyphs_by_name, req, font.scale) {
+            font.glyphs_by_name.insert(name, comp);
+        }
+    }
+
     (!font.glyphs_by_name.is_empty()).then_some(font)
+}
+
+fn parse_type1_font_matrix_scale(header: &[u8]) -> Option<f64> {
+    let pos = find_subslice(header, b"/FontMatrix")?;
+    let rest = &header[pos + 11..];
+    let lb = rest.iter().position(|&b| b == b'[' || b == b'{')?;
+    let rb = rest[lb + 1..].iter().position(|&b| b == b']' || b == b'}')?;
+    let inside = std::str::from_utf8(&rest[lb + 1..lb + 1 + rb]).ok()?;
+    let sx: f64 = inside.split_whitespace().next()?.parse().ok()?;
+    (sx.abs() > 1e-9 && sx.is_finite()).then_some(sx)
+}
+
+fn parse_type1_encoding(header: &[u8]) -> HashMap<u8, String> {
+    let mut map = HashMap::new();
+    let Some(pos) = find_subslice(header, b"/Encoding") else {
+        return map;
+    };
+    let rest = &header[pos + 9..];
+    let text = String::from_utf8_lossy(&rest[..rest.len().min(32 * 1024)]);
+    if text.contains("StandardEncoding") {
+        for (code, name) in crate::font::standard_encoding_names() {
+            map.insert(code, name.to_string());
+        }
+        return map;
+    }
+    let mut toks = text.split_whitespace();
+    while let Some(tok) = toks.next() {
+        if tok == "dup" {
+            if let (Some(code_s), Some(name_s), Some(put_s)) =
+                (toks.next(), toks.next(), toks.next())
+            {
+                if put_s == "put" && name_s.starts_with('/') {
+                    if let Ok(code) = code_s.parse::<u16>() {
+                        if code < 256 {
+                            map.insert(code as u8, name_s[1..].to_string());
+                        }
+                    }
+                }
+            }
+        } else if tok == "readonly" || tok == "def" {
+            if !map.is_empty() {
+                break;
+            }
+        }
+    }
+    map
 }
 
 fn decrypt_type1(data: &[u8], mut r: u16) -> Vec<u8> {

@@ -1,7 +1,7 @@
 {
   "id": "velopdf",
   "orden": 99,
-  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2 vía hayro-jbig2 (MIT/Apache-2.0)",
+  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2 vía hayro-jbig2 y JPEG 2000 vía hayro-jpeg2000 (MIT/Apache-2.0)",
   "autor": "velopdf",
   "repo": "https://github.com/velopdf/velopdf",
   "comando": "estandar",
@@ -9,8 +9,8 @@
     {
       "de": "reader-core",
       "tipo": "piezas",
-      "que": "decodificador JBIG2 puro en Rust mediante hayro-jbig2 (MIT/Apache-2.0)",
-      "prueba": "https://crates.io/crates/hayro-jbig2"
+      "que": "decodificadores JBIG2 y JPEG 2000 puros en Rust mediante hayro-jbig2 y hayro-jpeg2000 (MIT/Apache-2.0)",
+      "prueba": "https://crates.io/crates/hayro-jpeg2000"
     }
   ]
 }

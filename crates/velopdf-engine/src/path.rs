@@ -1,5 +1,5 @@
 use crate::limits::{Limits, PdfError, Result};
-use crate::object::mat_transform_point;
+use crate::object::{mat_invert, mat_transform_point};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FillRule {
@@ -289,6 +289,7 @@ fn mid(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 pub fn stroke_to_path(
     user_path: &Path,
     ctm: [f64; 6],
+    viewport: (u32, u32),
     style: &StrokeStyle,
     limits: &Limits,
 ) -> Result<(Path, f32)> {
@@ -299,28 +300,62 @@ pub fn stroke_to_path(
     let user_width = style.width.max(1.0 / scale).min(2000.0 / scale);
     let half_w = user_width * 0.5;
 
-    // Handle dash patterns in user space (including subpixel dash duty cycle per PDF-Arena `guiones`).
+    // Conservative viewport AABB in user space for clipping off-screen dash segments.
+    let user_clip = mat_invert(ctm).map(|inv| {
+        let vw = viewport.0 as f64;
+        let vh = viewport.1 as f64;
+        let corners = [
+            mat_transform_point(inv, -4.0, -4.0),
+            mat_transform_point(inv, vw + 4.0, -4.0),
+            mat_transform_point(inv, vw + 4.0, vh + 4.0),
+            mat_transform_point(inv, -4.0, vh + 4.0),
+        ];
+        let pad = half_w * 2.0 + 4.0;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        [min_x - pad, min_y - pad, max_x + pad, max_y + pad]
+    });
+
+    // Handle dash patterns in user space (including cap-aware subpixel dash duty cycle).
     let mut alpha_scale = 1.0f32;
     let dashed_path = if !style.dash_array.is_empty() && style.dash_array.iter().any(|&d| d > 0.0) {
-        let mut period_user = 0.0;
-        let mut on_user = 0.0;
-        for (i, &d) in style.dash_array.iter().enumerate() {
-            let v = d.max(0.0);
-            period_user += v;
-            if i % 2 == 0 {
-                on_user += v;
-            }
+        let mut pattern: Vec<f64> = style.dash_array.iter().map(|&d| d.max(0.0)).collect();
+        if pattern.len() % 2 == 1 {
+            let copy = pattern.clone();
+            pattern.extend(copy);
         }
-        if style.dash_array.len() % 2 == 1 {
-            period_user *= 2.0;
-            on_user = period_user * 0.5;
-        }
+        let period_user: f64 = pattern.iter().sum();
         let period_px = period_user * scale;
         if period_user > 0.0 && period_px < 0.5 {
-            alpha_scale = (on_user / period_user).clamp(0.0, 1.0) as f32;
+            let cap_ext = match style.cap {
+                LineCap::Butt => 0.0,
+                LineCap::Square | LineCap::Round => user_width,
+            };
+            let mut eff_off = 0.0;
+            for (i, &d) in pattern.iter().enumerate() {
+                if i % 2 == 1 {
+                    eff_off += (d - cap_ext).max(0.0);
+                }
+            }
+            alpha_scale = ((period_user - eff_off) / period_user).clamp(0.0, 1.0) as f32;
             user_path.clone()
         } else {
-            apply_dashes(user_path, &style.dash_array, style.dash_phase, 1.0, limits)?
+            apply_dashes(
+                user_path,
+                &style.dash_array,
+                style.dash_phase,
+                1.0,
+                user_clip,
+                limits,
+            )?
         }
     } else {
         user_path.clone()
@@ -347,6 +382,13 @@ pub fn stroke_to_path(
 
         let mut pts = sp.points.clone();
         pts.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-9);
+        if sp.closed {
+            while pts.len() > 1
+                && (pts[0].0 - pts[pts.len() - 1].0).hypot(pts[0].1 - pts[pts.len() - 1].1) < 1e-9
+            {
+                pts.pop();
+            }
+        }
         if pts.len() < 2 {
             if style.cap == LineCap::Round {
                 let (cx, cy) = sp.points[0];
@@ -365,10 +407,11 @@ pub fn stroke_to_path(
             if len < 1e-9 {
                 continue;
             }
-            let nx = -dy / len * half_w;
-            let ny = dx / len * half_w;
-            let tx = dx / len * half_w;
-            let ty = dy / len * half_w;
+            let d1 = (dx / len, dy / len);
+            let nx = -d1.1 * half_w;
+            let ny = d1.0 * half_w;
+            let tx = d1.0 * half_w;
+            let ty = d1.1 * half_w;
 
             let (sx0, sy0, sx1, sy1) = if !sp.closed && style.cap == LineCap::Square {
                 let s0 = if i == 0 { (p0.0 - tx, p0.1 - ty) } else { p0 };
@@ -378,11 +421,16 @@ pub fn stroke_to_path(
                 (p0.0, p0.1, p1.0, p1.1)
             };
 
-            out.move_to(sx0 + nx, sy0 + ny);
-            out.line_to(sx1 + nx, sy1 + ny, limits)?;
-            out.line_to(sx1 - nx, sy1 - ny, limits)?;
-            out.line_to(sx0 - nx, sy0 - ny, limits)?;
-            out.close();
+            push_polygon_ccw(
+                &mut out,
+                &[
+                    (sx0 + nx, sy0 + ny),
+                    (sx1 + nx, sy1 + ny),
+                    (sx1 - nx, sy1 - ny),
+                    (sx0 - nx, sy0 - ny),
+                ],
+                limits,
+            )?;
 
             if style.cap == LineCap::Round && !sp.closed && (i == 0 || i + 1 == seg_count) {
                 if i == 0 {
@@ -392,21 +440,97 @@ pub fn stroke_to_path(
                     append_circle(&mut out, p1.0, p1.1, half_w, limits)?;
                 }
             }
-            if (i + 1 < seg_count || sp.closed) && style.join == LineJoin::Round {
-                append_circle(&mut out, p1.0, p1.1, half_w, limits)?;
-            } else if (i + 1 < seg_count || sp.closed) && style.join == LineJoin::Miter {
+            if i + 1 < seg_count || sp.closed {
                 let p2 = pts[(i + 2) % pts.len()];
                 let dx2 = p2.0 - p1.0;
                 let dy2 = p2.1 - p1.1;
                 let len2 = dx2.hypot(dy2);
                 if len2 > 1e-9 {
-                    append_miter_join(&mut out, p1, (dx / len, dy / len), (dx2 / len2, dy2 / len2), half_w, style.miter_limit, limits)?;
+                    let d2 = (dx2 / len2, dy2 / len2);
+                    let cross = d1.0 * d2.1 - d1.1 * d2.0;
+                    let dot = d1.0 * d2.0 + d1.1 * d2.1;
+                    if cross.abs() < 1e-9 && dot > 0.0 {
+                        continue;
+                    }
+                    let lado = if cross > 0.0 { -1.0 } else { 1.0 };
+                    let n1 = (-d1.1 * lado * half_w, d1.0 * lado * half_w);
+                    let n2 = (-d2.1 * lado * half_w, d2.0 * lado * half_w);
+                    match style.join {
+                        LineJoin::Round => {
+                            let a0 = n1.1.atan2(n1.0);
+                            let sweep = -lado * cross.abs().atan2(dot);
+                            let steps = 2 + (24.0 * sweep.abs() / std::f64::consts::PI) as usize;
+                            let mut poly = Vec::with_capacity(steps + 2);
+                            poly.push(p1);
+                            for s in 0..=steps {
+                                let ang = a0 + sweep * (s as f64 / steps as f64);
+                                poly.push((p1.0 + half_w * ang.cos(), p1.1 + half_w * ang.sin()));
+                            }
+                            push_polygon_ccw(&mut out, &poly, limits)?;
+                        }
+                        LineJoin::Miter => {
+                            let half_sin = ((1.0 + dot) * 0.5).max(0.0).sqrt();
+                            if half_sin > 1e-9
+                                && (1.0 / half_sin) <= style.miter_limit
+                                && (1.0 + dot) > 1e-12
+                            {
+                                let inv = 1.0 / (1.0 + dot);
+                                let miter = (p1.0 + (n1.0 + n2.0) * inv, p1.1 + (n1.1 + n2.1) * inv);
+                                push_polygon_ccw(
+                                    &mut out,
+                                    &[p1, (p1.0 + n1.0, p1.1 + n1.1), miter, (p1.0 + n2.0, p1.1 + n2.1)],
+                                    limits,
+                                )?;
+                            } else {
+                                push_polygon_ccw(
+                                    &mut out,
+                                    &[p1, (p1.0 + n1.0, p1.1 + n1.1), (p1.0 + n2.0, p1.1 + n2.1)],
+                                    limits,
+                                )?;
+                            }
+                        }
+                        LineJoin::Bevel => {
+                            push_polygon_ccw(
+                                &mut out,
+                                &[p1, (p1.0 + n1.0, p1.1 + n1.1), (p1.0 + n2.0, p1.1 + n2.1)],
+                                limits,
+                            )?;
+                        }
+                    }
                 }
             }
         }
     }
 
     Ok((out.transform(ctm), alpha_scale))
+}
+
+fn push_polygon_ccw(path: &mut Path, pts: &[(f64, f64)], limits: &Limits) -> Result<()> {
+    if pts.len() < 3 {
+        return Ok(());
+    }
+    let mut area2 = 0.0;
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len();
+        area2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
+    }
+    if area2.abs() < 1e-18 {
+        return Ok(());
+    }
+    if area2 > 0.0 {
+        path.move_to(pts[0].0, pts[0].1);
+        for &p in &pts[1..] {
+            path.line_to(p.0, p.1, limits)?;
+        }
+    } else {
+        let last = pts.len() - 1;
+        path.move_to(pts[last].0, pts[last].1);
+        for &p in pts[..last].iter().rev() {
+            path.line_to(p.0, p.1, limits)?;
+        }
+    }
+    path.close();
+    Ok(())
 }
 
 fn append_circle(path: &mut Path, cx: f64, cy: f64, r: f64, limits: &Limits) -> Result<()> {
@@ -432,44 +556,77 @@ fn append_circle(path: &mut Path, cx: f64, cy: f64, r: f64, limits: &Limits) -> 
     Ok(())
 }
 
-fn append_miter_join(
-    path: &mut Path,
-    v: (f64, f64),
-    u1: (f64, f64),
-    u2: (f64, f64),
-    half_w: f64,
-    miter_limit: f64,
-    limits: &Limits,
-) -> Result<()> {
-    let cross = u1.0 * u2.1 - u1.1 * u2.0;
-    if cross.abs() < 1e-6 {
-        return Ok(());
+fn advance_dash(
+    dist: f64,
+    pattern: &[f64],
+    period: f64,
+    pat_idx: &mut usize,
+    pat_rem: &mut f64,
+    is_on: &mut bool,
+) {
+    if dist <= 0.0 || !dist.is_finite() {
+        return;
     }
-    let sign = if cross > 0.0 { -1.0 } else { 1.0 };
-    let n1 = (-u1.1 * sign * half_w, u1.0 * sign * half_w);
-    let n2 = (-u2.1 * sign * half_w, u2.0 * sign * half_w);
-    let p_a = (v.0 + n1.0, v.1 + n1.1);
-    let p_b = (v.0 + n2.0, v.1 + n2.1);
+    let mut rem = dist % period;
+    if rem <= 1e-12 {
+        return;
+    }
+    let mut guard = 0usize;
+    while rem > *pat_rem + 1e-12 && guard < pattern.len() * 4 + 4 {
+        rem -= *pat_rem;
+        *pat_idx = (*pat_idx + 1) % pattern.len();
+        *pat_rem = pattern[*pat_idx];
+        *is_on = *pat_idx % 2 == 0;
+        guard += 1;
+    }
+    *pat_rem -= rem;
+    if *pat_rem <= 1e-12 {
+        *pat_idx = (*pat_idx + 1) % pattern.len();
+        *pat_rem = pattern[*pat_idx];
+        *is_on = *pat_idx % 2 == 0;
+    }
+}
 
-    // Intersect rays p_a + t*u1 and p_b + s*u2
-    let det = u1.0 * (-u2.1) - u1.1 * (-u2.0);
-    if det.abs() < 1e-9 {
-        return Ok(());
+fn clip_segment_aabb(p0: (f64, f64), p1: (f64, f64), bb: [f64; 4]) -> Option<(f64, f64)> {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, p0.0 - bb[0]),
+        (dx, bb[2] - p0.0),
+        (-dy, p0.1 - bb[1]),
+        (dy, bb[3] - p0.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-18 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
     }
-    let rhs_x = p_b.0 - p_a.0;
-    let rhs_y = p_b.1 - p_a.1;
-    let t = (rhs_x * (-u2.1) - rhs_y * (-u2.0)) / det;
-    let mx = p_a.0 + t * u1.0;
-    let my = p_a.1 + t * u1.1;
-    let miter_len = (mx - v.0).hypot(my - v.1);
-    if miter_len <= miter_limit * half_w && miter_len.is_finite() {
-        path.move_to(v.0, v.1);
-        path.line_to(p_a.0, p_a.1, limits)?;
-        path.line_to(mx, my, limits)?;
-        path.line_to(p_b.0, p_b.1, limits)?;
-        path.close();
+    if t0 <= t1 {
+        Some((t0, t1))
+    } else {
+        None
     }
-    Ok(())
 }
 
 fn apply_dashes(
@@ -477,6 +634,7 @@ fn apply_dashes(
     dash_array: &[f64],
     dash_phase: f64,
     scale: f64,
+    user_clip: Option<[f64; 4]>,
     limits: &Limits,
 ) -> Result<Path> {
     let mut pattern: Vec<f64> = dash_array.iter().map(|&d| (d.max(0.0)) * scale).collect();
@@ -526,7 +684,11 @@ fn apply_dashes(
             sp.points.len() - 1
         };
 
+        let mut hit_limit = false;
         for i in 0..seg_count {
+            if hit_limit {
+                break;
+            }
             let p0 = sp.points[i];
             let p1 = sp.points[(i + 1) % sp.points.len()];
             let dx = p1.0 - p0.0;
@@ -535,14 +697,29 @@ fn apply_dashes(
             if seg_len <= 1e-9 {
                 continue;
             }
+            let (start_len, end_len) = if let Some(bb) = user_clip {
+                match clip_segment_aabb(p0, p1, bb) {
+                    None => {
+                        advance_dash(seg_len, &pattern, period, &mut pat_idx, &mut pat_rem, &mut is_on);
+                        continue;
+                    }
+                    Some((t0, t1)) => (t0 * seg_len, t1 * seg_len),
+                }
+            } else {
+                (0.0, seg_len)
+            };
+            if start_len > 0.0 {
+                advance_dash(start_len, &pattern, period, &mut pat_idx, &mut pat_rem, &mut is_on);
+            }
             let ux = dx / seg_len;
             let uy = dy / seg_len;
-            let mut walked = 0.0;
-            while walked < seg_len - 1e-9 {
+            let mut walked = start_len;
+            while walked < end_len - 1e-9 {
                 if total_emitted >= limits.max_dash_segments {
-                    return Ok(out);
+                    hit_limit = true;
+                    break;
                 }
-                let step = pat_rem.min(seg_len - walked);
+                let step = pat_rem.min(end_len - walked);
                 let s0 = (p0.0 + ux * walked, p0.1 + uy * walked);
                 let s1 = (p0.0 + ux * (walked + step), p0.1 + uy * (walked + step));
                 if is_on {
@@ -568,6 +745,16 @@ fn apply_dashes(
                         break;
                     }
                 }
+            }
+            if !hit_limit && end_len < seg_len {
+                advance_dash(
+                    seg_len - end_len,
+                    &pattern,
+                    period,
+                    &mut pat_idx,
+                    &mut pat_rem,
+                    &mut is_on,
+                );
             }
         }
     }

@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect,
-    RichText, Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke,
+    StrokeKind,
 };
 use velopdf_i18n::TextKey;
 use velopdf_sign::SignatureStatus;
@@ -9,7 +9,7 @@ use crate::app::AzaharPdfApp;
 use crate::document_tab::{format_bytes, CacheKey, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, rail_button, Icon};
 use crate::outline::OutlineItem;
-use crate::theme::{AppPalette, ReadingMode};
+use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette, ReadingMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -101,12 +101,11 @@ pub fn render_left_rail_and_sidebar(
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(app.tr.t(header_key))
-                                .size(12.5)
-                                .strong()
-                                .color(palette.text),
-                        );
+                        ui.label(rich_semibold(
+                            app.tr.t(header_key),
+                            13.0,
+                            palette.text,
+                        ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -259,10 +258,10 @@ fn render_thumbnails(
                         .rect_filled(pill_rect, CornerRadius::same(9), palette.accent);
                 }
                 ui.painter().text(
-                    pill_rect.center(),
+                    pos2(pill_rect.center().x.round(), pill_rect.center().y.round()),
                     Align2::CENTER_CENTER,
                     num_str,
-                    FontId::proportional(11.0),
+                    if selected { font_semibold(12.0) } else { font_regular(12.0) },
                     if selected {
                         Color32::WHITE
                     } else {
@@ -298,7 +297,7 @@ fn render_bookmarks(
                 palette.text_muted.linear_multiply(0.5),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new(empty_text).size(12.0).color(palette.text_muted));
+            ui.label(rich_regular(empty_text, 13.0, palette.text_muted));
         });
         return;
     }
@@ -335,11 +334,11 @@ fn draw_outline_node(
 ) {
     let is_active = item.page_idx == Some(current_page);
     if item.children.is_empty() {
-        let label = RichText::new(&item.title).size(12.0).color(if is_active {
-            palette.accent
+        let label = if is_active {
+            rich_semibold(&item.title, 13.0, palette.accent)
         } else {
-            palette.text
-        });
+            rich_regular(&item.title, 13.0, palette.text)
+        };
         let resp = ui.selectable_label(is_active, label);
         if resp.clicked() {
             if let Some(p) = item.page_idx {
@@ -347,15 +346,12 @@ fn draw_outline_node(
             }
         }
     } else {
-        egui::CollapsingHeader::new(
-            RichText::new(&item.title)
-                .size(12.0)
-                .color(if is_active {
-                    palette.accent
-                } else {
-                    palette.text
-                }),
-        )
+        let header_lbl = if is_active {
+            rich_semibold(&item.title, 13.0, palette.accent)
+        } else {
+            rich_regular(&item.title, 13.0, palette.text)
+        };
+        egui::CollapsingHeader::new(header_lbl)
         .id_salt(("outline", id_salt, &item.title))
         .default_open(true)
         .show(ui, |ui| {
@@ -393,17 +389,9 @@ fn render_properties(
                         .spacing([10.0, 8.0])
                         .show(ui, |ui| {
                             let row = |ui: &mut egui::Ui, label: &str, val: &str| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(palette.text_muted),
-                                );
+                                ui.label(rich_semibold(label, 12.0, palette.text_muted));
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(val).size(11.5).color(palette.text),
-                                    )
-                                    .wrap(),
+                                    egui::Label::new(rich_regular(val, 12.0, palette.text)).wrap(),
                                 );
                                 ui.end_row();
                             };
@@ -452,35 +440,26 @@ fn render_signatures(
     egui::Frame::default()
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            let sign_btn = egui::Button::new(
-                RichText::new(tr.t(TextKey::ToolbarSign))
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
+            let sign_btn = egui::Button::new(rich_semibold(
+                tr.t(TextKey::ToolbarSign),
+                13.0,
+                Color32::WHITE,
+            ))
             .fill(palette.accent)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(6))
-            .min_size(vec2(ui.available_width(), 30.0));
+            .min_size(vec2(ui.available_width(), 32.0));
             if ui.add(sign_btn).clicked() {
                 sign_clicked = true;
             }
             ui.add_space(10.0);
 
             let Some(ref report) = tab.verify_report else {
-                ui.label(
-                    RichText::new(tr.t(TextKey::SigNone))
-                        .size(12.0)
-                        .color(palette.text_muted),
-                );
+                ui.label(rich_regular(tr.t(TextKey::SigNone), 13.0, palette.text_muted));
                 return;
             };
             if report.signatures.is_empty() {
-                ui.label(
-                    RichText::new(tr.t(TextKey::SigNone))
-                        .size(12.0)
-                        .color(palette.text_muted),
-                );
+                ui.label(rich_regular(tr.t(TextKey::SigNone), 13.0, palette.text_muted));
                 return;
             }
 
@@ -504,12 +483,7 @@ fn render_signatures(
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(banner_txt)
-                            .size(11.5)
-                            .strong()
-                            .color(banner_col),
-                    );
+                    ui.label(rich_semibold(banner_txt, 12.0, banner_col));
                 });
             ui.add_space(8.0);
 
@@ -540,71 +514,66 @@ fn render_signatures(
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(format!(
+                                ui.label(rich_semibold(
+                                    format!(
                                         "{} — {}",
                                         sig.field_name,
                                         sig.signer_name.as_deref().unwrap_or(none)
-                                    ))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(badge_color),
-                                );
-                                ui.label(
-                                    RichText::new(status_label)
-                                        .size(11.0)
-                                        .color(badge_color),
-                                );
+                                    ),
+                                    13.0,
+                                    badge_color,
+                                ));
+                                ui.label(rich_regular(status_label, 12.0, badge_color));
                                 ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!(
+                                ui.label(rich_regular(
+                                    format!(
                                         "{}: {}",
                                         tr.t(TextKey::SigIssuer),
                                         sig.issuer_name.as_deref().unwrap_or(none)
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.text_muted),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
+                                    ),
+                                    12.0,
+                                    palette.text_muted,
+                                ));
+                                ui.label(rich_regular(
+                                    format!(
                                         "{}: {}",
                                         tr.t(TextKey::SigDate),
                                         sig.date.as_deref().unwrap_or(none)
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.text_muted),
-                                );
+                                    ),
+                                    12.0,
+                                    palette.text_muted,
+                                ));
                                 if let Some(ref r) = sig.reason {
-                                    ui.label(
-                                        RichText::new(format!("{}: {r}", tr.t(TextKey::SigReason)))
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    );
+                                    ui.label(rich_regular(
+                                        format!("{}: {r}", tr.t(TextKey::SigReason)),
+                                        12.0,
+                                        palette.text_muted,
+                                    ));
                                 }
                                 if let Some(ref loc) = sig.location {
-                                    ui.label(
-                                        RichText::new(format!("{}: {loc}", tr.t(TextKey::SigLocation)))
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    );
+                                    ui.label(rich_regular(
+                                        format!("{}: {loc}", tr.t(TextKey::SigLocation)),
+                                        12.0,
+                                        palette.text_muted,
+                                    ));
                                 }
                                 if let Some(ref sf) = sig.subfilter {
-                                    ui.label(
-                                        RichText::new(format!("{}: {sf}", tr.t(TextKey::SigSubfilter)))
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    );
+                                    ui.label(rich_regular(
+                                        format!("{}: {sf}", tr.t(TextKey::SigSubfilter)),
+                                        12.0,
+                                        palette.text_muted,
+                                    ));
                                 }
                                 let cover = if sig.covers_whole_document {
                                     tr.t(TextKey::SigCoversAll)
                                 } else {
                                     tr.t(TextKey::SigPartialCover)
                                 };
-                                ui.label(
-                                    RichText::new(format!("{}: {cover}", tr.t(TextKey::SigByterange)))
-                                        .size(11.0)
-                                        .color(palette.text_muted),
-                                );
+                                ui.label(rich_regular(
+                                    format!("{}: {cover}", tr.t(TextKey::SigByterange)),
+                                    12.0,
+                                    palette.text_muted,
+                                ));
                             });
                         ui.add_space(6.0);
                     }

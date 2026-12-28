@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, Stroke};
 use velopdf_i18n::TextKey;
 use velopdf_sign::{
     generate_test_p12, load_pkcs12, sign_pdf, SignOptions, SignatureSubFilter, VisibleSignatureRect,
@@ -8,7 +8,7 @@ use velopdf_sign::{
 
 use crate::app::AzaharPdfApp;
 use crate::sidebar::SidebarTab;
-use crate::theme::AppPalette;
+use crate::theme::{rich_regular, rich_semibold, AppPalette};
 
 pub struct SignDialogState {
     pub open: bool,
@@ -103,18 +103,17 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
             ui.set_min_width(440.0);
             let sd = &mut app.sign_dialog;
 
-            ui.label(
-                RichText::new(app.tr.t(TextKey::SignCertLabel))
-                    .size(12.0)
-                    .strong()
-                    .color(palette.text),
-            );
+            ui.label(rich_semibold(
+                app.tr.t(TextKey::SignCertLabel),
+                13.0,
+                palette.text,
+            ));
             ui.horizontal(|ui| {
                 let shown = sd
                     .cert_label
                     .as_deref()
                     .unwrap_or_else(|| app.tr.t(TextKey::SignCertNone));
-                ui.label(RichText::new(shown).size(12.0).color(palette.text_muted));
+                ui.label(rich_regular(shown, 12.0, palette.text_muted));
                 if ui.button(app.tr.t(TextKey::SignCertBrowse)).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("PKCS#12", &["p12", "pfx"])
@@ -148,7 +147,11 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
             });
 
             ui.add_space(8.0);
-            ui.label(RichText::new(app.tr.t(TextKey::SignPasswordLabel)).size(12.0).strong());
+            ui.label(rich_semibold(
+                app.tr.t(TextKey::SignPasswordLabel),
+                13.0,
+                palette.text,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut sd.password)
                     .password(true)
@@ -156,15 +159,19 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
             );
 
             ui.add_space(6.0);
-            ui.label(RichText::new(app.tr.t(TextKey::SignReasonLabel)).size(12.0));
+            ui.label(rich_regular(app.tr.t(TextKey::SignReasonLabel), 13.0, palette.text));
             ui.add(egui::TextEdit::singleline(&mut sd.reason).desired_width(f32::INFINITY));
-            ui.label(RichText::new(app.tr.t(TextKey::SignLocationLabel)).size(12.0));
+            ui.label(rich_regular(app.tr.t(TextKey::SignLocationLabel), 13.0, palette.text));
             ui.add(egui::TextEdit::singleline(&mut sd.location).desired_width(f32::INFINITY));
-            ui.label(RichText::new(app.tr.t(TextKey::SignContactLabel)).size(12.0));
+            ui.label(rich_regular(app.tr.t(TextKey::SignContactLabel), 13.0, palette.text));
             ui.add(egui::TextEdit::singleline(&mut sd.contact).desired_width(f32::INFINITY));
 
             ui.add_space(8.0);
-            ui.label(RichText::new(app.tr.t(TextKey::SignProfileLabel)).size(12.0).strong());
+            ui.label(rich_semibold(
+                app.tr.t(TextKey::SignProfileLabel),
+                13.0,
+                palette.text,
+            ));
             egui::ComboBox::from_id_salt("sig_profile_combo")
                 .width(300.0)
                 .selected_text(match sd.subfilter {
@@ -218,18 +225,17 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(msg).size(11.5).color(col));
+                        ui.label(rich_regular(msg, 12.0, col));
                     });
             }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let apply_btn = egui::Button::new(
-                    RichText::new(app.tr.t(TextKey::SignApplyBtn))
-                        .size(12.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
+                let apply_btn = egui::Button::new(rich_semibold(
+                    app.tr.t(TextKey::SignApplyBtn),
+                    13.0,
+                    Color32::WHITE,
+                ))
                 .fill(palette.accent)
                 .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(7))

@@ -71,6 +71,21 @@ fn pad_to_4(buf: &mut Vec<u8>) {
     }
 }
 
+fn build_manifest_xml() -> &'static [u8] {
+    br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="0.1.0.0" processorArchitecture="*" name="Azahar.PDFReader" type="win32"/>
+  <description>Azahar PDF Reader</description>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#
+}
+
 fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
     assert!(ico.len() >= 6, "icon.ico too short");
     let reserved = read_u16_le(ico, 0);
@@ -81,7 +96,7 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
     assert!(count >= 1, "ICO must contain at least one image");
     assert!(ico.len() >= 6 + count * 16, "ICO directory truncated");
 
-    let mut payloads: Vec<&[u8]> = Vec::with_capacity(count + 1);
+    let mut payloads: Vec<&[u8]> = Vec::with_capacity(count + 2);
     let mut group_dir: Vec<u8> = Vec::with_capacity(6 + count * 14);
     group_dir.extend_from_slice(&0u16.to_le_bytes());
     group_dir.extend_from_slice(&1u16.to_le_bytes());
@@ -104,18 +119,22 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
         group_dir.extend_from_slice(&((i + 1) as u16).to_le_bytes());
     }
     payloads.push(&group_dir);
+    payloads.push(build_manifest_xml());
 
     let mut rsrc = Vec::new();
     let mut relocs = Vec::new();
 
-    // Level 1: Root directory (ID 3 = RT_ICON, ID 14 = RT_GROUP_ICON, sorted ascending)
+    // Level 1: Root directory (ID 3 = RT_ICON, ID 14 = RT_GROUP_ICON, ID 24 = RT_MANIFEST, sorted ascending)
     let _off_l1 = rsrc.len();
-    push_dir_header(&mut rsrc, 2);
+    push_dir_header(&mut rsrc, 3);
     rsrc.extend_from_slice(&3u32.to_le_bytes());
     let l1_icon_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
     rsrc.extend_from_slice(&14u32.to_le_bytes());
     let l1_group_patch = rsrc.len();
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+    rsrc.extend_from_slice(&24u32.to_le_bytes());
+    let l1_manifest_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
 
     // Level 2: RT_ICON directory (IDs 1..=count)
@@ -137,15 +156,25 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
     let l2_group_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
 
-    // Level 3: Language directories (0x0409 = en-US) for count RT_ICONs + 1 RT_GROUP_ICON
-    let total_items = count + 1;
+    // Level 2: RT_MANIFEST directory (ID 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID)
+    let off_l2_manifest = rsrc.len() as u32;
+    write_u32_at(&mut rsrc, l1_manifest_patch, 0x8000_0000 | off_l2_manifest);
+    push_dir_header(&mut rsrc, 1);
+    rsrc.extend_from_slice(&1u32.to_le_bytes());
+    let l2_manifest_patch = rsrc.len();
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+
+    // Level 3: Language directories (0x0409 = en-US) for count RT_ICONs + 1 RT_GROUP_ICON + 1 RT_MANIFEST
+    let total_items = count + 2;
     let mut l3_data_patches = Vec::with_capacity(total_items);
     for i in 0..total_items {
         let off_l3 = rsrc.len() as u32;
         if i < count {
             write_u32_at(&mut rsrc, l2_icon_patches[i], 0x8000_0000 | off_l3);
-        } else {
+        } else if i == count {
             write_u32_at(&mut rsrc, l2_group_patch, 0x8000_0000 | off_l3);
+        } else {
+            write_u32_at(&mut rsrc, l2_manifest_patch, 0x8000_0000 | off_l3);
         }
         push_dir_header(&mut rsrc, 1);
         rsrc.extend_from_slice(&0x0409u32.to_le_bytes());

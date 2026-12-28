@@ -32,6 +32,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        dithering: false,
+        multisampling: 0,
         ..Default::default()
     };
 
@@ -104,5 +106,27 @@ mod tests {
         assert_eq!(rf.entries.len(), recent::MAX_RECENT_FILES);
         assert_eq!(rf.entries[0].file_name, "file_15.pdf");
         assert_eq!(rf.entries[0].page_count, 42);
+    }
+
+    #[test]
+    fn native_fonts_load_into_definitions() {
+        let defs = theme::build_font_definitions();
+        let semi_family = egui::FontFamily::Name(std::sync::Arc::from(theme::FONT_SEMIBOLD));
+        assert!(
+            defs.families.contains_key(&semi_family),
+            "semibold font family should be registered"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let win_dir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            if win_dir.join("Fonts").join("segoeui.ttf").exists() {
+                assert!(defs.font_data.contains_key("azahar_ui_regular"));
+            }
+            if win_dir.join("Fonts").join("seguisb.ttf").exists() {
+                assert!(defs.font_data.contains_key("azahar_ui_semibold"));
+            }
+        }
     }
 }

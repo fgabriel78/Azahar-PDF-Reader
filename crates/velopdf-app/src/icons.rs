@@ -1,9 +1,9 @@
 use eframe::egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui,
 };
 
-use crate::theme::AppPalette;
+use crate::theme::{font_regular, font_semibold, AppPalette};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +149,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 StrokeKind::Middle,
             );
             painter.text(
-                c,
+                pos2(c.x.round(), c.y.round()),
                 Align2::CENTER_CENTER,
                 "1:1",
-                FontId::proportional((7.2 * u).clamp(7.0, 11.0)),
+                font_semibold(9.0),
                 color,
             );
         }
@@ -313,19 +313,41 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Moon => {
-            painter.circle_stroke(c, 5.8 * u, st);
-            painter.circle_filled(p(2.8, -2.2), 3.6 * u, Color32::from_black_alpha(0));
-            let pts: Vec<_> = (0..=16)
+            // Clean closed crescent moon using outer arc + inner concave arc
+            let outer_r = 6.2;
+            let inner_cx = 2.4;
+            let inner_cy = -2.2;
+            let inner_r = 4.9;
+            let steps = 14;
+            let outer_pts: Vec<_> = (0..=steps)
                 .map(|i| {
-                    let a = 0.55 + (i as f32 / 16.0) * std::f32::consts::PI * 1.4;
-                    p(a.cos() * 5.4, a.sin() * 5.4)
+                    let a = 0.25 + (i as f32 / steps as f32) * (std::f32::consts::PI * 1.52);
+                    p(a.cos() * outer_r, a.sin() * outer_r)
                 })
                 .collect();
-            for w in pts.windows(2) {
+            for w in outer_pts.windows(2) {
                 painter.line_segment([w[0], w[1]], st);
             }
-            painter.line_segment([pts[0], p(1.8, 0.2)], thin);
-            painter.line_segment([p(1.8, 0.2), *pts.last().unwrap()], thin);
+            let start = outer_pts[0];
+            let end = *outer_pts.last().unwrap();
+            let a_end = ((end.y - c.y) / u - inner_cy).atan2((end.x - c.x) / u - inner_cx);
+            let a_start = ((start.y - c.y) / u - inner_cy).atan2((start.x - c.x) / u - inner_cx);
+            let mut diff = a_start - a_end;
+            while diff > std::f32::consts::PI {
+                diff -= std::f32::consts::TAU;
+            }
+            while diff < -std::f32::consts::PI {
+                diff += std::f32::consts::TAU;
+            }
+            let inner_pts: Vec<_> = (0..=steps)
+                .map(|i| {
+                    let a = a_end + (i as f32 / steps as f32) * diff;
+                    p(inner_cx + a.cos() * inner_r, inner_cy + a.sin() * inner_r)
+                })
+                .collect();
+            for w in inner_pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
         }
         Icon::EyeCare => {
             let pts = [
@@ -451,12 +473,16 @@ pub fn ribbon_button(
     active: bool,
     enabled: bool,
 ) -> Response {
-    let font = FontId::proportional(11.0);
+    let font = if active {
+        font_semibold(12.0)
+    } else {
+        font_regular(12.0)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), palette.text);
-    let width = (galley.size().x + 16.0).max(52.0);
-    let size = vec2(width, 50.0);
+    let width = (galley.size().x + 18.0).max(56.0);
+    let size = vec2(width, 52.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -492,10 +518,13 @@ pub fn ribbon_button(
     } else {
         palette.text
     };
-    let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 17.5), vec2(20.0, 20.0));
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.center().x.round(), (rect.top() + 18.0).round()),
+        vec2(20.0, 20.0),
+    );
     paint_icon(ui.painter(), icon_rect, icon, fg);
     ui.painter().text(
-        pos2(rect.center().x, rect.bottom() - 10.5),
+        pos2(rect.center().x.round(), (rect.bottom() - 10.0).round()),
         Align2::CENTER_CENTER,
         label,
         font,

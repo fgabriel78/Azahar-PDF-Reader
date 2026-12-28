@@ -1740,6 +1740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayro-jpeg2000"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+dependencies = [
+ "fearless_simd",
+ "image",
+ "moxcms",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4133,9 +4144,11 @@ dependencies = [
  "aes",
  "flate2",
  "hayro-jbig2",
+ "hayro-jpeg2000",
  "jpeg-decoder",
  "md-5",
  "rayon",
+ "sha2",
  "ttf-parser",
 ]
 

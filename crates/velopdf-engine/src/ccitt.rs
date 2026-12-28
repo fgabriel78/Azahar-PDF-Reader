@@ -279,16 +279,33 @@ fn match_code(cur: &BitCursor<'_>, table: &[(u16, u8, u16)]) -> Option<(u16, u8)
     None
 }
 
+fn has_eol_ahead(cur: &BitCursor<'_>) -> bool {
+    let rem = cur.total_bits().saturating_sub(cur.bit_pos);
+    if rem < 12 {
+        return false;
+    }
+    let limit = rem.min(64);
+    let mut zeros = 0usize;
+    for i in 0..limit {
+        let p = cur.bit_pos + i;
+        let b = (cur.data[p / 8] >> (7 - (p % 8))) & 1;
+        if b == 0 {
+            zeros += 1;
+        } else {
+            return zeros >= 11;
+        }
+    }
+    false
+}
+
 fn read_run_length(cur: &mut BitCursor<'_>, is_white: bool, max_iters: usize) -> Option<usize> {
     let mut total = 0usize;
     let term = if is_white { WHITE_TERM } else { BLACK_TERM };
     let makeup = if is_white { WHITE_MAKEUP } else { BLACK_MAKEUP };
     for _ in 0..max_iters {
-        // Check EOL (000000000001)
-        if let Some(p) = cur.peek_bits(12) {
-            if p == 0b000000000001 && cur.total_bits().saturating_sub(cur.bit_pos) >= 12 {
-                return None;
-            }
+        // Check EOL (0..* + 000000000001)
+        if has_eol_ahead(cur) {
+            return None;
         }
         if let Some((val, len)) = match_code(cur, COMMON_MAKEUP) {
             cur.consume(len as usize);
@@ -327,6 +344,144 @@ fn skip_eol(cur: &mut BitCursor<'_>) -> bool {
         }
     }
     false
+}
+
+fn decode_1d_row(cur: &mut BitCursor<'_>, cur_line: &mut [u8], cols: usize) {
+    cur_line.fill(0);
+    let mut x = 0usize;
+    let mut is_white = true;
+    let mut guard = 0usize;
+    while x < cols {
+        guard += 1;
+        if guard > cols + 64 {
+            break;
+        }
+        let Some(run) = read_run_length(cur, is_white, 64) else {
+            break;
+        };
+        let end = x.saturating_add(run).min(cols);
+        if !is_white {
+            cur_line[x..end].fill(1);
+        }
+        x = end;
+        is_white = !is_white;
+    }
+}
+
+fn decode_2d_row(cur: &mut BitCursor<'_>, ref_line: &[u8], cur_line: &mut [u8], cols: usize) {
+    cur_line.fill(0);
+    let mut a0: isize = -1;
+    let mut color: u8 = 0; // 0 = white, 1 = black
+    let mut guard = 0usize;
+    while (a0 < cols as isize) && !cur.at_eof() {
+        guard += 1;
+        if guard > cols * 2 + 64 {
+            break;
+        }
+        if has_eol_ahead(cur) {
+            break;
+        }
+        let b1 = find_b1(ref_line, a0, color, cols);
+        let b2 = find_next_change(ref_line, b1, cols);
+        let start_x = a0.max(0) as usize;
+
+        let Some(bits) = cur.peek_bits(7) else {
+            break;
+        };
+        let rem = cur.total_bits().saturating_sub(cur.bit_pos);
+        // Vertical(0): 1
+        if (bits >> 6) == 1 && rem >= 1 {
+            cur.consume(1);
+            let end = b1.min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if (bits >> 4) == 0b001 && rem >= 3 {
+            // Horizontal: 001 + run(color) + run(1^color)
+            cur.consume(3);
+            let Some(r1) = read_run_length(cur, color == 0, 64) else {
+                break;
+            };
+            let Some(r2) = read_run_length(cur, color != 0, 64) else {
+                break;
+            };
+            let end1 = start_x.saturating_add(r1).min(cols);
+            if start_x < end1 {
+                cur_line[start_x..end1].fill(color);
+            }
+            let end2 = end1.saturating_add(r2).min(cols);
+            if end1 < end2 {
+                cur_line[end1..end2].fill(color ^ 1);
+            }
+            a0 = end2 as isize;
+        } else if (bits >> 3) == 0b0001 && rem >= 4 {
+            // Pass: 0001
+            cur.consume(4);
+            let end = b2.min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+        } else if (bits >> 4) == 0b011 && rem >= 3 {
+            // V(R1): 011
+            cur.consume(3);
+            let end = b1.saturating_add(1).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if (bits >> 4) == 0b010 && rem >= 3 {
+            // V(L1): 010
+            cur.consume(3);
+            let end = b1.saturating_sub(1).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if (bits >> 1) == 0b000011 && rem >= 6 {
+            // V(R2): 000011
+            cur.consume(6);
+            let end = b1.saturating_add(2).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if (bits >> 1) == 0b000010 && rem >= 6 {
+            // V(L2): 000010
+            cur.consume(6);
+            let end = b1.saturating_sub(2).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if bits == 0b0000011 && rem >= 7 {
+            // V(R3): 0000011
+            cur.consume(7);
+            let end = b1.saturating_add(3).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else if bits == 0b0000010 && rem >= 7 {
+            // V(L3): 0000010
+            cur.consume(7);
+            let end = b1.saturating_sub(3).min(cols);
+            if start_x < end {
+                cur_line[start_x..end].fill(color);
+            }
+            a0 = end as isize;
+            color ^= 1;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Decode a CCITTFaxDecode stream into packed 1-bit-per-pixel rows (MSB first).
@@ -368,6 +523,7 @@ pub fn decode_ccitt(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result
 
     if k == 0 {
         // Group 3 1-D (T.4)
+        let mut consecutive_eols = 0usize;
         for _row in 0..target_rows {
             if cur.at_eof() {
                 break;
@@ -375,43 +531,75 @@ pub fn decode_ccitt(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result
             if encoded_byte_align {
                 cur.align_byte();
             }
-            // Optional leading EOL
-            if let Some(p) = cur.peek_bits(12) {
-                if p == 0b000000000001 {
-                    let _ = skip_eol(&mut cur);
-                    if cur.at_eof() {
+            let mut saw_eol = false;
+            if has_eol_ahead(&cur) {
+                saw_eol = true;
+                let _ = skip_eol(&mut cur);
+                consecutive_eols += 1;
+                if cur.at_eof() {
+                    break;
+                }
+                if end_of_block && consecutive_eols >= 3 {
+                    break;
+                }
+                if has_eol_ahead(&cur) {
+                    continue;
+                }
+            }
+            consecutive_eols = 0;
+            decode_1d_row(&mut cur, &mut cur_line, cols);
+            let _ = saw_eol;
+            pack_row(&cur_line, black_is_1, &mut out);
+            if out.len() > limits.max_stream_decode_bytes {
+                return Err(PdfError::LimitExceeded("CCITT output size"));
+            }
+        }
+    } else if k > 0 {
+        // Group 3 2-D (T.4 2-D, /K > 0)
+        let mut consecutive_eols = 0usize;
+        for _row in 0..target_rows {
+            if cur.at_eof() {
+                break;
+            }
+            if encoded_byte_align {
+                cur.align_byte();
+            }
+            let mut saw_eol = false;
+            if has_eol_ahead(&cur) {
+                saw_eol = true;
+                let _ = skip_eol(&mut cur);
+                consecutive_eols += 1;
+                if cur.at_eof() {
+                    break;
+                }
+                if end_of_block && consecutive_eols >= 3 {
+                    break;
+                }
+                if has_eol_ahead(&cur) {
+                    continue;
+                }
+            }
+            consecutive_eols = 0;
+            let Some(tag) = cur.peek_bits(1) else {
+                break;
+            };
+            cur.consume(1);
+            if tag == 1 {
+                decode_1d_row(&mut cur, &mut cur_line, cols);
+            } else {
+                decode_2d_row(&mut cur, &ref_line, &mut cur_line, cols);
+            }
+            if saw_eol && !cur.at_eof() && !has_eol_ahead(&cur) {
+                let max_scan = (cols * 4 + 256).min(cur.total_bits().saturating_sub(cur.bit_pos));
+                for _ in 0..max_scan {
+                    if has_eol_ahead(&cur) {
                         break;
                     }
-                    // Double EOL = EOFB
-                    if end_of_block {
-                        if let Some(p2) = cur.peek_bits(12) {
-                            if p2 == 0b000000000001 {
-                                break;
-                            }
-                        }
-                    }
+                    cur.consume(1);
                 }
-            }
-            cur_line.fill(0);
-            let mut x = 0usize;
-            let mut is_white = true;
-            let mut guard = 0usize;
-            while x < cols {
-                guard += 1;
-                if guard > cols + 64 {
-                    break;
-                }
-                let Some(run) = read_run_length(&mut cur, is_white, 64) else {
-                    break;
-                };
-                let end = x.saturating_add(run).min(cols);
-                if !is_white {
-                    cur_line[x..end].fill(1);
-                }
-                x = end;
-                is_white = !is_white;
             }
             pack_row(&cur_line, black_is_1, &mut out);
+            std::mem::swap(&mut ref_line, &mut cur_line);
             if out.len() > limits.max_stream_decode_bytes {
                 return Err(PdfError::LimitExceeded("CCITT output size"));
             }
@@ -426,123 +614,14 @@ pub fn decode_ccitt(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result
                 cur.align_byte();
             }
             // Check 24-bit EOFB (000000000001 000000000001)
-            if end_of_block {
-                if let Some(p) = cur.peek_bits(12) {
-                    if p == 0b000000000001 {
+            if end_of_block && cur.total_bits().saturating_sub(cur.bit_pos) >= 24 {
+                if let Some(p) = cur.peek_bits(24) {
+                    if p == 0x001001 {
                         break;
                     }
                 }
             }
-            cur_line.fill(0);
-            let mut a0: isize = -1;
-            let mut color: u8 = 0; // 0 = white, 1 = black
-            let mut guard = 0usize;
-            while (a0 < cols as isize) && !cur.at_eof() {
-                guard += 1;
-                if guard > cols * 2 + 64 {
-                    break;
-                }
-                let b1 = find_b1(&ref_line, a0, color, cols);
-                let b2 = find_next_change(&ref_line, b1, cols);
-                let start_x = a0.max(0) as usize;
-
-                let Some(bits) = cur.peek_bits(7) else {
-                    break;
-                };
-                let rem = cur.total_bits().saturating_sub(cur.bit_pos);
-                // Vertical(0): 1
-                if (bits >> 6) == 1 && rem >= 1 {
-                    cur.consume(1);
-                    let end = b1.min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if (bits >> 4) == 0b001 && rem >= 3 {
-                    // Horizontal: 001 + run(color) + run(1^color)
-                    cur.consume(3);
-                    let Some(r1) = read_run_length(&mut cur, color == 0, 64) else {
-                        break;
-                    };
-                    let Some(r2) = read_run_length(&mut cur, color != 0, 64) else {
-                        break;
-                    };
-                    let end1 = start_x.saturating_add(r1).min(cols);
-                    if start_x < end1 {
-                        cur_line[start_x..end1].fill(color);
-                    }
-                    let end2 = end1.saturating_add(r2).min(cols);
-                    if end1 < end2 {
-                        cur_line[end1..end2].fill(color ^ 1);
-                    }
-                    a0 = end2 as isize;
-                } else if (bits >> 3) == 0b0001 && rem >= 4 {
-                    // Pass: 0001
-                    cur.consume(4);
-                    let end = b2.min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                } else if (bits >> 4) == 0b011 && rem >= 3 {
-                    // V(R1): 011
-                    cur.consume(3);
-                    let end = b1.saturating_add(1).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if (bits >> 4) == 0b010 && rem >= 3 {
-                    // V(L1): 010
-                    cur.consume(3);
-                    let end = b1.saturating_sub(1).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if (bits >> 1) == 0b000011 && rem >= 6 {
-                    // V(R2): 000011
-                    cur.consume(6);
-                    let end = b1.saturating_add(2).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if (bits >> 1) == 0b000010 && rem >= 6 {
-                    // V(L2): 000010
-                    cur.consume(6);
-                    let end = b1.saturating_sub(2).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if bits == 0b0000011 && rem >= 7 {
-                    // V(R3): 0000011
-                    cur.consume(7);
-                    let end = b1.saturating_add(3).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else if bits == 0b0000010 && rem >= 7 {
-                    // V(L3): 0000010
-                    cur.consume(7);
-                    let end = b1.saturating_sub(3).min(cols);
-                    if start_x < end {
-                        cur_line[start_x..end].fill(color);
-                    }
-                    a0 = end as isize;
-                    color ^= 1;
-                } else {
-                    break;
-                }
-            }
+            decode_2d_row(&mut cur, &ref_line, &mut cur_line, cols);
             pack_row(&cur_line, black_is_1, &mut out);
             std::mem::swap(&mut ref_line, &mut cur_line);
             if out.len() > limits.max_stream_decode_bytes {

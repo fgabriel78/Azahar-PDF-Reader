@@ -83,21 +83,30 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
         let mut lex = Lexer::new(data, off_usize, limits);
         lex.skip_ws_and_comments();
         let next_prev = if lex.remaining().starts_with(b"xref") {
-            let section_trailer = parse_classic_xref(&mut lex, &mut entries, limits)?;
-            // Hybrid PDF: check /XRefStm inside trailer
-            if let Some(stm_off) = section_trailer.get("XRefStm").and_then(|o| o.as_int()) {
-                if stm_off >= 0 && (stm_off as usize) < data.len() {
-                    let _ = parse_xref_stream(data, stm_off as usize, &mut entries, limits);
+            match parse_classic_xref(&mut lex, &mut entries, limits) {
+                Ok(section_trailer) => {
+                    // Hybrid PDF: check /XRefStm inside trailer
+                    if let Some(stm_off) = section_trailer.get("XRefStm").and_then(|o| o.as_int()) {
+                        if stm_off >= 0 && (stm_off as usize) < data.len() {
+                            let _ = parse_xref_stream(data, stm_off as usize, &mut entries, limits);
+                        }
+                    }
+                    let prev = section_trailer
+                        .get("Prev")
+                        .and_then(|o| o.as_int())
+                        .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                    if trailer.is_none() {
+                        trailer = Some(section_trailer);
+                    }
+                    prev
+                }
+                Err(_) => {
+                    if is_first {
+                        return scan_objects_fallback(data, limits);
+                    }
+                    None
                 }
             }
-            let prev = section_trailer
-                .get("Prev")
-                .and_then(|o| o.as_int())
-                .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
-            if trailer.is_none() {
-                trailer = Some(section_trailer);
-            }
-            prev
         } else {
             // Try xref stream
             match parse_xref_stream(data, off_usize, &mut entries, limits) {
@@ -165,7 +174,12 @@ fn parse_classic_xref(
         if (count_tok as usize) > limits.max_objects {
             return Err(PdfError::LimitExceeded("xref subsection count"));
         }
-        for i in 0..count_tok {
+        let mut raw_entries: Vec<(i64, i64, String)> = Vec::new();
+        for _ in 0..count_tok {
+            lex.skip_ws_and_comments();
+            if lex.remaining().starts_with(b"trailer") {
+                break;
+            }
             let Some(Token::Int(offset)) = lex.read_token()? else {
                 break;
             };
@@ -175,7 +189,21 @@ fn parse_classic_xref(
             let Some(Token::Keyword(flag)) = lex.read_token()? else {
                 break;
             };
-            let obj_num = first_tok.saturating_add(i);
+            raw_entries.push((offset, gen, flag));
+        }
+        // Recover from off-by-1 xref subsection start (e.g. `1 N` starting with `0000000000 65535 f`).
+        let base_num = if first_tok == 1
+            && raw_entries.len() >= 2
+            && raw_entries[0].0 == 0
+            && raw_entries[0].1 == 65535
+            && raw_entries[0].2 == "f"
+        {
+            0u32
+        } else {
+            first_tok
+        };
+        for (i, (offset, gen, flag)) in raw_entries.into_iter().enumerate() {
+            let obj_num = base_num.saturating_add(i as u32);
             // Newer incremental updates take precedence: only insert if absent.
             entries.entry(obj_num).or_insert_with(|| {
                 if flag == "n" && offset >= 0 && gen >= 0 && gen <= u16::MAX as i64 {
@@ -324,7 +352,7 @@ fn parse_xref_stream(
 }
 
 /// Fallback linear scan for PDFs with missing or slightly broken `startxref`.
-fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> {
+pub fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> {
     let mut entries = HashMap::new();
     let mut trailer = Dict::new();
     let mut i = 0usize;

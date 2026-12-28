@@ -83,7 +83,16 @@ impl Shading {
             return;
         };
         let w = pixmap.width as usize;
+        let h = pixmap.height as usize;
         let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let (rx0, ry0, rx1, ry1) = if let Some(c) = clip {
+            match c.non_zero_bounds() {
+                Some((a, b, d, e)) => (a as usize, b as usize, d as usize, e as usize),
+                None => return,
+            }
+        } else {
+            (0, 0, w, h)
+        };
 
         let (bbox, background) = match self {
             Shading::FunctionBased { bbox, background, .. }
@@ -97,14 +106,14 @@ impl Shading {
             _ => None,
         };
 
-        pixmap
-            .data
+        pixmap.data[ry0 * w * 4..ry1 * w * 4]
             .par_chunks_mut(w * 4)
             .enumerate()
-            .for_each(|(y, row)| {
+            .for_each(|(dy, row)| {
+                let y = ry0 + dy;
                 let py = y as f64 + 0.5;
                 let row_off = y * w;
-                for x in 0..w {
+                for x in rx0..rx1 {
                     let ca = clip_slice
                         .map(|cs| cs[row_off + x] as f32 / 255.0)
                         .unwrap_or(1.0);
@@ -303,7 +312,7 @@ fn render_mesh(
     pixmap: &mut Pixmap,
     triangles: &[MeshTriangle],
     ctm: [f64; 6],
-    _bbox: Option<[f64; 4]>,
+    bbox: Option<[f64; 4]>,
     alpha: f32,
     mode: BlendMode,
     clip: Option<&ClipMask>,
@@ -311,6 +320,15 @@ fn render_mesh(
     let w = pixmap.width as usize;
     let h = pixmap.height as usize;
     let clip_slice = clip.map(|c| c.alpha.as_slice());
+    let bb = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
+    let inv_ctm = if bb.is_some() {
+        match mat_invert(ctm) {
+            Some(inv) => Some(inv),
+            None => return,
+        }
+    } else {
+        None
+    };
 
     for tri in triangles {
         let p0 = mat_transform_point(ctm, tri.p[0].0, tri.p[0].1);
@@ -341,6 +359,12 @@ fn render_mesh(
                 let w2 = 1.0 - w0 - w1;
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
+                }
+                if let (Some(bb), Some(inv)) = (bb, inv_ctm) {
+                    let (ux, uy) = mat_transform_point(inv, px, py);
+                    if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                        continue;
+                    }
                 }
                 let ca = clip_slice
                     .map(|cs| cs[row_off + x] as f32 / 255.0)

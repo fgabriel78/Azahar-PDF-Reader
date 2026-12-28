@@ -1,6 +1,7 @@
-use aes::cipher::{BlockDecrypt, KeyInit};
-use aes::Aes128;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::{Aes128, Aes256};
 use md5::{Digest as _, Md5};
+use sha2::{Sha256, Sha384, Sha512};
 
 use crate::limits::{PdfError, Result};
 use crate::object::{Dict, ObjRef};
@@ -15,6 +16,7 @@ pub enum CryptMethod {
     None,
     V2Rc4,
     AesV2,
+    AesV3,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +52,7 @@ impl SecurityHandler {
             .unwrap_or(if v == 1 { 40 } else { 128 });
         let key_len_bytes = (length_bits.clamp(40, 256) / 8) as usize;
 
-        if v > 4 || r > 4 {
+        if v > 5 || r > 6 || (v == 5 && r != 5 && r != 6) {
             return Err(PdfError::Encrypted(format!(
                 "unsupported encryption version V={v} R={r}"
             )));
@@ -70,9 +72,13 @@ impl SecurityHandler {
             .and_then(|o| o.as_bool())
             .unwrap_or(true);
 
-        let mut str_method = CryptMethod::V2Rc4;
-        let mut stm_method = CryptMethod::V2Rc4;
-        if v == 4 {
+        let mut str_method = if v == 5 {
+            CryptMethod::AesV3
+        } else {
+            CryptMethod::V2Rc4
+        };
+        let mut stm_method = str_method;
+        if v == 4 || v == 5 {
             let cf = enc.get("CF").and_then(|o| o.as_dict());
             let resolve_cfm = |name: &str| -> CryptMethod {
                 if name == "Identity" {
@@ -81,13 +87,18 @@ impl SecurityHandler {
                 if let Some(cf_dict) = cf {
                     if let Some(sub) = cf_dict.get(name).and_then(|o| o.as_dict()) {
                         match sub.get("CFM").and_then(|o| o.as_name()).unwrap_or("None") {
+                            "AESV3" => return CryptMethod::AesV3,
                             "AESV2" => return CryptMethod::AesV2,
                             "V2" => return CryptMethod::V2Rc4,
                             _ => return CryptMethod::None,
                         }
                     }
                 }
-                CryptMethod::V2Rc4
+                if v == 5 {
+                    CryptMethod::AesV3
+                } else {
+                    CryptMethod::V2Rc4
+                }
             };
             if let Some(s) = enc.get("StrF").and_then(|o| o.as_name()) {
                 str_method = resolve_cfm(s);
@@ -95,6 +106,37 @@ impl SecurityHandler {
             if let Some(s) = enc.get("StmF").and_then(|o| o.as_name()) {
                 stm_method = resolve_cfm(s);
             }
+        }
+
+        // ISO 32000 §7.6.5: if neither strings nor streams are encrypted (e.g. /AuthEvent /EFOpen
+        // with /StrF /Identity /StmF /Identity), opening the document does not require a password.
+        if str_method == CryptMethod::None && stm_method == CryptMethod::None {
+            return Ok(Self {
+                file_key: Vec::new(),
+                version: v,
+                revision: r,
+                key_len_bytes,
+                str_method,
+                stm_method,
+                encrypt_obj_num,
+            });
+        }
+
+        if v == 5 {
+            let ue_val = enc.get("UE").and_then(|o| o.as_bytes()).unwrap_or(&[]);
+            let oe_val = enc.get("OE").and_then(|o| o.as_bytes()).unwrap_or(&[]);
+            let pw = &password[..password.len().min(127)];
+            let file_key = derive_v5_file_key(pw, u_val, ue_val, o_val, oe_val, r)
+                .ok_or_else(|| PdfError::Encrypted("invalid password for AES-256 PDF".to_string()))?;
+            return Ok(Self {
+                file_key,
+                version: v,
+                revision: r,
+                key_len_bytes: 32,
+                str_method,
+                stm_method,
+                encrypt_obj_num,
+            });
         }
 
         let file_key = derive_file_key(
@@ -163,6 +205,10 @@ impl SecurityHandler {
     }
 
     fn decrypt_with_method(&self, obj_ref: ObjRef, data: &[u8], method: CryptMethod) -> Vec<u8> {
+        if method == CryptMethod::AesV3 {
+            return aes256_cbc_decrypt(&self.file_key, data, true)
+                .unwrap_or_else(|| data.to_vec());
+        }
         let mut h = Md5::new();
         h.update(&self.file_key);
         let n = obj_ref.num.to_le_bytes();
@@ -177,7 +223,7 @@ impl SecurityHandler {
         let obj_key = &digest[..key_len];
 
         match method {
-            CryptMethod::None => data.to_vec(),
+            CryptMethod::None | CryptMethod::AesV3 => data.to_vec(),
             CryptMethod::V2Rc4 => rc4(obj_key, data),
             CryptMethod::AesV2 => aes128_cbc_decrypt(obj_key, data).unwrap_or_else(|| data.to_vec()),
         }
@@ -321,6 +367,145 @@ fn aes128_cbc_decrypt(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         if p >= 1 && p <= 16 && p <= out.len() {
             if out[out.len() - p..].iter().all(|&b| b == pad) {
                 out.truncate(out.len() - p);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// ISO 32000-2 §7.6.4.3.3 (R=5) and §7.6.4.3.4 Algorithm 2.B (R=6) file key derivation.
+fn derive_v5_file_key(
+    pw: &[u8],
+    u_val: &[u8],
+    ue_val: &[u8],
+    o_val: &[u8],
+    oe_val: &[u8],
+    revision: i64,
+) -> Option<Vec<u8>> {
+    // 1. Try user password against /U
+    if u_val.len() >= 48 && ue_val.len() >= 32 {
+        let check = hash_r5_r6(pw, &u_val[32..40], &[], revision);
+        if check == u_val[..32] {
+            let key = hash_r5_r6(pw, &u_val[40..48], &[], revision);
+            return aes256_cbc_decrypt_raw(&key, &[0u8; 16], &ue_val[..32], false);
+        }
+    }
+    // 2. Try owner password against /O
+    if o_val.len() >= 48 && oe_val.len() >= 32 && u_val.len() >= 48 {
+        let check = hash_r5_r6(pw, &o_val[32..40], &u_val[..48], revision);
+        if check == o_val[..32] {
+            let key = hash_r5_r6(pw, &o_val[40..48], &u_val[..48], revision);
+            return aes256_cbc_decrypt_raw(&key, &[0u8; 16], &oe_val[..32], false);
+        }
+    }
+    None
+}
+
+fn hash_r5_r6(pw: &[u8], salt: &[u8], u_data: &[u8], revision: i64) -> [u8; 32] {
+    let mut k = {
+        let mut h = Sha256::new();
+        h.update(pw);
+        h.update(salt);
+        h.update(u_data);
+        h.finalize().to_vec()
+    };
+    if revision == 5 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&k[..32]);
+        return out;
+    }
+
+    // Algorithm 2.B (R=6)
+    let mut round = 0usize;
+    loop {
+        let k1_len = pw.len() + k.len() + u_data.len();
+        let mut k1 = Vec::with_capacity(k1_len * 64);
+        for _ in 0..64 {
+            k1.extend_from_slice(pw);
+            k1.extend_from_slice(&k);
+            k1.extend_from_slice(u_data);
+        }
+        let e = aes128_cbc_encrypt_raw(&k[..16], &k[16..32], &k1);
+        let sum_mod3 = e[..16].iter().fold(0u32, |acc, &b| acc + b as u32) % 3;
+        k = match sum_mod3 {
+            0 => Sha256::digest(&e).to_vec(),
+            1 => Sha384::digest(&e).to_vec(),
+            _ => Sha512::digest(&e).to_vec(),
+        };
+        round += 1;
+        if round >= 64 {
+            if let Some(&last) = e.last() {
+                if (last as usize) <= round.saturating_sub(32) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if round >= 1024 {
+            break;
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&k[..32]);
+    out
+}
+
+fn aes128_cbc_encrypt_raw(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let Ok(cipher) = Aes128::new_from_slice(key) else {
+        return Vec::new();
+    };
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(&iv[..16]);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = chunk[i] ^ prev[i];
+        }
+        let mut blk = aes::Block::from(block);
+        cipher.encrypt_block(&mut blk);
+        prev.copy_from_slice(&blk);
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+fn aes256_cbc_decrypt(key: &[u8], data: &[u8], strip_pad: bool) -> Option<Vec<u8>> {
+    if key.len() != 32 || data.len() < 16 {
+        return None;
+    }
+    if data.len() == 16 {
+        return Some(Vec::new());
+    }
+    let iv = &data[..16];
+    let ct = &data[16..];
+    aes256_cbc_decrypt_raw(key, iv, ct, strip_pad)
+}
+
+fn aes256_cbc_decrypt_raw(key: &[u8], iv: &[u8], ct: &[u8], strip_pad: bool) -> Option<Vec<u8>> {
+    if key.len() != 32 || iv.len() != 16 || ct.is_empty() || ct.len() % 16 != 0 {
+        return None;
+    }
+    let cipher = Aes256::new_from_slice(key).ok()?;
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(ct.len());
+    for chunk in ct.chunks_exact(16) {
+        let mut block = aes::Block::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            out.push(block[i] ^ prev[i]);
+        }
+        prev.copy_from_slice(chunk);
+    }
+    if strip_pad {
+        if let Some(&pad) = out.last() {
+            let p = pad as usize;
+            if p >= 1 && p <= 16 && p <= out.len() {
+                if out[out.len() - p..].iter().all(|&b| b == pad) {
+                    out.truncate(out.len() - p);
+                }
             }
         }
     }

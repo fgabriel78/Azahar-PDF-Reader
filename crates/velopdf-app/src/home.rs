@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect,
-    RichText, Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke,
+    StrokeKind,
 };
 use velopdf_i18n::{Language, TextKey};
 
 use crate::app::AzaharPdfApp;
 use crate::document_tab::format_bytes;
 use crate::icons::{icon_button, paint_icon, Icon};
-use crate::theme::AppPalette;
+use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette};
 
 pub enum HomeAction {
     OpenFile,
@@ -52,43 +52,41 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                             ui.add_space(14.0);
                                         }
                                         ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(app.tr.t(TextKey::AppTitle))
-                                                    .size(25.0)
-                                                    .strong()
-                                                    .color(palette.text),
-                                            );
+                                            ui.label(rich_semibold(
+                                                app.tr.t(TextKey::AppTitle),
+                                                26.0,
+                                                palette.text,
+                                            ));
                                             ui.add_space(2.0);
-                                            ui.label(
-                                                RichText::new(app.tr.t(TextKey::HomeSubtitle))
-                                                    .size(13.5)
-                                                    .color(palette.text_muted),
-                                            );
+                                            ui.label(rich_regular(
+                                                app.tr.t(TextKey::HomeSubtitle),
+                                                14.0,
+                                                palette.text_muted,
+                                            ));
                                             ui.add_space(12.0);
                                             ui.horizontal(|ui| {
-                                                let open_btn = egui::Button::new(
-                                                    RichText::new(app.tr.t(TextKey::EmptyOpenBtn))
-                                                        .size(13.5)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
+                                                let open_btn = egui::Button::new(rich_semibold(
+                                                    app.tr.t(TextKey::EmptyOpenBtn),
+                                                    14.0,
+                                                    Color32::WHITE,
+                                                ))
                                                 .fill(palette.accent)
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(CornerRadius::same(7))
-                                                .min_size(vec2(142.0, 34.0));
+                                                .min_size(vec2(148.0, 36.0));
                                                 if ui.add(open_btn).clicked() {
                                                     action = Some(HomeAction::OpenFile);
                                                 }
 
-                                                let sign_btn = egui::Button::new(
-                                                    RichText::new(app.tr.t(TextKey::HomeOpenSign))
-                                                        .size(13.5)
-                                                        .color(palette.text),
-                                                )
+                                                let sign_btn = egui::Button::new(rich_regular(
+                                                    app.tr.t(TextKey::HomeOpenSign),
+                                                    14.0,
+                                                    palette.text,
+                                                ))
                                                 .fill(palette.surface_subtle)
                                                 .stroke(Stroke::new(1.0_f32, palette.border_strong))
                                                 .corner_radius(CornerRadius::same(7))
-                                                .min_size(vec2(132.0, 34.0));
+                                                .min_size(vec2(138.0, 36.0));
                                                 if ui.add(sign_btn).clicked() {
                                                     action = Some(HomeAction::OpenAndSign);
                                                 }
@@ -96,22 +94,21 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                         });
                                     });
                                     ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(app.tr.t(TextKey::HomeDropHint))
-                                            .size(11.5)
-                                            .color(palette.text_muted),
-                                    );
+                                    ui.label(rich_regular(
+                                        app.tr.t(TextKey::HomeDropHint),
+                                        12.0,
+                                        palette.text_muted,
+                                    ));
                                 });
 
                             ui.add_space(16.0);
 
                             // Quick Actions Row
-                            ui.label(
-                                RichText::new(app.tr.t(TextKey::HomeQuickActions))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
+                            ui.label(rich_semibold(
+                                app.tr.t(TextKey::HomeQuickActions),
+                                13.0,
+                                palette.text_muted,
+                                ));
                             ui.add_space(6.0);
                             let card_gap = 12.0;
                             let card_w = ((ui.available_width() - card_gap * 3.0) / 4.0).max(110.0);
@@ -159,8 +156,8 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                     action = Some(HomeAction::ToggleTheme);
                                 }
                                 let lang_label = match app.tr.language() {
-                                    Language::Es => "Español → EN",
-                                    _ => "English → ES",
+                                    Language::Es => "Español / EN",
+                                    _ => "English / ES",
                                 };
                                 if quick_card(
                                     ui,
@@ -191,24 +188,21 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                         let (ic_r, _) =
                                             ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                                         paint_icon(ui.painter(), ic_r, Icon::Recent, palette.accent);
-                                        ui.label(
-                                            RichText::new(app.tr.t(TextKey::RecentTitle))
-                                                .size(14.5)
-                                                .strong()
-                                                .color(palette.text),
-                                        );
+                                        ui.label(rich_semibold(
+                                            app.tr.t(TextKey::RecentTitle),
+                                            15.0,
+                                            palette.text,
+                                        ));
                                         if !app.recent.entries.is_empty() {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     if ui
-                                                        .button(
-                                                            RichText::new(
-                                                                app.tr.t(TextKey::RecentClear),
-                                                            )
-                                                            .size(11.5)
-                                                            .color(palette.text_muted),
-                                                        )
+                                                        .button(rich_regular(
+                                                            app.tr.t(TextKey::RecentClear),
+                                                            12.0,
+                                                            palette.text_muted,
+                                                        ))
                                                         .clicked()
                                                     {
                                                         action = Some(HomeAction::ClearRecent);
@@ -235,18 +229,18 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 palette.text_muted.linear_multiply(0.5),
                                             );
                                             ui.add_space(6.0);
-                                            ui.label(
-                                                RichText::new(app.tr.t(TextKey::RecentEmpty))
-                                                    .size(12.5)
-                                                    .color(palette.text_muted),
-                                            );
+                                            ui.label(rich_regular(
+                                                app.tr.t(TextKey::RecentEmpty),
+                                                13.0,
+                                                palette.text_muted,
+                                            ));
                                             ui.add_space(20.0);
                                         });
                                     } else {
                                         for entry in &app.recent.entries {
                                             let row_w = ui.available_width();
                                             let (row_rect, row_resp) = ui.allocate_exact_size(
-                                                vec2(row_w, 46.0),
+                                                vec2(row_w, 52.0),
                                                 Sense::click(),
                                             );
                                             let hovered = row_resp.hovered();
@@ -260,8 +254,11 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
 
                                             // Red PDF pill badge
                                             let badge_rect = Rect::from_center_size(
-                                                pos2(row_rect.left() + 22.0, row_rect.center().y),
-                                                vec2(32.0, 22.0),
+                                                pos2(
+                                                    (row_rect.left() + 24.0).round(),
+                                                    row_rect.center().y.round(),
+                                                ),
+                                                vec2(36.0, 24.0),
                                             );
                                             ui.painter().rect_filled(
                                                 badge_rect,
@@ -269,25 +266,28 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 palette.pdf_badge_bg,
                                             );
                                             ui.painter().text(
-                                                badge_rect.center(),
+                                                pos2(
+                                                    badge_rect.center().x.round(),
+                                                    badge_rect.center().y.round(),
+                                                ),
                                                 Align2::CENTER_CENTER,
                                                 "PDF",
-                                                FontId::proportional(9.5),
+                                                font_semibold(10.0),
                                                 palette.pdf_badge_fg,
                                             );
 
                                             // Filename + parent path
-                                            let text_left = badge_rect.right() + 12.0;
-                                            let right_meta_w = 152.0;
+                                            let text_left = (badge_rect.right() + 12.0).round();
+                                            let right_meta_w = 166.0;
                                             let text_max = (row_rect.right() - right_meta_w - text_left).max(80.0);
                                             let name_galley = ui.painter().layout(
                                                 entry.file_name.clone(),
-                                                FontId::proportional(13.0),
+                                                font_semibold(14.0),
                                                 palette.text,
                                                 text_max,
                                             );
                                             ui.painter().galley(
-                                                pos2(text_left, row_rect.top() + 8.0),
+                                                pos2(text_left, (row_rect.top() + 7.0).round()),
                                                 name_galley,
                                                 palette.text,
                                             );
@@ -298,12 +298,12 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 .unwrap_or_default();
                                             let path_galley = ui.painter().layout(
                                                 parent_str,
-                                                FontId::proportional(10.5),
+                                                font_regular(12.0),
                                                 palette.text_muted,
                                                 text_max,
                                             );
                                             ui.painter().galley(
-                                                pos2(text_left, row_rect.top() + 26.0),
+                                                pos2(text_left, (row_rect.top() + 27.0).round()),
                                                 path_galley,
                                                 palette.text_muted,
                                             );
@@ -318,10 +318,13 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 format_bytes(entry.file_size)
                                             );
                                             ui.painter().text(
-                                                pos2(row_rect.right() - 40.0, row_rect.center().y),
+                                                pos2(
+                                                    (row_rect.right() - 42.0).round(),
+                                                    row_rect.center().y.round(),
+                                                ),
                                                 Align2::RIGHT_CENTER,
                                                 meta_text,
-                                                FontId::proportional(11.0),
+                                                font_regular(12.0),
                                                 palette.text_muted,
                                             );
 
@@ -427,12 +430,12 @@ fn quick_card(
     let label_max = (rect.right() - (badge.right() + 14.0)).max(40.0);
     let galley = ui.painter().layout(
         label.to_string(),
-        FontId::proportional(12.0),
+        font_regular(13.0),
         palette.text,
         label_max,
     );
-    let y = rect.center().y - galley.size().y * 0.5;
-    ui.painter()
-        .galley(pos2(badge.right() + 10.0, y), galley, palette.text);
+    let x = (badge.right() + 10.0).round();
+    let y = (rect.center().y - galley.size().y * 0.5).round();
+    ui.painter().galley(pos2(x, y), galley, palette.text);
     resp
 }

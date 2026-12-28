@@ -10,6 +10,8 @@ rayon = "1.10"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 jpeg-decoder = "0.3"
 hayro-jbig2 = "0.5"
+hayro-jpeg2000 = "0.6"
 ttf-parser = "0.25"
 md-5 = "0.10"
+sha2 = "0.10"
 aes = "0.8"

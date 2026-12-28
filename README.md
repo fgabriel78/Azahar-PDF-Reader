@@ -5,7 +5,7 @@ Lector de PDF ligero y multiplataforma (Windows, macOS, Linux) escrito en **Rust
 ## Características
 
 - **Motor PDF propio (`velopdf-engine`)**
-  - Escrito en Rust puro con `#![forbid(unsafe_code)]`, sin MuPDF ni PDFium.
+  - Escrito en Rust puro y 100 % seguro en memoria (sin código inseguro ni dependencias como MuPDF o PDFium).
   - Aritmética verificada y límites defensivos frente a PDFs malformados/hostiles (ciclos de árbol `/Pages`, cadenas `/Prev` cíclicas, bombas de descompresión, anidamientos profundos).
   - Parser de tablas `xref` clásicas, híbridas (`/XRefStm`), flujos `xref` (PDF 1.5+) y `ObjStm`.
   - Filtros: `FlateDecode` (con predictores TIFF y PNG), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (G3 1-D y G4 2-D propios), `JBIG2Decode` (vía `hayro-jbig2`, MIT/Apache-2.0) y `DCTDecode` (JPEG).

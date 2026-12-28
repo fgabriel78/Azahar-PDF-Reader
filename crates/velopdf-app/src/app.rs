@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, RichText, Stroke, TextureHandle, TextureOptions};
+use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
 use velopdf_engine::Document;
 use velopdf_i18n::{TextKey, Translator};
 use velopdf_sign::verify_pdf;
@@ -17,7 +17,7 @@ use crate::recent::{paths_equal, RecentFiles};
 use crate::ribbon::{render_top_chrome, RibbonTab};
 use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
 use crate::sign_dialog::{render_sign_dialog, SignDialogState};
-use crate::theme::{apply_theme, composite_page_rgba};
+use crate::theme::{apply_theme, composite_page_rgba, configure_fonts, rich_semibold, AppPalette};
 use crate::viewport::render_viewport;
 
 pub struct RenderRequest {
@@ -55,6 +55,8 @@ pub struct AzaharPdfApp {
     pub app_icon_tex: Option<TextureHandle>,
     last_window_title: String,
     toast: Option<(String, bool, Instant)>,
+    palette: AppPalette,
+    applied_dark_mode: Option<bool>,
 
     tx: Sender<RenderRequest>,
     rx: Receiver<RenderResponse>,
@@ -62,6 +64,7 @@ pub struct AzaharPdfApp {
 
 impl AzaharPdfApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_pdf: Option<PathBuf>) -> Self {
+        configure_fonts(&cc.egui_ctx);
         let tr = Translator::from_system();
         let app_icon_tex = eframe::icon_data::from_png_bytes(crate::APP_ICON_PNG)
             .ok()
@@ -146,6 +149,8 @@ impl AzaharPdfApp {
             app_icon_tex,
             last_window_title: "Azahar PDF Reader".to_string(),
             toast: None,
+            palette: AppPalette::light(),
+            applied_dark_mode: None,
             tx: req_tx,
             rx: res_rx,
         };
@@ -502,7 +507,7 @@ impl AzaharPdfApp {
                     .shadow(palette.card_shadow)
                     .inner_margin(Margin::symmetric(16, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(msg).size(12.0).strong().color(col));
+                        ui.label(rich_semibold(msg, 13.0, col));
                     });
             });
     }
@@ -510,7 +515,11 @@ impl AzaharPdfApp {
 
 impl eframe::App for AzaharPdfApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let palette = apply_theme(ctx, self.dark_mode);
+        if self.applied_dark_mode != Some(self.dark_mode) {
+            self.palette = apply_theme(ctx, self.dark_mode);
+            self.applied_dark_mode = Some(self.dark_mode);
+        }
+        let palette = self.palette;
 
         // Keep native window title in sync
         let app_title = self.tr.t(TextKey::AppTitle);

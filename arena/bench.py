@@ -21,6 +21,8 @@ import time
 
 import numpy as np
 
+from concurrent.futures import ThreadPoolExecutor
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARENA_ROOT = r"C:\Users\fgabr\Dev\pdf-arena"
 DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "velopdf-arena.exe")
@@ -327,6 +329,301 @@ def cmd_monstruos(args):
             print(f"{name:14s} {estado:10s} {abrir_s:>9s} {pag_s:>9s} {px:>12s} {detail[:50]}")
 
 
+REALES_LADO = 800
+REALES_BLOQUE = 8
+REALES_NIVELES = 32
+REALES_UMBRAL = 0.01
+REALES_TINTA = 0.6
+
+
+def to_blocks(img):
+    h, w = img.shape[0] // REALES_BLOQUE, img.shape[1] // REALES_BLOQUE
+    if h == 0 or w == 0:
+        return None
+    return (
+        img[: h * REALES_BLOQUE, : w * REALES_BLOQUE]
+        .reshape(h, REALES_BLOQUE, w, REALES_BLOQUE, 3)
+        .mean((1, 3))
+        .round()
+        .astype(np.uint8)
+    )
+
+
+def reales_distintos(a, b):
+    if abs(a.shape[0] - b.shape[0]) > 1 or abs(a.shape[1] - b.shape[1]) > 1:
+        return 1.0
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    return float((np.abs(a[:h, :w].astype(int) - b[:h, :w]).max(2) > REALES_NIVELES).mean())
+
+
+def reales_tinta(a, b):
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    colores, veces = np.unique(b.reshape(-1, 3).astype(int) @ (65536, 256, 1), return_counts=True)
+    fondo = int(colores[veces.argmax()])
+    fondo = np.array((fondo >> 16, fondo >> 8 & 255, fondo & 255))
+
+    def suave(x):
+        p = np.pad(x[:h, :w].astype(int) - fondo, ((1, 1), (1, 1), (0, 0)), "edge")
+        return sum(p[i : i + h, j : j + w] for i in range(3) for j in range(3))
+
+    sa, sb = suave(a), suave(b)
+    todo = max(np.abs(sa).sum(), np.abs(sb).sum())
+    return float(np.abs(sa - sb).sum() / todo) if todo else 0.0
+
+
+def reales_liso(b):
+    return int(np.ptp(b.astype(int), axis=(0, 1)).max()) <= 2
+
+
+def reales_coinciden(a, b):
+    return reales_distintos(a, b) <= REALES_UMBRAL and reales_tinta(a, b) <= REALES_TINTA
+
+
+def render_judge_mupdf(pdf_path):
+    import pymupdf
+
+    doc = pymupdf.open(pdf_path)
+    try:
+        page = doc[0]
+        r = page.rect
+        denom = max(float(r.width), float(r.height), 1e-6)
+        scale = REALES_LADO / denom
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        return to_blocks(img)
+    finally:
+        doc.close()
+
+
+def render_judge_pdfium(pdf_path):
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(pdf_path)
+    try:
+        page = doc[0]
+        w, h = page.get_size()
+        denom = max(float(w), float(h), 1e-6)
+        scale = REALES_LADO / denom
+        bm = page.render(scale=scale)
+        arr = bm.to_numpy()
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            rgb = arr[:, :, [2, 1, 0]]  # BGR/BGRX -> RGB
+        else:
+            return None
+        return to_blocks(rgb)
+    finally:
+        doc.close()
+
+
+def build_reales_refs(names, pdf_dir, bloques_dir, force=False):
+    os.makedirs(bloques_dir, exist_ok=True)
+    judges = []
+    for jname, mod_name, fn in (
+        ("mupdf", "pymupdf", render_judge_mupdf),
+        ("pdfium", "pypdfium2", render_judge_pdfium),
+    ):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            continue
+        npz_path = os.path.join(bloques_dir, f"ref_{jname}.npz")
+        if force or not os.path.exists(npz_path):
+            print(f"Building reference cache for {jname} ({len(names)} PDFs)...", flush=True)
+            t0 = time.perf_counter()
+            out = {}
+            errs = 0
+            for n in names:
+                p = os.path.join(pdf_dir, f"{n}.pdf")
+                if not os.path.exists(p):
+                    continue
+                try:
+                    blk = fn(p)
+                    if blk is not None:
+                        out[n] = blk
+                except Exception:
+                    errs += 1
+            np.savez_compressed(npz_path, **out)
+            print(
+                f"  Saved {len(out)} refs to {npz_path} ({errs} errs) in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+        judges.append(jname)
+    return judges
+
+
+def cmd_reales(args):
+    corpus_json = os.path.join(ARENA_ROOT, "medir", "reales_corpus.json")
+    pdf_dir = os.path.join(ARENA_ROOT, "out", "reales", "pdfjs", "test", "pdfs")
+    bloques_dir = os.path.join(ARENA_ROOT, "out", "reales", "bloques")
+
+    with open(corpus_json, encoding="utf-8") as f:
+        corpus = json.load(f)["paginas"]
+
+    all_names = sorted(corpus)
+    if args.build_refs or not (
+        os.path.exists(os.path.join(bloques_dir, "ref_mupdf.npz"))
+        or os.path.exists(os.path.join(bloques_dir, "ref_pdfium.npz"))
+    ):
+        build_reales_refs(all_names, pdf_dir, bloques_dir, force=args.build_refs)
+
+    judge_data = {}
+    for jname in ("mupdf", "pdfium"):
+        npz_path = os.path.join(bloques_dir, f"ref_{jname}.npz")
+        if os.path.exists(npz_path):
+            judge_data[jname] = dict(np.load(npz_path))
+    if not judge_data:
+        raise SystemExit("No reference caches found. Install pypdfium2 or pymupdf and run with --build-refs.")
+
+    names = list(all_names)
+    if args.filter:
+        names = [n for n in names if args.filter.lower() in n.lower()]
+    if args.limit:
+        names = names[: args.limit]
+
+    def run_one(name):
+        pdf = os.path.join(pdf_dir, f"{name}.pdf")
+        if not os.path.exists(pdf):
+            return name, "error", 0.0, "missing_pdf", None, None, None
+        with tempfile.TemporaryDirectory(prefix="velopdf_real_") as tmp:
+            prefix = os.path.join(tmp, "r")
+            rc, out, err, dt, timed_out = run_adapter(args.bin, pdf, REALES_LADO, prefix, [1], args.timeout)
+            err_msg = ""
+            render_s = dt
+            for line in out.splitlines():
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if "error" in ev and not err_msg:
+                    err_msg = str(ev["error"])
+                if ev.get("paso") == "pagina" and "s" in ev:
+                    render_s = float(ev["s"])
+            if not err_msg and err:
+                err_msg = err.strip()[:160]
+
+            if timed_out:
+                return name, "cuelgue", render_s, f">{args.timeout}s", None, None, None
+            if is_crash_returncode(rc):
+                return name, "cierre", render_s, f"rc={rc:#x} {err_msg}", None, None, None
+            ppm = prefix + "_p1.ppm"
+            if not os.path.exists(ppm):
+                return name, "error", render_s, err_msg or "sin_salida", None, None, None
+            try:
+                img = leer_ppm(ppm)
+                blocks = to_blocks(img)
+            except Exception as e:
+                return name, "error", render_s, f"ppm_error: {e}", None, None, None
+            if blocks is None:
+                return name, "error", render_s, "empty_blocks", None, None, None
+
+        # Choose reference judges that match entry["jueces"], falling back to all loaded judges.
+        entry_judges = [j for j in corpus[name].get("jueces", []) if j in judge_data and name in judge_data[j]]
+        if not entry_judges:
+            entry_judges = [j for j in judge_data if name in judge_data[j]]
+        if not entry_judges:
+            return name, "skip", render_s, "no_ref", None, None, None
+
+        best_d = 1.0
+        best_t = 1.0
+        best_reason = None
+        for j in entry_judges:
+            ref = judge_data[j][name]
+            d = reales_distintos(blocks, ref)
+            t = reales_tinta(blocks, ref)
+            if d <= REALES_UMBRAL and t <= REALES_TINTA:
+                return name, "bien", render_s, "", d, t, None
+            if d < best_d or (d == best_d and t < best_t):
+                best_d, best_t = d, t
+                if abs(blocks.shape[0] - ref.shape[0]) > 1 or abs(blocks.shape[1] - ref.shape[1]) > 1:
+                    best_reason = f"size_mismatch({blocks.shape[:2]}!={ref.shape[:2]})"
+                elif d > REALES_UMBRAL:
+                    best_reason = "diff>1%"
+                else:
+                    best_reason = "tinta>60%"
+
+        first_ref = judge_data[entry_judges[0]][name]
+        if reales_liso(blocks) and not reales_liso(first_ref):
+            return name, "blanco", render_s, best_reason or "blank", best_d, best_t, entry_judges
+        return name, "mal", render_s, best_reason or "mal", best_d, best_t, entry_judges
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        results = list(ex.map(run_one, names))
+    elapsed = time.perf_counter() - t0
+
+    counts = collections.Counter()
+    error_msgs = collections.Counter()
+    mal_reasons = collections.Counter()
+    render_times = []
+    failures = []
+    report_items = []
+
+    for name, status, render_s, detail, d, t, refs_used in results:
+        if status == "skip":
+            continue
+        counts[status] += 1
+        if status in ("bien", "mal", "blanco"):
+            render_times.append(render_s)
+        if status == "error":
+            error_msgs[detail[:80]] += 1
+        elif status == "mal":
+            mal_reasons[(detail.split("(")[0] if detail else "mal")] += 1
+        if status != "bien":
+            failures.append((name, status, detail, d, t))
+        report_items.append(
+            {
+                "name": name,
+                "status": status,
+                "s": round(render_s, 4),
+                "detail": detail,
+                "distintos": round(d, 4) if d is not None else None,
+                "tinta": round(t, 4) if t is not None else None,
+                "refs": refs_used,
+            }
+        )
+
+    judged = sum(counts.values())
+    bien = counts["bien"]
+    med_s = sorted(render_times)[len(render_times) // 2] if render_times else 0.0
+    print(
+        f"REALES (pdf.js): {bien}/{judged} ({100.0 * bien / max(1, judged):.1f}%) "
+        f"| bien {bien}  mal {counts['mal']}  blanco {counts['blanco']}  "
+        f"error {counts['error']}  cierre {counts['cierre']}  cuelgue {counts['cuelgue']} "
+        f"| mediana={med_s:.3f}s | total={elapsed:.1f}s | jueces={','.join(sorted(judge_data))}"
+    )
+
+    if error_msgs:
+        print("\nErrores agrupados:")
+        for msg, cnt in error_msgs.most_common(15):
+            print(f"  {cnt:4d}  {msg}")
+    if mal_reasons:
+        print("\nMotivos de 'mal':")
+        for rsn, cnt in mal_reasons.most_common(10):
+            print(f"  {cnt:4d}  {rsn}")
+    if args.show_failures and failures:
+        print(f"\nPrimeros fallos ({min(args.show_failures, len(failures))}/{len(failures)}):")
+        for name, st, detail, d, t in failures[: args.show_failures]:
+            ds = f"{100.0 * d:5.1f}%" if d is not None else "    -"
+            ts = f"{100.0 * t:5.1f}%" if t is not None else "    -"
+            print(f"  {st:7s} d={ds} t={ts}  {name:42s} {detail[:60]}")
+
+    if args.save_report:
+        os.makedirs(os.path.dirname(os.path.abspath(args.save_report)), exist_ok=True)
+        with open(args.save_report, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "judged": judged,
+                    "counts": dict(counts),
+                    "median_s": round(med_s, 4),
+                    "judges": sorted(judge_data),
+                    "items": report_items,
+                },
+                f,
+                indent=2,
+            )
+        print(f"\nReport saved to {args.save_report}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--bin", default=DEFAULT_BIN)
@@ -355,6 +652,16 @@ def main():
     pm.add_argument("--lado", type=int, default=1000)
     pm.add_argument("--timeout", type=float, default=30.0)
     pm.set_defaults(func=cmd_monstruos)
+
+    pr = sub.add_parser("reales")
+    pr.add_argument("--limit", type=int)
+    pr.add_argument("--filter")
+    pr.add_argument("--timeout", type=float, default=25.0)
+    pr.add_argument("--workers", type=int, default=6)
+    pr.add_argument("--show-failures", type=int, default=40)
+    pr.add_argument("--build-refs", action="store_true")
+    pr.add_argument("--save-report")
+    pr.set_defaults(func=cmd_reales)
 
     args = p.parse_args()
     args.func(args)

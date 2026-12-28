@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText,
-    Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, Sense, Stroke,
+    StrokeKind,
 };
 use velopdf_engine::Document;
 use velopdf_i18n::TextKey;
@@ -10,7 +10,7 @@ use velopdf_i18n::TextKey;
 use crate::app::AzaharPdfApp;
 use crate::document_tab::{CacheKey, DocTab, LayoutMode};
 use crate::icons::{icon_button, Icon};
-use crate::theme::AppPalette;
+use crate::theme::{font_semibold, rich_regular, rich_semibold, AppPalette};
 
 const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_GAP_X: f32 = 12.0;
@@ -145,10 +145,10 @@ fn draw_page_card(
         );
     } else {
         ui.painter().text(
-            rect.center(),
+            pos2(rect.center().x.round(), rect.center().y.round()),
             Align2::CENTER_CENTER,
             format!("{}", key.page_idx + 1),
-            FontId::proportional(20.0),
+            font_semibold(20.0),
             palette.text_muted.linear_multiply(0.35),
         );
     }
@@ -459,12 +459,11 @@ fn render_slideshow_page(
         {
             tab.go_to_page(tab.current_page.saturating_sub(1));
         }
-        ui.label(
-            RichText::new(format!("{} / {}", tab.current_page + 1, tab.page_count))
-                .size(13.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
+        ui.label(rich_semibold(
+            format!("{} / {}", tab.current_page + 1, tab.page_count),
+            13.0,
+            Color32::WHITE,
+        ));
         if icon_button(
             ui,
             palette,
@@ -479,11 +478,11 @@ fn render_slideshow_page(
             tab.go_to_page(tab.current_page.saturating_add(1));
         }
         ui.add_space(8.0);
-        let exit_btn = egui::Button::new(
-            RichText::new(tr.t(TextKey::SlideshowExit))
-                .size(11.5)
-                .color(Color32::WHITE),
-        )
+        let exit_btn = egui::Button::new(rich_regular(
+            tr.t(TextKey::SlideshowExit),
+            12.0,
+            Color32::WHITE,
+        ))
         .fill(Color32::from_white_alpha(32))
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(14));

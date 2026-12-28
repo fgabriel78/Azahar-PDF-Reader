@@ -111,9 +111,24 @@ impl PdfFunction {
         if *nodes > 4_000 {
             return Err(PdfError::LimitExceeded("function graph node count"));
         }
-        let dict = obj
+        let raw_dict = obj
             .as_dict()
             .ok_or_else(|| PdfError::FunctionError("function is not a dict/stream".to_string()))?;
+        // Resolve indirect references in function entries (e.g. `/Bounds 25 0 R`, `/Encode 26 0 R`).
+        let mut owned_dict = raw_dict.clone();
+        for key in [
+            "FunctionType", "Domain", "Range", "Size", "BitsPerSample", "Encode", "Decode", "C0",
+            "C1", "N", "Functions", "Bounds",
+        ] {
+            if let Some(v) = raw_dict.get(key) {
+                if v.as_ref().is_some() {
+                    if let Some((resolved, _)) = resolve(v) {
+                        owned_dict.insert(key.to_string(), resolved);
+                    }
+                }
+            }
+        }
+        let dict = &owned_dict;
         let ftype = dict
             .get("FunctionType")
             .and_then(|o| o.as_int())
@@ -230,6 +245,15 @@ impl PdfFunction {
         }
     }
 
+    pub fn input_arity(&self) -> usize {
+        match self {
+            PdfFunction::Type0Sampled { domain, .. }
+            | PdfFunction::Type2Exponential { domain, .. }
+            | PdfFunction::Type3Stitching { domain, .. }
+            | PdfFunction::Type4PostScript { domain, .. } => domain.len(),
+        }
+    }
+
     pub fn eval(&self, input: &[f64]) -> Result<Vec<f64>> {
         self.eval_with_limits(input, &Limits::default())
     }
@@ -339,17 +363,45 @@ impl PdfFunction {
                     return Ok(out);
                 }
 
+                // Multilinear interpolation for multi-dimensional sampled functions (ISO 32000 §7.10.2).
                 let mut stride = n_out;
-                let mut offset = 0usize;
+                let mut base_offset = 0usize;
+                let mut active: Vec<(usize, f64)> = Vec::new(); // (delta_offset, frac)
                 for i in 0..m {
-                    let idx = (coords[i].round() as usize).min(size[i].saturating_sub(1));
-                    offset = offset.saturating_add(idx.saturating_mul(stride));
+                    let s_max = size[i].saturating_sub(1);
+                    let i0 = (coords[i].floor() as usize).min(s_max);
+                    let i1 = (i0 + 1).min(s_max);
+                    let frac = coords[i] - i0 as f64;
+                    if i1 != i0 && frac > 1e-12 && frac < 1.0 - 1e-12 && active.len() < 8 {
+                        base_offset = base_offset.saturating_add(i0.saturating_mul(stride));
+                        active.push((stride, frac));
+                    } else {
+                        let idx = (coords[i].round() as usize).min(s_max);
+                        base_offset = base_offset.saturating_add(idx.saturating_mul(stride));
+                    }
                     stride = stride.saturating_mul(size[i]);
                 }
                 let max_val = ((1u64 << (*bits_per_sample).min(32)) - 1) as f64;
+                let mut acc = vec![0.0f64; n_out];
+                let n_corners = 1usize << active.len();
+                for mask in 0..n_corners {
+                    let mut off = base_offset;
+                    let mut weight = 1.0f64;
+                    for (bit, &(d_off, frac)) in active.iter().enumerate() {
+                        if (mask & (1 << bit)) != 0 {
+                            off = off.saturating_add(d_off);
+                            weight *= frac;
+                        } else {
+                            weight *= 1.0 - frac;
+                        }
+                    }
+                    for j in 0..n_out {
+                        acc[j] += read_sample(samples, off + j, *bits_per_sample) * weight;
+                    }
+                }
                 let mut out = Vec::with_capacity(n_out);
                 for j in 0..n_out {
-                    let v = read_sample(samples, offset + j, *bits_per_sample) / max_val.max(1.0);
+                    let v = acc[j] / max_val.max(1.0);
                     let (dec0, dec1) = decode.get(j).copied().unwrap_or(range[j]);
                     out.push((dec0 + v * (dec1 - dec0)).clamp(range[j].0, range[j].1));
                 }

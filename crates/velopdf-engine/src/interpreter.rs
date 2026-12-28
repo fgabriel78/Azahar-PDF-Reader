@@ -3,8 +3,11 @@ use std::sync::Arc;
 
 use crate::color::{lum, BlendMode, ColorSpace};
 use crate::document::{Document, PageEntry};
-use crate::filter::{decode_jpeg, extract_filters};
-use crate::font::{parse_cid_cmap, parse_tounicode_cmap, LoadedFont};
+use crate::filter::{decode_jpeg_with_options, decode_jpx, extract_filters};
+use crate::font::{
+    glyph_name_to_char, mac_roman_decode, parse_cid_cmap, parse_tounicode_cmap,
+    standard_encoding_name, win_ansi_decode, win_ansi_name, zapf_dingbats_decode, LoadedFont,
+};
 use crate::function::PdfFunction;
 use crate::lexer::{Lexer, Token};
 use crate::limits::{Limits, PdfError, Result};
@@ -28,6 +31,16 @@ struct CachedForm {
     matrix: [f64; 6],
     resources: Option<Arc<Dict>>,
     group: Option<Dict>,
+    scope: u64,
+}
+
+#[derive(Clone)]
+enum ActiveFont {
+    Loaded(Arc<LoadedFont>),
+    Type3 {
+        dict: Arc<Dict>,
+        resources: Arc<Dict>,
+    },
 }
 
 #[derive(Clone)]
@@ -45,7 +58,7 @@ struct GraphicsState {
     fill_alpha: f32,
     blend_mode: BlendMode,
     stroke: StrokeStyle,
-    font_name: Option<String>,
+    active_font: Option<ActiveFont>,
     font_size: f64,
     char_space: f64,
     word_space: f64,
@@ -71,7 +84,7 @@ impl Default for GraphicsState {
             fill_alpha: 1.0,
             blend_mode: BlendMode::Normal,
             stroke: StrokeStyle::default(),
-            font_name: None,
+            active_font: None,
             font_size: 12.0,
             char_space: 0.0,
             word_space: 0.0,
@@ -102,8 +115,11 @@ pub fn render_page_internal(
     let base_ctm = build_page_ctm(vb, vw, vh, width as f64, height as f64, total_rot);
 
     let contents_bytes = collect_page_contents(doc, &page.dict)?;
-    let mut font_cache: HashMap<String, LoadedFont> = HashMap::new();
+    let mut font_cache: HashMap<ObjRef, Arc<LoadedFont>> = HashMap::new();
+    let mut named_font_cache: HashMap<u64, HashMap<String, ActiveFont>> = HashMap::new();
+    let mut next_scope: u64 = 1;
     let mut form_cache: HashMap<ObjRef, CachedForm> = HashMap::new();
+    let mut smask_img_cache: HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>> = HashMap::new();
 
     if !contents_bytes.is_empty() {
         let mut interp = Interpreter {
@@ -120,7 +136,11 @@ pub fn render_page_internal(
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache: &mut font_cache,
+            named_font_cache: &mut named_font_cache,
+            res_scope: 0,
+            next_scope: &mut next_scope,
             form_cache: &mut form_cache,
+            smask_img_cache: &mut smask_img_cache,
             limits: &doc.limits,
             op_count: 0,
             form_calls: 0,
@@ -135,6 +155,7 @@ pub fn render_page_internal(
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
+            type3_wx: None,
             knockout: false,
             active_forms: Vec::new(),
             active_patterns: Vec::new(),
@@ -143,7 +164,17 @@ pub fn render_page_internal(
         let _ = interp.execute_stream(&contents_bytes, &page.resources);
     }
 
-    render_annotations(doc, page, base_ctm, &mut pixmap, &mut font_cache, &mut form_cache);
+    render_annotations(
+        doc,
+        page,
+        base_ctm,
+        &mut pixmap,
+        &mut font_cache,
+        &mut named_font_cache,
+        &mut next_scope,
+        &mut form_cache,
+        &mut smask_img_cache,
+    );
     Ok(pixmap)
 }
 
@@ -167,7 +198,11 @@ fn collect_page_contents(doc: &Document, page_dict: &Dict) -> Result<Vec<u8>> {
     };
     let resolved = doc.resolve(contents)?;
     match resolved {
-        PdfObject::Stream(stm) => doc.decode_stream(&stm, contents.as_ref()),
+        PdfObject::Stream(stm) => match doc.decode_stream(&stm, contents.as_ref()) {
+            Ok(bytes) => Ok(bytes),
+            Err(PdfError::FilterError(_)) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        },
         PdfObject::Array(arr) => {
             let mut combined = Vec::new();
             for item in arr {
@@ -190,13 +225,17 @@ fn collect_page_contents(doc: &Document, page_dict: &Dict) -> Result<Vec<u8>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_annotations(
     doc: &Document,
     page: &PageEntry,
     base_ctm: [f64; 6],
     pixmap: &mut Pixmap,
-    font_cache: &mut HashMap<String, LoadedFont>,
+    font_cache: &mut HashMap<ObjRef, Arc<LoadedFont>>,
+    named_font_cache: &mut HashMap<u64, HashMap<String, ActiveFont>>,
+    next_scope: &mut u64,
     form_cache: &mut HashMap<ObjRef, CachedForm>,
+    smask_img_cache: &mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
 ) {
     let Some(annots_obj) = page.dict.get("Annots") else {
         return;
@@ -215,13 +254,19 @@ fn render_annotations(
         if (flags & 0x02) != 0 || (flags & 0x20) != 0 {
             continue;
         }
-        let Some(rect) = adict
+        let Some(raw_rect) = adict
             .get("Rect")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| parse_rect(&o))
         else {
             continue;
         };
+        let rect = [
+            raw_rect[0].min(raw_rect[2]),
+            raw_rect[1].min(raw_rect[3]),
+            raw_rect[0].max(raw_rect[2]),
+            raw_rect[1].max(raw_rect[3]),
+        ];
         if (rect[2] - rect[0]).abs() < 0.5 || (rect[3] - rect[1]).abs() < 0.5 {
             continue;
         }
@@ -232,9 +277,25 @@ fn render_annotations(
         else {
             continue;
         };
-        let form_ref = n_obj.as_ref();
-        let Ok(PdfObject::Stream(form_stm)) = doc.resolve(&n_obj) else {
+        let Ok(resolved_n) = doc.resolve(&n_obj) else {
             continue;
+        };
+        let (form_stm, form_ref) = match resolved_n {
+            PdfObject::Stream(s) => (s, n_obj.as_ref()),
+            PdfObject::Dict(ref sub) => {
+                // Appearance subdictionary (e.g. checkboxes / widgets): look up /AS state.
+                let Some(as_name) = adict.get("AS").and_then(|o| o.as_name()) else {
+                    continue;
+                };
+                let Some(state_obj) = sub.get(as_name) else {
+                    continue;
+                };
+                let Ok(PdfObject::Stream(s)) = doc.resolve(state_obj) else {
+                    continue;
+                };
+                (s, state_obj.as_ref())
+            }
+            _ => continue,
         };
         let bbox = form_stm
             .dict
@@ -242,38 +303,131 @@ fn render_annotations(
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| parse_rect(&o))
             .unwrap_or([0.0, 0.0, rect[2] - rect[0], rect[3] - rect[1]]);
-        let bw = (bbox[2] - bbox[0]).abs().max(1e-6);
-        let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
         let form_mat = form_stm
             .dict
             .get("Matrix")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| parse_matrix(&o))
             .unwrap_or(IDENTITY_MAT);
-        let place_mat = [
-            (rect[2] - rect[0]) / bw,
-            0.0,
-            0.0,
-            (rect[3] - rect[1]) / bh,
-            rect[0] - bbox[0] * (rect[2] - rect[0]) / bw,
-            rect[1] - bbox[1] * (rect[3] - rect[1]) / bh,
+        let bc = [
+            mat_transform_point(form_mat, bbox[0], bbox[1]),
+            mat_transform_point(form_mat, bbox[2], bbox[1]),
+            mat_transform_point(form_mat, bbox[2], bbox[3]),
+            mat_transform_point(form_mat, bbox[0], bbox[3]),
         ];
+        let tx0 = bc.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let ty0 = bc.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let tx1 = bc.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let ty1 = bc.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let tbw = (tx1 - tx0).abs().max(1e-6);
+        let tbh = (ty1 - ty0).abs().max(1e-6);
+        let sx = (rect[2] - rect[0]) / tbw;
+        let sy = (rect[3] - rect[1]) / tbh;
+        let place_mat = [sx, 0.0, 0.0, sy, rect[0] - tx0 * sx, rect[1] - ty0 * sy];
         let ctm = mat_mul(mat_mul(form_mat, place_mat), base_ctm);
-        let res = form_stm
+        let annot_alpha = adict
+            .get("CA")
+            .and_then(|o| o.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
+        if annot_alpha <= 0.0005 {
+            continue;
+        }
+        let own_res = form_stm
             .dict
             .get("Resources")
             .and_then(|o| doc.resolve(o).ok())
-            .and_then(|o| o.as_dict().cloned())
-            .unwrap_or_else(|| page.resources.clone());
+            .and_then(|o| o.as_dict().cloned());
+        let annot_scope = if own_res.is_some() {
+            let s = *next_scope;
+            *next_scope = next_scope.wrapping_add(1);
+            s
+        } else {
+            0
+        };
+        let res = own_res.unwrap_or_else(|| page.resources.clone());
         let Ok(bytes) = doc.decode_stream(&form_stm, form_ref) else {
             continue;
         };
+
+        let mut clip_path = Path::new();
+        let _ = clip_path.rect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1], &doc.limits);
+        let dev_rect_clip = clip_path.transform(base_ctm);
+        let mut clip_mask = ClipMask::full(pixmap.width, pixmap.height);
+        if let Some(ref mut cm) = clip_mask {
+            cm.intersect_path(&dev_rect_clip, FillRule::NonZero);
+            let mut bp = Path::new();
+            let _ = bp.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1], &doc.limits);
+            cm.intersect_path(&bp.transform(ctm), FillRule::NonZero);
+        }
+
+        let has_group = form_stm.dict.get("Group").is_some();
+        if annot_alpha < 0.999 || has_group {
+            if let Some(roi) = clip_mask.as_ref().and_then(|c| c.non_zero_bounds()) {
+                let (rx0, ry0, rx1, ry1) = roi;
+                if let Some(mut apix) = Pixmap::new_transparent(rx1 - rx0, ry1 - ry0) {
+                    let shift = [1.0, 0.0, 0.0, 1.0, -(rx0 as f64), -(ry0 as f64)];
+                    let sctm = mat_mul(ctm, shift);
+                    let mut interp = Interpreter {
+                        doc,
+                        pixmap: &mut apix,
+                        initial_ctm: sctm,
+                        gstate: GraphicsState {
+                            ctm: sctm,
+                            ..Default::default()
+                        },
+                        gstate_stack: Vec::new(),
+                        current_path: Path::new(),
+                        pending_clip: None,
+                        text_matrix: IDENTITY_MAT,
+                        text_line_matrix: IDENTITY_MAT,
+                        font_cache,
+                        named_font_cache,
+                        res_scope: annot_scope,
+                        next_scope,
+                        form_cache,
+                        smask_img_cache,
+                        limits: &doc.limits,
+                        op_count: 0,
+                        form_calls: 0,
+                        smask_calls: 0,
+                        glyph_draws: 0,
+                        text_steps: 0,
+                        image_pixels_decoded: 0,
+                        depth: 1,
+                        pattern_depth: 0,
+                        in_compat: false,
+                        text_clip_path: Path::new(),
+                        oc_stack: Vec::new(),
+                        type3_d0_mode: false,
+                        type3_saw_d0: false,
+            type3_wx: None,
+                        knockout: false,
+                        active_forms: Vec::new(),
+                        active_patterns: Vec::new(),
+                        active_type3: Vec::new(),
+                    };
+                    let _ = interp.execute_stream(&bytes, &res);
+                    pixmap.composite_over_at(
+                        &apix,
+                        rx0,
+                        ry0,
+                        annot_alpha,
+                        BlendMode::Normal,
+                        clip_mask.as_ref(),
+                    );
+                }
+            }
+            continue;
+        }
+
         let mut interp = Interpreter {
             doc,
             pixmap,
             initial_ctm: ctm,
             gstate: GraphicsState {
                 ctm,
+                clip: clip_mask,
                 ..Default::default()
             },
             gstate_stack: Vec::new(),
@@ -282,7 +436,11 @@ fn render_annotations(
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache,
+            named_font_cache,
+            res_scope: annot_scope,
+            next_scope,
             form_cache,
+            smask_img_cache,
             limits: &doc.limits,
             op_count: 0,
             form_calls: 0,
@@ -297,6 +455,7 @@ fn render_annotations(
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
+            type3_wx: None,
             knockout: false,
             active_forms: Vec::new(),
             active_patterns: Vec::new(),
@@ -316,8 +475,12 @@ struct Interpreter<'a> {
     pending_clip: Option<FillRule>,
     text_matrix: [f64; 6],
     text_line_matrix: [f64; 6],
-    font_cache: &'a mut HashMap<String, LoadedFont>,
+    font_cache: &'a mut HashMap<ObjRef, Arc<LoadedFont>>,
+    named_font_cache: &'a mut HashMap<u64, HashMap<String, ActiveFont>>,
+    res_scope: u64,
+    next_scope: &'a mut u64,
     form_cache: &'a mut HashMap<ObjRef, CachedForm>,
+    smask_img_cache: &'a mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
     limits: &'a Limits,
     op_count: usize,
     form_calls: usize,
@@ -332,6 +495,7 @@ struct Interpreter<'a> {
     oc_stack: Vec<bool>,
     type3_d0_mode: bool,
     type3_saw_d0: bool,
+    type3_wx: Option<f64>,
     knockout: bool,
     active_forms: Vec<ObjRef>,
     active_patterns: Vec<ObjRef>,
@@ -426,10 +590,12 @@ impl<'a> Interpreter<'a> {
             // Type 3 glyph metrics operators
             "d0" => {
                 self.type3_saw_d0 = true;
+                self.type3_wx = args.first().and_then(|o| o.as_f64());
             }
             "d1" => {
                 self.type3_saw_d0 = true;
                 self.type3_d0_mode = true;
+                self.type3_wx = args.first().and_then(|o| o.as_f64());
             }
 
             // Graphics state
@@ -656,7 +822,11 @@ impl<'a> Interpreter<'a> {
             "CS" => {
                 if !self.type3_d0_mode {
                     if let Some(cs_obj) = args.last() {
-                        if cs_obj.as_name() == Some("Pattern") {
+                        if let Some(pat_base) = self.resolve_pattern_cs(cs_obj, resources) {
+                            if let Some(base_cs) = pat_base {
+                                self.gstate.stroke_color = base_cs.default_color();
+                                self.gstate.stroke_cs = base_cs;
+                            }
                             self.gstate.stroke_pattern = None;
                         } else {
                             let cs = self.resolve_colorspace(cs_obj, resources, 0);
@@ -670,22 +840,12 @@ impl<'a> Interpreter<'a> {
             "cs" => {
                 if !self.type3_d0_mode {
                     if let Some(cs_obj) = args.last() {
-                        if cs_obj.as_name() == Some("Pattern") {
-                            self.gstate.fill_pattern = None;
-                        } else if let Some(arr) = cs_obj.as_array() {
-                            if arr.first().and_then(|o| o.as_name()) == Some("Pattern") {
-                                if let Some(base) = arr.get(1) {
-                                    self.gstate.fill_cs =
-                                        self.resolve_colorspace(base, resources, 0);
-                                    self.gstate.fill_color = self.gstate.fill_cs.default_color();
-                                }
-                                self.gstate.fill_pattern = None;
-                            } else {
-                                let cs = self.resolve_colorspace(cs_obj, resources, 0);
-                                self.gstate.fill_color = cs.default_color();
-                                self.gstate.fill_cs = cs;
-                                self.gstate.fill_pattern = None;
+                        if let Some(pat_base) = self.resolve_pattern_cs(cs_obj, resources) {
+                            if let Some(base_cs) = pat_base {
+                                self.gstate.fill_color = base_cs.default_color();
+                                self.gstate.fill_cs = base_cs;
                             }
+                            self.gstate.fill_pattern = None;
                         } else {
                             let cs = self.resolve_colorspace(cs_obj, resources, 0);
                             self.gstate.fill_color = cs.default_color();
@@ -756,7 +916,10 @@ impl<'a> Interpreter<'a> {
             }
             "Tf" => {
                 if args.len() >= 2 {
-                    self.gstate.font_name = args[0].as_name().map(|s| s.to_owned());
+                    if let Some(name) = args[0].as_name() {
+                        let af = self.resolve_named_font(name, resources);
+                        self.gstate.active_font = Some(af);
+                    }
                     self.gstate.font_size = num(args, 1);
                 }
             }
@@ -832,24 +995,10 @@ impl<'a> Interpreter<'a> {
             }
             "TJ" => {
                 if let Some(PdfObject::Array(arr)) = args.last() {
-                    let is_vert = self
-                        .gstate
-                        .font_name
-                        .as_deref()
-                        .and_then(|n| self.font_cache.get(n))
-                        .map(|f| f.is_vertical)
-                        .unwrap_or_else(|| {
-                            self.gstate
-                                .font_name
-                                .as_deref()
-                                .and_then(|n| self.get_font_dict(n, resources))
-                                .and_then(|d| {
-                                    d.get("Encoding")
-                                        .and_then(|o| o.as_name())
-                                        .map(|s| s.ends_with("-V"))
-                                })
-                                .unwrap_or(false)
-                        });
+                    let is_vert = match self.gstate.active_font.as_ref() {
+                        Some(ActiveFont::Loaded(f)) => f.is_vertical,
+                        _ => false,
+                    };
                     for item in arr {
                         match item {
                             PdfObject::Str(s) => self.draw_text_bytes(s, resources)?,
@@ -922,11 +1071,17 @@ impl<'a> Interpreter<'a> {
         let hidden = self.is_hidden();
 
         if !hidden && (do_fill || do_stroke) {
+            let do_fill =
+                do_fill && (self.gstate.fill_pattern.is_some() || !self.gstate.fill_cs.is_none());
+            let do_stroke = do_stroke
+                && (self.gstate.stroke_pattern.is_some() || !self.gstate.stroke_cs.is_none());
             let eff_clip = self.effective_clip();
             // Fill + stroke (`B`/`B*`/`b`/`b*`) with alpha < 1 or non-Normal blend mode is
             // rendered as a single knockout object per ISO 32000 §11.7.4.4 (`relleno_trazo`).
             if do_fill
                 && do_stroke
+                && self.gstate.fill_pattern.is_none()
+                && self.gstate.stroke_pattern.is_none()
                 && (self.gstate.fill_alpha < 0.999
                     || self.gstate.stroke_alpha < 0.999
                     || self.gstate.blend_mode != BlendMode::Normal)
@@ -947,6 +1102,7 @@ impl<'a> Interpreter<'a> {
                     if let Ok((outline, dash_alpha)) = stroke_to_path(
                         &self.current_path,
                         self.gstate.ctm,
+                        (self.pixmap.width, self.pixmap.height),
                         &self.gstate.stroke,
                         self.limits,
                     ) {
@@ -976,7 +1132,7 @@ impl<'a> Interpreter<'a> {
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
                             cm.intersect_path(&dev_path, rule);
-                            self.paint_pattern(&pat_name, resources, cm);
+                            self.paint_pattern(&pat_name, resources, cm, self.gstate.fill_alpha, false);
                         }
                     } else {
                         let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
@@ -995,6 +1151,7 @@ impl<'a> Interpreter<'a> {
                     let (outline, dash_alpha) = stroke_to_path(
                         &self.current_path,
                         self.gstate.ctm,
+                        (self.pixmap.width, self.pixmap.height),
                         &self.gstate.stroke,
                         self.limits,
                     )?;
@@ -1004,7 +1161,13 @@ impl<'a> Interpreter<'a> {
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
                             cm.intersect_path(&outline, FillRule::NonZero);
-                            self.paint_pattern(&pat_name, resources, cm);
+                            self.paint_pattern(
+                                &pat_name,
+                                resources,
+                                cm,
+                                self.gstate.stroke_alpha * dash_alpha,
+                                true,
+                            );
                         }
                     } else {
                         let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
@@ -1107,6 +1270,35 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        if let Some(font_obj) = d.get("Font") {
+            if let Ok(PdfObject::Array(arr)) = self.doc.resolve(font_obj) {
+                if !arr.is_empty() {
+                    let af = if arr[0].as_ref().is_none() {
+                        let key = format!("\0gs:{name}");
+                        if let Some(cached) = self
+                            .named_font_cache
+                            .get(&self.res_scope)
+                            .and_then(|m| m.get(&key))
+                        {
+                            cached.clone()
+                        } else {
+                            let loaded = self.resolve_font_object(&arr[0], resources);
+                            let map = self.named_font_cache.entry(self.res_scope).or_default();
+                            if map.len() < 16_384 {
+                                map.insert(key, loaded.clone());
+                            }
+                            loaded
+                        }
+                    } else {
+                        self.resolve_font_object(&arr[0], resources)
+                    };
+                    self.gstate.active_font = Some(af);
+                    if let Some(sz) = arr.get(1).and_then(|o| o.as_f64()) {
+                        self.gstate.font_size = sz;
+                    }
+                }
+            }
+        }
         if let Some(smask_obj) = d.get("SMask") {
             let resolved = self.doc.resolve(smask_obj).unwrap_or(PdfObject::Null);
             if resolved.as_name() == Some("None") || resolved.is_null() {
@@ -1130,12 +1322,19 @@ impl<'a> Interpreter<'a> {
             return None;
         };
         let g_data = self.doc.decode_stream(&g_stm, g_ref).ok()?;
-        let g_res = g_stm
+        let own_g_res = g_stm
             .dict
             .get("Resources")
             .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| o.as_dict().cloned())
-            .unwrap_or_else(|| parent_res.clone());
+            .and_then(|o| o.as_dict().cloned());
+        let sm_scope = if own_g_res.is_some() {
+            let s = *self.next_scope;
+            *self.next_scope = self.next_scope.wrapping_add(1);
+            s
+        } else {
+            self.res_scope
+        };
+        let g_res = own_g_res.unwrap_or_else(|| parent_res.clone());
         let g_mat = g_stm
             .dict
             .get("Matrix")
@@ -1147,25 +1346,37 @@ impl<'a> Interpreter<'a> {
         let h = self.pixmap.height;
         let mut group_pix = Pixmap::new_transparent(w, h)?;
 
-        // Optional /BC backdrop color (defaults to black for Luminosity).
+        let group_cs = g_stm
+            .dict
+            .get("Group")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|g| g.dict_get("CS").cloned())
+            .map(|cs_obj| self.resolve_colorspace(&cs_obj, &g_res, 0))
+            .unwrap_or(ColorSpace::DeviceRGB);
+
+        // Optional /BC backdrop color (defaults to white for DeviceCMYK luminosity, black otherwise).
         let bc_rgb = sm_dict
             .get("BC")
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
             .map(|a| {
-                if a.len() == 1 {
-                    let v = a[0].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                    [v, v, v]
-                } else {
-                    [
-                        a.first().and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                        a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                        a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                    ]
-                }
+                let vals: Vec<f64> = a.iter().filter_map(|v| v.as_f64()).collect();
+                group_cs.to_rgb(&vals)
             });
 
         let ctm = mat_mul(g_mat, self.gstate.ctm);
+        let bbox_clip = g_stm
+            .dict
+            .get("BBox")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| parse_rect(&o))
+            .and_then(|bb| {
+                let mut mask = ClipMask::full(w, h)?;
+                let mut bp = Path::new();
+                let _ = bp.rect(bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1], self.limits);
+                mask.intersect_path(&bp.transform(ctm), FillRule::NonZero);
+                Some(mask)
+            });
         self.depth += 1;
         let mut sub = Interpreter {
             doc: self.doc,
@@ -1173,6 +1384,7 @@ impl<'a> Interpreter<'a> {
             initial_ctm: self.initial_ctm,
             gstate: GraphicsState {
                 ctm,
+                clip: bbox_clip,
                 ..Default::default()
             },
             gstate_stack: Vec::new(),
@@ -1181,7 +1393,11 @@ impl<'a> Interpreter<'a> {
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache: self.font_cache,
+            named_font_cache: self.named_font_cache,
+            res_scope: sm_scope,
+            next_scope: self.next_scope,
             form_cache: self.form_cache,
+            smask_img_cache: self.smask_img_cache,
             limits: self.limits,
             op_count: self.op_count,
             form_calls: self.form_calls,
@@ -1196,6 +1412,7 @@ impl<'a> Interpreter<'a> {
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
+            type3_wx: None,
             knockout: false,
             active_forms: self.active_forms.clone(),
             active_patterns: self.active_patterns.clone(),
@@ -1211,7 +1428,13 @@ impl<'a> Interpreter<'a> {
         let tr_func = sm_dict.get("TR").and_then(|o| self.load_function(o));
         let n = (w as usize) * (h as usize);
         let mut mask = Vec::with_capacity(n);
-        let bc = bc_rgb.unwrap_or([0.0, 0.0, 0.0]);
+        let bc = bc_rgb.unwrap_or_else(|| {
+            if is_lum && matches!(group_cs, ColorSpace::DeviceCMYK) {
+                [1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        });
         for px in group_pix.data.chunks_exact(4) {
             let a = px[3] as f32 / 255.0;
             let mut m = if is_lum {
@@ -1234,7 +1457,14 @@ impl<'a> Interpreter<'a> {
         Some(mask)
     }
 
-    fn paint_pattern(&mut self, name: &str, resources: &Dict, mask: &ClipMask) {
+    fn paint_pattern(
+        &mut self,
+        name: &str,
+        resources: &Dict,
+        mask: &ClipMask,
+        paint_alpha: f32,
+        is_stroke: bool,
+    ) {
         if self.pattern_depth >= MAX_PATTERN_DEPTH {
             return;
         }
@@ -1282,7 +1512,7 @@ impl<'a> Interpreter<'a> {
                             sh.render(
                                 self.pixmap,
                                 eff_ctm,
-                                self.gstate.fill_alpha,
+                                paint_alpha,
                                 self.gstate.blend_mode,
                                 Some(mask),
                                 self.limits,
@@ -1305,100 +1535,136 @@ impl<'a> Interpreter<'a> {
                     .and_then(|o| self.doc.resolve(o).ok())
                     .and_then(|o| parse_rect(&o))
                     .unwrap_or([0.0, 0.0, 10.0, 10.0]);
+                let bb_x0 = bbox[0].min(bbox[2]);
+                let bb_x1 = bbox[0].max(bbox[2]);
+                let bb_y0 = bbox[1].min(bbox[3]);
+                let bb_y1 = bbox[1].max(bbox[3]);
                 let x_step = stm
                     .dict
                     .get("XStep")
                     .and_then(|o| o.as_f64())
-                    .unwrap_or((bbox[2] - bbox[0]).max(1.0))
+                    .unwrap_or((bb_x1 - bb_x0).max(1.0))
                     .abs()
                     .max(1e-3);
                 let y_step = stm
                     .dict
                     .get("YStep")
                     .and_then(|o| o.as_f64())
-                    .unwrap_or((bbox[3] - bbox[1]).max(1.0))
+                    .unwrap_or((bb_y1 - bb_y0).max(1.0))
                     .abs()
                     .max(1e-3);
-                let pat_res = stm
+                let own_pat_res = stm
                     .dict
                     .get("Resources")
                     .and_then(|o| self.doc.resolve(o).ok())
-                    .and_then(|o| o.as_dict().cloned())
-                    .unwrap_or_else(|| resources.clone());
-                if let Ok(pat_bytes) = self.doc.decode_stream(stm, pat_ref) {
-                    // ISO 32000 §8.7.3.1: tiling pattern /Matrix maps to initial page user space.
+                    .and_then(|o| o.as_dict().cloned());
+                let pat_scope = if own_pat_res.is_some() {
+                    let s = *self.next_scope;
+                    *self.next_scope = self.next_scope.wrapping_add(1);
+                    s
+                } else {
+                    self.res_scope
+                };
+                let pat_res = own_pat_res.unwrap_or_else(|| resources.clone());
+                if let (Some((mx0, my0, mx1, my1)), Ok(pat_bytes)) =
+                    (mask.non_zero_bounds(), self.doc.decode_stream(stm, pat_ref))
+                {
+                    let roi_w = mx1 - mx0;
+                    let roi_h = my1 - my0;
+                    // ISO 32000 §8.7.3.1: tiling pattern /Matrix maps to initial user space.
                     let base_ctm = mat_mul(pmat, self.initial_ctm);
-                    if let Some(inv) = mat_invert(base_ctm) {
-                        let w = self.pixmap.width as f64;
-                        let h = self.pixmap.height as f64;
+                    if let (Some(inv), Some(mut temp_pix)) =
+                        (mat_invert(base_ctm), Pixmap::new_transparent(roi_w, roi_h))
+                    {
                         let corners = [
-                            mat_transform_point(inv, 0.0, 0.0),
-                            mat_transform_point(inv, w, 0.0),
-                            mat_transform_point(inv, w, h),
-                            mat_transform_point(inv, 0.0, h),
+                            mat_transform_point(inv, mx0 as f64, my0 as f64),
+                            mat_transform_point(inv, mx1 as f64, my0 as f64),
+                            mat_transform_point(inv, mx1 as f64, my1 as f64),
+                            mat_transform_point(inv, mx0 as f64, my1 as f64),
                         ];
                         let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
                         let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
                         let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
                         let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
 
-                        let ix0 = (min_x / x_step).floor() as i64 - 1;
-                        let ix1 = (max_x / x_step).ceil() as i64 + 1;
-                        let iy0 = (min_y / y_step).floor() as i64 - 1;
-                        let iy1 = (max_y / y_step).ceil() as i64 + 1;
-                        let nx = (ix1 - ix0).max(0) as u64;
-                        let ny = (iy1 - iy0).max(0) as u64;
-                        if nx.saturating_mul(ny) <= 4096 {
-                            let saved_cs = self.gstate.fill_cs.clone();
-                            let saved_col = self.gstate.fill_color.clone();
-                            let saved_scs = self.gstate.stroke_cs.clone();
-                            let saved_scol = self.gstate.stroke_color.clone();
-                            let use_temp_buf = self.gstate.fill_alpha < 0.999
-                                || self.gstate.blend_mode != BlendMode::Normal;
-                            let mut temp_pix = if use_temp_buf {
-                                Pixmap::new_transparent(self.pixmap.width, self.pixmap.height)
-                            } else {
-                                None
-                            };
-                            let cell_alpha = if temp_pix.is_some() { 1.0 } else { self.gstate.fill_alpha };
-                            let cell_stroke_alpha = if temp_pix.is_some() { 1.0 } else { self.gstate.stroke_alpha };
-                            let cell_mode = if temp_pix.is_some() { BlendMode::Normal } else { self.gstate.blend_mode };
-                            let cell_clip = if temp_pix.is_some() { None } else { Some(mask.clone()) };
-                            let saved_op_target = temp_pix.is_some();
+                        let ix0 = ((min_x - bb_x1) / x_step).floor() as i64;
+                        let ix1 = ((max_x - bb_x0) / x_step).ceil() as i64;
+                        let iy0 = ((min_y - bb_y1) / y_step).floor() as i64;
+                        let iy1 = ((max_y - bb_y0) / y_step).ceil() as i64;
+                        let nx = (ix1 - ix0 + 1).max(0) as u64;
+                        let ny = (iy1 - iy0 + 1).max(0) as u64;
 
-                            for iy in iy0..=iy1 {
-                                for ix in ix0..=ix1 {
-                                    let t = [
-                                        1.0,
-                                        0.0,
-                                        0.0,
-                                        1.0,
-                                        ix as f64 * x_step,
-                                        iy as f64 * y_step,
-                                    ];
-                                    let cell_ctm = mat_mul(t, base_ctm);
+                        let saved_cs = self.gstate.fill_cs.clone();
+                        let saved_col = self.gstate.fill_color.clone();
+                        let saved_scs = self.gstate.stroke_cs.clone();
+                        let saved_scol = self.gstate.stroke_color.clone();
+                        let mut rendered_fast = false;
+
+                        // Fast exact integer-step axis-aligned tile path: render cell (0,0) once.
+                        if base_ctm[1].abs() < 1e-6 && base_ctm[2].abs() < 1e-6 {
+                            let sx_px = base_ctm[0] * x_step;
+                            let sy_px = base_ctm[3] * y_step;
+                            let sx_int = sx_px.round();
+                            let sy_int = sy_px.round();
+                            let step_w = sx_int.abs() as i64;
+                            let step_h = sy_int.abs() as i64;
+                            let b_corners = [
+                                mat_transform_point(base_ctm, bb_x0, bb_y0),
+                                mat_transform_point(base_ctm, bb_x1, bb_y0),
+                                mat_transform_point(base_ctm, bb_x1, bb_y1),
+                                mat_transform_point(base_ctm, bb_x0, bb_y1),
+                            ];
+                            let bx0 = b_corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor() as i64;
+                            let bx1 = b_corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil() as i64;
+                            let by0 = b_corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor() as i64;
+                            let by1 = b_corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil() as i64;
+                            let tw = (bx1 - bx0).max(0) as u32;
+                            let th = (by1 - by0).max(0) as u32;
+                            let fast_ok = step_w >= 1
+                                && step_h >= 1
+                                && (sx_px - sx_int).abs() * (nx as f64) < 0.1
+                                && (sy_px - sy_int).abs() * (ny as f64) < 0.1
+                                && tw >= 1
+                                && th >= 1
+                                && tw <= 1024
+                                && th <= 1024
+                                && (tw as u64) * (th as u64) <= 262_144;
+                            if fast_ok {
+                                if let (Some(mut tile_pix), Some(mut tile_clip)) =
+                                    (Pixmap::new_transparent(tw, th), ClipMask::full(tw, th))
+                                {
+                                    let tile_ctm = mat_mul(
+                                        base_ctm,
+                                        [1.0, 0.0, 0.0, 1.0, -(bx0 as f64), -(by0 as f64)],
+                                    );
+                                    let mut bp = Path::new();
+                                    let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
+                                    let dev_bp = bp.transform(tile_ctm);
+                                    tile_clip.intersect_path(&dev_bp, FillRule::NonZero);
+
                                     let mut gs = GraphicsState {
-                                        ctm: cell_ctm,
-                                        clip: cell_clip.clone(),
-                                        fill_alpha: cell_alpha,
-                                        stroke_alpha: cell_stroke_alpha,
-                                        blend_mode: cell_mode,
+                                        ctm: tile_ctm,
+                                        clip: Some(tile_clip),
+                                        fill_alpha: 1.0,
+                                        stroke_alpha: 1.0,
+                                        blend_mode: BlendMode::Normal,
                                         ..Default::default()
                                     };
                                     if paint_type == 2 {
-                                        gs.fill_cs = saved_cs.clone();
-                                        gs.fill_color = saved_col.clone();
-                                        gs.stroke_cs = saved_scs.clone();
-                                        gs.stroke_color = saved_scol.clone();
+                                        let (pcs, pcol) = if is_stroke {
+                                            (&saved_scs, &saved_scol)
+                                        } else {
+                                            (&saved_cs, &saved_col)
+                                        };
+                                        gs.fill_cs = pcs.clone();
+                                        gs.fill_color = pcol.clone();
+                                        gs.stroke_cs = pcs.clone();
+                                        gs.stroke_color = pcol.clone();
                                     }
-                                    let target: &mut Pixmap = match temp_pix.as_mut() {
-                                        Some(tp) => tp,
-                                        None => self.pixmap,
-                                    };
                                     let mut sub = Interpreter {
                                         doc: self.doc,
-                                        pixmap: target,
-                                        initial_ctm: self.initial_ctm,
+                                        pixmap: &mut tile_pix,
+                                        initial_ctm: tile_ctm,
                                         gstate: gs,
                                         gstate_stack: Vec::new(),
                                         current_path: Path::new(),
@@ -1406,7 +1672,11 @@ impl<'a> Interpreter<'a> {
                                         text_matrix: IDENTITY_MAT,
                                         text_line_matrix: IDENTITY_MAT,
                                         font_cache: self.font_cache,
+                                        named_font_cache: self.named_font_cache,
+                                        res_scope: pat_scope,
+                                        next_scope: self.next_scope,
                                         form_cache: self.form_cache,
+                                        smask_img_cache: self.smask_img_cache,
                                         limits: self.limits,
                                         op_count: self.op_count,
                                         form_calls: self.form_calls,
@@ -1419,8 +1689,145 @@ impl<'a> Interpreter<'a> {
                                         in_compat: false,
                                         text_clip_path: Path::new(),
                                         oc_stack: Vec::new(),
-                                        type3_d0_mode: false,
+                                        type3_d0_mode: paint_type == 2,
                                         type3_saw_d0: false,
+            type3_wx: None,
+                                        knockout: false,
+                                        active_forms: self.active_forms.clone(),
+                                        active_patterns: self.active_patterns.clone(),
+                                        active_type3: self.active_type3.clone(),
+                                    };
+                                    let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                    self.op_count = sub.op_count;
+                                    self.form_calls = sub.form_calls;
+                                    self.smask_calls = sub.smask_calls;
+                                    self.glyph_draws = sub.glyph_draws;
+
+                                    if (tw as i64) <= step_w && (th as i64) <= step_h {
+                                        for y in 0..roi_h {
+                                            let dy = my0 as i64 + y as i64;
+                                            let ty = (dy - by0).rem_euclid(step_h) as u32;
+                                            if ty >= th {
+                                                continue;
+                                            }
+                                            let dst_row = y as usize * roi_w as usize;
+                                            let src_row = ty as usize * tw as usize;
+                                            for x in 0..roi_w {
+                                                let dx = mx0 as i64 + x as i64;
+                                                let tx = (dx - bx0).rem_euclid(step_w) as u32;
+                                                if tx >= tw {
+                                                    continue;
+                                                }
+                                                let soff = (src_row + tx as usize) * 4;
+                                                if tile_pix.data[soff + 3] == 0 {
+                                                    continue;
+                                                }
+                                                let doff = (dst_row + x as usize) * 4;
+                                                temp_pix.data[doff..doff + 4]
+                                                    .copy_from_slice(&tile_pix.data[soff..soff + 4]);
+                                            }
+                                        }
+                                        rendered_fast = true;
+                                    } else if nx.saturating_mul(ny) <= 16_384 {
+                                        for iy in iy0..=iy1 {
+                                            for ix in ix0..=ix1 {
+                                                let dx = bx0 + ix * (sx_int as i64) - mx0 as i64;
+                                                let dy = by0 + iy * (sy_int as i64) - my0 as i64;
+                                                temp_pix.blit_over_signed(&tile_pix, dx, dy);
+                                            }
+                                        }
+                                        rendered_fast = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // General fallback path (rotated/skewed/fractional step).
+                        if !rendered_fast && nx.saturating_mul(ny) <= 16_384 {
+                            let shift = [1.0, 0.0, 0.0, 1.0, -(mx0 as f64), -(my0 as f64)];
+                            let roi_base_ctm = mat_mul(base_ctm, shift);
+                            let roi_initial_ctm = mat_mul(self.initial_ctm, shift);
+                            let mut bp = Path::new();
+                            let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
+
+                            for iy in iy0..=iy1 {
+                                for ix in ix0..=ix1 {
+                                    let t = [
+                                        1.0,
+                                        0.0,
+                                        0.0,
+                                        1.0,
+                                        ix as f64 * x_step,
+                                        iy as f64 * y_step,
+                                    ];
+                                    let cell_ctm = mat_mul(t, roi_base_ctm);
+                                    let dev_bp = bp.transform(cell_ctm);
+                                    if let Some(bb) = dev_bp.bounds() {
+                                        if bb[2] <= 0.0
+                                            || bb[0] >= roi_w as f64
+                                            || bb[3] <= 0.0
+                                            || bb[1] >= roi_h as f64
+                                        {
+                                            continue;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                    let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) else {
+                                        continue;
+                                    };
+                                    cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
+
+                                    let mut gs = GraphicsState {
+                                        ctm: cell_ctm,
+                                        clip: Some(cell_clip),
+                                        fill_alpha: 1.0,
+                                        stroke_alpha: 1.0,
+                                        blend_mode: BlendMode::Normal,
+                                        ..Default::default()
+                                    };
+                                    if paint_type == 2 {
+                                        let (pcs, pcol) = if is_stroke {
+                                            (&saved_scs, &saved_scol)
+                                        } else {
+                                            (&saved_cs, &saved_col)
+                                        };
+                                        gs.fill_cs = pcs.clone();
+                                        gs.fill_color = pcol.clone();
+                                        gs.stroke_cs = pcs.clone();
+                                        gs.stroke_color = pcol.clone();
+                                    }
+                                    let mut sub = Interpreter {
+                                        doc: self.doc,
+                                        pixmap: &mut temp_pix,
+                                        initial_ctm: roi_initial_ctm,
+                                        gstate: gs,
+                                        gstate_stack: Vec::new(),
+                                        current_path: Path::new(),
+                                        pending_clip: None,
+                                        text_matrix: IDENTITY_MAT,
+                                        text_line_matrix: IDENTITY_MAT,
+                                        font_cache: self.font_cache,
+                                        named_font_cache: self.named_font_cache,
+                                        res_scope: pat_scope,
+                                        next_scope: self.next_scope,
+                                        form_cache: self.form_cache,
+                                        smask_img_cache: self.smask_img_cache,
+                                        limits: self.limits,
+                                        op_count: self.op_count,
+                                        form_calls: self.form_calls,
+                                        smask_calls: self.smask_calls,
+                                        glyph_draws: self.glyph_draws,
+                                        text_steps: self.text_steps,
+                                        image_pixels_decoded: self.image_pixels_decoded,
+                                        depth: self.depth + 1,
+                                        pattern_depth: self.pattern_depth,
+                                        in_compat: false,
+                                        text_clip_path: Path::new(),
+                                        oc_stack: Vec::new(),
+                                        type3_d0_mode: paint_type == 2,
+                                        type3_saw_d0: false,
+            type3_wx: None,
                                         knockout: false,
                                         active_forms: self.active_forms.clone(),
                                         active_patterns: self.active_patterns.clone(),
@@ -1439,17 +1846,16 @@ impl<'a> Interpreter<'a> {
                                     break;
                                 }
                             }
-                            if saved_op_target {
-                                if let Some(tp) = temp_pix {
-                                    self.pixmap.composite_over(
-                                        &tp,
-                                        self.gstate.fill_alpha,
-                                        self.gstate.blend_mode,
-                                        Some(mask),
-                                    );
-                                }
-                            }
                         }
+
+                        self.pixmap.composite_over_at(
+                            &temp_pix,
+                            mx0,
+                            my0,
+                            paint_alpha,
+                            self.gstate.blend_mode,
+                            Some(mask),
+                        );
                     }
                 }
             }
@@ -1458,6 +1864,38 @@ impl<'a> Interpreter<'a> {
             self.active_patterns.pop();
         }
         self.pattern_depth -= 1;
+    }
+
+    /// If `cs_obj` refers to a `/Pattern` color space (directly or via `/Resources /ColorSpace`),
+    /// returns `Some(Some(base_cs))` for `[/Pattern /BaseCS]` or `Some(None)` for unparameterized `/Pattern`.
+    fn resolve_pattern_cs(
+        &self,
+        cs_obj: &PdfObject,
+        resources: &Dict,
+    ) -> Option<Option<ColorSpace>> {
+        let resolved = match cs_obj {
+            PdfObject::Name(n) if n == "Pattern" => return Some(None),
+            PdfObject::Name(n) => {
+                let cs_map = resources
+                    .get("ColorSpace")
+                    .and_then(|o| self.doc.resolve(o).ok())?;
+                let entry = cs_map.dict_get(n)?;
+                self.doc.resolve(entry).ok()?
+            }
+            other => self.doc.resolve(other).ok()?,
+        };
+        if resolved.as_name() == Some("Pattern") {
+            return Some(None);
+        }
+        if let Some(arr) = resolved.as_array() {
+            if arr.first().and_then(|o| o.as_name()) == Some("Pattern") {
+                if let Some(base) = arr.get(1) {
+                    return Some(Some(self.resolve_colorspace(base, resources, 0)));
+                }
+                return Some(None);
+            }
+        }
+        None
     }
 
     fn resolve_colorspace(&self, obj: &PdfObject, resources: &Dict, depth: usize) -> ColorSpace {
@@ -1489,6 +1927,9 @@ impl<'a> Interpreter<'a> {
         if let Some(arr) = resolved.as_array() {
             let cs_name = arr.first().and_then(|o| o.as_name()).unwrap_or("");
             match cs_name {
+                "DeviceGray" | "G" => return ColorSpace::DeviceGray,
+                "DeviceRGB" | "RGB" => return ColorSpace::DeviceRGB,
+                "DeviceCMYK" | "CMYK" => return ColorSpace::DeviceCMYK,
                 "ICCBased" => {
                     if let Some(stm_obj) = arr.get(1) {
                         if let Ok(stm) = self.doc.resolve(stm_obj) {
@@ -1505,41 +1946,92 @@ impl<'a> Interpreter<'a> {
                 "CalGray" => {
                     let gamma = arr
                         .get(1)
-                        .and_then(|o| o.dict_get("Gamma"))
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| o.dict_get("Gamma").cloned())
                         .and_then(|o| o.as_f64())
                         .unwrap_or(1.0);
                     return ColorSpace::CalGray { gamma };
                 }
                 "CalRGB" => {
-                    let gamma = arr
-                        .get(1)
+                    let d = arr.get(1).and_then(|o| self.doc.resolve(o).ok());
+                    let white_point = d
+                        .as_ref()
+                        .and_then(|o| o.dict_get("WhitePoint"))
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| {
+                            let a = o.as_array()?;
+                            Some([
+                                a.first()?.as_f64()?,
+                                a.get(1)?.as_f64()?,
+                                a.get(2)?.as_f64()?,
+                            ])
+                        })
+                        .unwrap_or([0.95047, 1.0, 1.08883]);
+                    let gamma = d
+                        .as_ref()
                         .and_then(|o| o.dict_get("Gamma"))
-                        .and_then(|o| o.as_array())
-                        .map(|a| {
-                            [
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| {
+                            let a = o.as_array()?;
+                            Some([
                                 a.first().and_then(|v| v.as_f64()).unwrap_or(1.0),
                                 a.get(1).and_then(|v| v.as_f64()).unwrap_or(1.0),
                                 a.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0),
-                            ]
+                            ])
                         })
                         .unwrap_or([1.0, 1.0, 1.0]);
-                    return ColorSpace::CalRGB { gamma };
+                    let matrix = d
+                        .as_ref()
+                        .and_then(|o| o.dict_get("Matrix"))
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| {
+                            let a = o.as_array()?;
+                            if a.len() < 9 {
+                                return None;
+                            }
+                            let mut m = [0.0f64; 9];
+                            for i in 0..9 {
+                                m[i] = a[i].as_f64()?;
+                            }
+                            Some(m)
+                        })
+                        .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                    return ColorSpace::CalRGB {
+                        white_point,
+                        gamma,
+                        matrix,
+                    };
                 }
                 "Lab" => {
-                    let range = arr
-                        .get(1)
+                    let d = arr.get(1).and_then(|o| self.doc.resolve(o).ok());
+                    let white_point = d
+                        .as_ref()
+                        .and_then(|o| o.dict_get("WhitePoint"))
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| {
+                            let a = o.as_array()?;
+                            Some([
+                                a.first()?.as_f64()?,
+                                a.get(1)?.as_f64()?,
+                                a.get(2)?.as_f64()?,
+                            ])
+                        })
+                        .unwrap_or([0.95047, 1.0, 1.08883]);
+                    let range = d
+                        .as_ref()
                         .and_then(|o| o.dict_get("Range"))
-                        .and_then(|o| o.as_array())
-                        .map(|a| {
-                            [
+                        .and_then(|o| self.doc.resolve(o).ok())
+                        .and_then(|o| {
+                            let a = o.as_array()?;
+                            Some([
                                 a.first().and_then(|v| v.as_f64()).unwrap_or(-100.0),
                                 a.get(1).and_then(|v| v.as_f64()).unwrap_or(100.0),
                                 a.get(2).and_then(|v| v.as_f64()).unwrap_or(-100.0),
                                 a.get(3).and_then(|v| v.as_f64()).unwrap_or(100.0),
-                            ]
+                            ])
                         })
                         .unwrap_or([-100.0, 100.0, -100.0, 100.0]);
-                    return ColorSpace::Lab { range };
+                    return ColorSpace::Lab { white_point, range };
                 }
                 "Indexed" | "I" => {
                     if arr.len() >= 4 {
@@ -1562,10 +2054,17 @@ impl<'a> Interpreter<'a> {
                 }
                 "Separation" => {
                     if arr.len() >= 4 {
+                        let is_none = self
+                            .doc
+                            .resolve(&arr[1])
+                            .ok()
+                            .and_then(|o| o.as_name().map(|s| s == "None"))
+                            .unwrap_or(false);
                         let alternate =
                             Box::new(self.resolve_colorspace(&arr[2], resources, depth + 1));
                         let tint = self.load_function(&arr[3]);
                         return ColorSpace::Separation {
+                            is_none,
                             alternate,
                             tint_transform: tint,
                         };
@@ -1573,12 +2072,21 @@ impl<'a> Interpreter<'a> {
                 }
                 "DeviceN" => {
                     if arr.len() >= 4 {
-                        let n_components = arr[1].as_array().map(|a| a.len()).unwrap_or(1).max(1);
+                        let names = self
+                            .doc
+                            .resolve(&arr[1])
+                            .ok()
+                            .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                            .unwrap_or_default();
+                        let n_components = names.len().max(1);
+                        let all_none = !names.is_empty()
+                            && names.iter().all(|o| o.as_name() == Some("None"));
                         let alternate =
                             Box::new(self.resolve_colorspace(&arr[2], resources, depth + 1));
                         let tint = self.load_function(&arr[3]);
                         return ColorSpace::DeviceN {
                             n_components,
+                            all_none,
                             alternate,
                             tint_transform: tint,
                         };
@@ -1621,56 +2129,108 @@ impl<'a> Interpreter<'a> {
         .ok()
     }
 
-    fn get_font_dict(&self, name: &str, resources: &Dict) -> Option<Dict> {
-        resources
-            .get("Font")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|m| m.dict_get(name).cloned())
-            .and_then(|o| self.doc.resolve(&o).ok())
-            .and_then(|o| o.as_dict().cloned())
+    fn resolve_named_font(&mut self, name: &str, resources: &Dict) -> ActiveFont {
+        if let Some(af) = self
+            .named_font_cache
+            .get(&self.res_scope)
+            .and_then(|m| m.get(name))
+        {
+            return af.clone();
+        }
+        let af = match resources.get("Font") {
+            Some(PdfObject::Dict(d)) => match d.get(name) {
+                Some(obj) => self.resolve_font_object(obj, resources),
+                None => ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name(name))),
+            },
+            Some(o) => match self
+                .doc
+                .resolve(o)
+                .ok()
+                .and_then(|m| m.dict_get(name).cloned())
+            {
+                Some(obj) => self.resolve_font_object(&obj, resources),
+                None => ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name(name))),
+            },
+            None => ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name(name))),
+        };
+        let map = self.named_font_cache.entry(self.res_scope).or_default();
+        if map.len() < 16_384 {
+            map.insert(name.to_owned(), af.clone());
+        }
+        af
     }
 
-    fn get_font(&mut self, name: &str, resources: &Dict) -> LoadedFont {
-        if let Some(cached) = self.font_cache.get(name) {
-            return cached.clone();
+    fn resolve_font_object(&mut self, obj: &PdfObject, resources: &Dict) -> ActiveFont {
+        let obj_ref = obj.as_ref();
+        if let Some(r) = obj_ref {
+            if let Some(cached) = self.font_cache.get(&r) {
+                return ActiveFont::Loaded(cached.clone());
+            }
         }
-        let mut loaded;
-        if let Some(fdict) = self.get_font_dict(name, resources) {
-            let subtype = fdict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("");
-            let base_font = fdict
-                .get("BaseFont")
-                .and_then(|o| o.as_name())
-                .unwrap_or("Helvetica");
-            loaded = if subtype == "Type0" {
-                self.load_type0_font(&fdict)
-            } else {
-                self.load_simple_font(&fdict, base_font)
+        let owned_resolved;
+        let fdict = match obj {
+            PdfObject::Dict(d) => d,
+            other => {
+                let Ok(r) = self.doc.resolve(other) else {
+                    return ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name(
+                        "Helvetica",
+                    )));
+                };
+                owned_resolved = r;
+                let Some(d) = owned_resolved.as_dict() else {
+                    return ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name(
+                        "Helvetica",
+                    )));
+                };
+                d
+            }
+        };
+        let subtype = fdict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("");
+        if subtype == "Type3" {
+            return ActiveFont::Type3 {
+                dict: Arc::new(fdict.clone()),
+                resources: Arc::new(resources.clone()),
             };
-            if let Some(tu) = fdict.get("ToUnicode") {
-                let tu_ref = tu.as_ref();
-                if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(tu) {
-                    if let Ok(bytes) = self.doc.decode_stream(&stm, tu_ref) {
-                        loaded.to_unicode = parse_tounicode_cmap(&bytes);
-                    }
+        }
+        let base_font = fdict
+            .get("BaseFont")
+            .and_then(|o| o.as_name())
+            .unwrap_or("Helvetica");
+        let mut loaded = if subtype == "Type0" {
+            self.load_type0_font(fdict)
+        } else {
+            self.load_simple_font(fdict, base_font)
+        };
+        if let Some(tu) = fdict.get("ToUnicode") {
+            let tu_ref = tu.as_ref();
+            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(tu) {
+                if let Ok(bytes) = self.doc.decode_stream(&stm, tu_ref) {
+                    loaded.to_unicode = parse_tounicode_cmap(&bytes);
                 }
             }
-        } else {
-            loaded = LoadedFont::from_standard_name(name);
         }
-        self.font_cache.insert(name.to_owned(), loaded.clone());
-        loaded
+        let arc = Arc::new(loaded);
+        if let Some(r) = obj_ref {
+            self.font_cache.insert(r, arc.clone());
+        }
+        ActiveFont::Loaded(arc)
     }
 
     fn load_simple_font(&self, fdict: &Dict, base_font: &str) -> LoadedFont {
         let mut loaded = None;
+        let mut is_symbolic = false;
         if let Some(desc_obj) = fdict.get("FontDescriptor") {
             if let Ok(desc) = self.doc.resolve(desc_obj) {
                 if let Some(ddict) = desc.as_dict() {
+                    let flags = ddict.get("Flags").and_then(|o| o.as_int()).unwrap_or(0);
+                    is_symbolic = (flags & 4) != 0;
                     if let Some(ff2) = ddict.get("FontFile2") {
                         let ff_ref = ff2.as_ref();
                         if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2) {
                             if let Ok(data) = self.doc.decode_stream(&stm, ff_ref) {
-                                loaded = Some(LoadedFont::from_embedded(data));
+                                if ttf_parser::Face::parse(&data, 0).is_ok() {
+                                    loaded = Some(LoadedFont::from_embedded(data));
+                                }
                             }
                         }
                     }
@@ -1683,7 +2243,7 @@ impl<'a> Interpreter<'a> {
                                     if let Some(cff) = crate::type1_cff::parse_cff(&data, self.limits) {
                                         f.cff_or_t1 = Some(Arc::new(cff));
                                         loaded = Some(f);
-                                    } else {
+                                    } else if ttf_parser::Face::parse(&data, 0).is_ok() {
                                         loaded = Some(LoadedFont::from_embedded(data));
                                     }
                                 }
@@ -1710,26 +2270,89 @@ impl<'a> Interpreter<'a> {
             }
         }
         let mut font = loaded.unwrap_or_else(|| LoadedFont::from_standard_name(base_font));
-        // Populate code -> glyph name map from /Encoding /Differences (used by CFF/Type1).
-        if let Some(enc_obj) = fdict.get("Encoding") {
-            if let Ok(enc) = self.doc.resolve(enc_obj) {
-                if let Some(diffs) = enc
-                    .dict_get("Differences")
-                    .and_then(|o| self.doc.resolve(o).ok())
-                {
-                    if let Some(arr) = diffs.as_array() {
-                        let mut cur = 0u16;
-                        for item in arr {
-                            match item {
-                                PdfObject::Int(n) => cur = (*n).clamp(0, 255) as u16,
-                                PdfObject::Name(n) => {
-                                    if cur < 256 {
-                                        font.code_names.insert(cur as u8, n.clone());
-                                        cur += 1;
-                                    }
-                                }
-                                _ => {}
+        font.is_symbolic = is_symbolic;
+        font.has_explicit_encoding = fdict.get("Encoding").is_some();
+        let lower_base = base_font.to_ascii_lowercase();
+        let is_dingbats = lower_base.contains("zapfdingbat") || lower_base.contains("dingbat");
+
+        // Determine base encoding name from /Encoding (or /BaseEncoding in an Encoding dict).
+        let enc_resolved = fdict.get("Encoding").and_then(|o| self.doc.resolve(o).ok());
+        let base_enc_name = match enc_resolved.as_ref() {
+            Some(PdfObject::Name(n)) => Some(n.as_str()),
+            Some(PdfObject::Dict(d)) => d.get("BaseEncoding").and_then(|o| o.as_name()),
+            _ => None,
+        };
+
+        // 1. Seed base encoding names & Unicode chars.
+        if is_dingbats {
+            for b in 0..=255u8 {
+                if let Some(ch) = zapf_dingbats_decode(b) {
+                    font.code_to_char[b as usize] = Some(ch);
+                }
+            }
+        } else {
+            match base_enc_name {
+                Some("WinAnsiEncoding") => {
+                    for b in 0..=255u8 {
+                        font.code_to_char[b as usize] = Some(win_ansi_decode(b));
+                        if let Some(n) = win_ansi_name(b) {
+                            font.code_names.insert(b, n.to_string());
+                        }
+                    }
+                }
+                Some("MacRomanEncoding") => {
+                    for b in 0..=255u8 {
+                        let ch = mac_roman_decode(b);
+                        font.code_to_char[b as usize] = Some(ch);
+                        if let Some(n) = standard_encoding_name(b) {
+                            font.code_names.insert(b, n.to_string());
+                        }
+                    }
+                }
+                Some("StandardEncoding") => {
+                    for b in 0..=255u8 {
+                        if let Some(n) = standard_encoding_name(b) {
+                            font.code_names.insert(b, n.to_string());
+                            if let Some(ch) = glyph_name_to_char(n) {
+                                font.code_to_char[b as usize] = Some(ch);
                             }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(ref cff) = font.cff_or_t1 {
+                        for (&b, name) in &cff.builtin_encoding {
+                            font.code_names.insert(b, name.clone());
+                            if let Some(ch) = glyph_name_to_char(name) {
+                                font.code_to_char[b as usize] = Some(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Apply /Differences from /Encoding dict (updating both code_names and code_to_char).
+        if let Some(enc) = enc_resolved {
+            if let Some(diffs) = enc
+                .dict_get("Differences")
+                .and_then(|o| self.doc.resolve(o).ok())
+            {
+                if let Some(arr) = diffs.as_array() {
+                    let mut cur = 0u16;
+                    for item in arr {
+                        match item {
+                            PdfObject::Int(n) => cur = (*n).clamp(0, 255) as u16,
+                            PdfObject::Name(n) => {
+                                if cur < 256 {
+                                    font.code_names.insert(cur as u8, n.clone());
+                                    if let Some(ch) = glyph_name_to_char(n) {
+                                        font.code_to_char[cur as usize] = Some(ch);
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1835,26 +2458,69 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                             font.widths = cid_widths.clone();
+                            let cid_to_gid_map = sdict.get("CIDToGIDMap").and_then(|o| {
+                                let r = o.as_ref();
+                                if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(o) {
+                                    if let Ok(bytes) = self.doc.decode_stream(&stm, r) {
+                                        let mut table = Vec::with_capacity(bytes.len() / 2);
+                                        for ch in bytes.chunks_exact(2) {
+                                            table.push(u16::from_be_bytes([ch[0], ch[1]]));
+                                        }
+                                        return Some(table);
+                                    }
+                                }
+                                None
+                            });
+                            font.cid_to_gid = cid_to_gid_map.clone();
                             if let Some(desc_obj) = sdict.get("FontDescriptor") {
                                 if let Ok(desc) = self.doc.resolve(desc_obj) {
                                     if let Some(ddict) = desc.as_dict() {
-                                        for key in ["FontFile2", "FontFile3"] {
-                                            if let Some(ff) = ddict.get(key) {
-                                                let ff_ref = ff.as_ref();
-                                                if let Ok(PdfObject::Stream(stm)) =
-                                                    self.doc.resolve(ff)
+                                        if let Some(ff2) = ddict.get("FontFile2") {
+                                            let ff_ref = ff2.as_ref();
+                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2)
+                                            {
+                                                if let Ok(data) =
+                                                    self.doc.decode_stream(&stm, ff_ref)
                                                 {
-                                                    if let Ok(data) =
-                                                        self.doc.decode_stream(&stm, ff_ref)
+                                                    let mut emb = LoadedFont::from_embedded(data);
+                                                    emb.is_cid = true;
+                                                    emb.default_width = dw;
+                                                    emb.dw2 = dw2;
+                                                    emb.widths = cid_widths.clone();
+                                                    emb.cid_to_gid = cid_to_gid_map.clone();
+                                                    font = emb;
+                                                }
+                                            }
+                                        } else if let Some(ff3) = ddict.get("FontFile3") {
+                                            let ff_ref = ff3.as_ref();
+                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3)
+                                            {
+                                                if let Ok(data) =
+                                                    self.doc.decode_stream(&stm, ff_ref)
+                                                {
+                                                    if let Some(cff) =
+                                                        crate::type1_cff::parse_cff(
+                                                            &data,
+                                                            self.limits,
+                                                        )
                                                     {
+                                                        let mut emb = LoadedFont::default();
+                                                        emb.cff_or_t1 = Some(Arc::new(cff));
+                                                        emb.is_cid = true;
+                                                        emb.default_width = dw;
+                                                        emb.dw2 = dw2;
+                                                        emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
+                                                        font = emb;
+                                                    } else {
                                                         let mut emb =
                                                             LoadedFont::from_embedded(data);
                                                         emb.is_cid = true;
                                                         emb.default_width = dw;
                                                         emb.dw2 = dw2;
                                                         emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
                                                         font = emb;
-                                                        break;
                                                     }
                                                 }
                                             }
@@ -1876,20 +2542,19 @@ impl<'a> Interpreter<'a> {
     }
 
     fn draw_text_bytes(&mut self, bytes: &[u8], resources: &Dict) -> Result<()> {
-        let font_name = self
-            .gstate
-            .font_name
-            .clone()
-            .unwrap_or_else(|| "Helvetica".to_string());
-
-        // Check for Type 3 font first.
-        if let Some(fdict) = self.get_font_dict(&font_name, resources) {
-            if fdict.get("Subtype").and_then(|o| o.as_name()) == Some("Type3") {
-                return self.draw_type3_text(&fdict, bytes, resources);
+        let active = match self.gstate.active_font.clone() {
+            Some(af) => af,
+            None => ActiveFont::Loaded(Arc::new(LoadedFont::from_standard_name("Helvetica"))),
+        };
+        let font = match active {
+            ActiveFont::Type3 {
+                dict,
+                resources: font_res,
+            } => {
+                return self.draw_type3_text(&dict, bytes, &font_res);
             }
-        }
-
-        let font = self.get_font(&font_name, resources);
+            ActiveFont::Loaded(f) => f,
+        };
         let is_vert = font.is_vertical;
         let tfs = self.gstate.font_size;
         let th = self.gstate.horiz_scale / 100.0;
@@ -1931,8 +2596,11 @@ impl<'a> Interpreter<'a> {
                 let outline = font.glyph_outline(code, ch, self.limits);
                 if !outline.is_empty() {
                     let dev_outline = outline.transform(trm);
-                    let do_fill = matches!(trm_mode, 0 | 2 | 4 | 6);
-                    let do_stroke = matches!(trm_mode, 1 | 2 | 5 | 6);
+                    let do_fill = matches!(trm_mode, 0 | 2 | 4 | 6)
+                        && (self.gstate.fill_pattern.is_some() || !self.gstate.fill_cs.is_none());
+                    let do_stroke = matches!(trm_mode, 1 | 2 | 5 | 6)
+                        && (self.gstate.stroke_pattern.is_some()
+                            || !self.gstate.stroke_cs.is_none());
                     let do_clip = matches!(trm_mode, 4..=7);
                     if do_fill {
                         if let Some(pat_name) = self.gstate.fill_pattern.clone() {
@@ -1941,7 +2609,7 @@ impl<'a> Interpreter<'a> {
                                 .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                             if let Some(ref mut cm) = pat_clip {
                                 cm.intersect_path(&dev_outline, FillRule::NonZero);
-                                self.paint_pattern(&pat_name, resources, cm);
+                                self.paint_pattern(&pat_name, resources, cm, self.gstate.fill_alpha, false);
                             }
                         } else {
                             let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
@@ -1966,9 +2634,13 @@ impl<'a> Interpreter<'a> {
                         .sqrt()
                         .max(1e-6);
                         text_stroke.width *= t_scale;
-                        if let Ok((st, da)) =
-                            stroke_to_path(&dev_outline, IDENTITY_MAT, &text_stroke, self.limits)
-                        {
+                        if let Ok((st, da)) = stroke_to_path(
+                            &dev_outline,
+                            IDENTITY_MAT,
+                            (self.pixmap.width, self.pixmap.height),
+                            &text_stroke,
+                            self.limits,
+                        ) {
                             self.pixmap.fill_path_knockout(
                                 &st,
                                 FillRule::NonZero,
@@ -2008,11 +2680,18 @@ impl<'a> Interpreter<'a> {
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| parse_matrix(&o))
             .unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
-        let font_res = fdict
+        let own_font_res = fdict
             .get("Resources")
             .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| o.as_dict().cloned())
-            .unwrap_or_else(|| page_res.clone());
+            .and_then(|o| o.as_dict().cloned());
+        let type3_scope = if own_font_res.is_some() {
+            let s = *self.next_scope;
+            *self.next_scope = self.next_scope.wrapping_add(1);
+            s
+        } else {
+            self.res_scope
+        };
+        let font_res = own_font_res.unwrap_or_else(|| page_res.clone());
         let Some(char_procs) = fdict
             .get("CharProcs")
             .and_then(|o| self.doc.resolve(o).ok())
@@ -2032,10 +2711,32 @@ impl<'a> Interpreter<'a> {
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
             .unwrap_or_default();
 
-        // Build code -> glyph name map from /Encoding /Differences
+        // Build code -> glyph name map from /Encoding (name or /BaseEncoding) + /Differences
         let mut code_names: HashMap<u8, String> = HashMap::new();
         if let Some(enc_obj) = fdict.get("Encoding") {
             if let Ok(enc) = self.doc.resolve(enc_obj) {
+                let base_enc = match &enc {
+                    PdfObject::Name(n) => Some(n.as_str()),
+                    PdfObject::Dict(d) => d.get("BaseEncoding").and_then(|o| o.as_name()),
+                    _ => None,
+                };
+                match base_enc {
+                    Some("WinAnsiEncoding") => {
+                        for b in 0..=255u8 {
+                            if let Some(n) = win_ansi_name(b) {
+                                code_names.insert(b, n.to_string());
+                            }
+                        }
+                    }
+                    Some("MacRomanEncoding") | Some("StandardEncoding") => {
+                        for b in 0..=255u8 {
+                            if let Some(n) = standard_encoding_name(b) {
+                                code_names.insert(b, n.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(diffs) = enc
                     .dict_get("Differences")
                     .and_then(|o| self.doc.resolve(o).ok())
@@ -2062,9 +2763,11 @@ impl<'a> Interpreter<'a> {
         let tfs = self.gstate.font_size;
         let th = self.gstate.horiz_scale / 100.0;
         let tr = self.gstate.text_rise;
+        let invisible = self.gstate.text_render_mode == 3;
 
         for &b in bytes {
-            if !self.is_hidden() {
+            let mut proc_wx: Option<f64> = None;
+            if !self.is_hidden() && !invisible {
                 if let Some(gname) = code_names.get(&b) {
                     if self.active_type3.contains(gname) {
                         continue; // Cycle protection (`type3_propia`)
@@ -2102,7 +2805,11 @@ impl<'a> Interpreter<'a> {
                                     text_matrix: IDENTITY_MAT,
                                     text_line_matrix: IDENTITY_MAT,
                                     font_cache: self.font_cache,
+                                    named_font_cache: self.named_font_cache,
+                                    res_scope: type3_scope,
+                                    next_scope: self.next_scope,
                                     form_cache: self.form_cache,
+                                    smask_img_cache: self.smask_img_cache,
                                     limits: self.limits,
                                     op_count: self.op_count,
                                     form_calls: self.form_calls,
@@ -2117,12 +2824,14 @@ impl<'a> Interpreter<'a> {
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: false,
                                     type3_saw_d0: false,
+                                    type3_wx: None,
                                     knockout: self.knockout,
                                     active_forms: self.active_forms.clone(),
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
                                 };
                                 let _ = sub.execute_stream(&data, &font_res);
+                                proc_wx = sub.type3_wx;
                                 self.op_count = sub.op_count;
                                 self.form_calls = sub.form_calls;
                                 self.smask_calls = sub.smask_calls;
@@ -2137,8 +2846,10 @@ impl<'a> Interpreter<'a> {
                 .checked_sub(first_char)
                 .and_then(|idx| widths.get(idx))
                 .copied()
+                .or(proc_wx)
                 .unwrap_or(500.0);
-            let tx = (w0 * font_mat[0] * tfs + self.gstate.char_space) * th;
+            let space_adj = if b == 0x20 { self.gstate.word_space } else { 0.0 };
+            let tx = (w0 * font_mat[0] * tfs + self.gstate.char_space + space_adj) * th;
             self.text_matrix = mat_mul([1.0, 0.0, 0.0, 1.0, tx, 0.0], self.text_matrix);
         }
         Ok(())
@@ -2279,6 +2990,9 @@ impl<'a> Interpreter<'a> {
 
         match stype {
             1 => {
+                if func.input_arity() != 2 {
+                    return None;
+                }
                 let d4 = dict
                     .get("Domain")
                     .and_then(|o| self.doc.resolve(o).ok())
@@ -2299,6 +3013,9 @@ impl<'a> Interpreter<'a> {
                 })
             }
             2 => {
+                if func.input_arity() != 1 {
+                    return None;
+                }
                 let c = dict.get("Coords").and_then(|o| self.doc.resolve(o).ok())?;
                 let arr = c.as_array()?;
                 if arr.len() < 4 {
@@ -2320,6 +3037,9 @@ impl<'a> Interpreter<'a> {
                 })
             }
             3 => {
+                if func.input_arity() != 1 {
+                    return None;
+                }
                 let c = dict.get("Coords").and_then(|o| self.doc.resolve(o).ok())?;
                 let arr = c.as_array()?;
                 if arr.len() < 6 {
@@ -2397,7 +3117,8 @@ impl<'a> Interpreter<'a> {
 
         let saved = self.gstate.clone();
         let saved_initial_ctm = self.initial_ctm;
-        let (form_mat, bbox_opt, form_res_opt, group_dict, data) = if let Some(r) = obj_ref {
+        let saved_scope = self.res_scope;
+        let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope) = if let Some(r) = obj_ref {
             if let Some(cached) = self.form_cache.get(&r) {
                 (
                     cached.matrix,
@@ -2405,6 +3126,7 @@ impl<'a> Interpreter<'a> {
                     cached.resources.clone(),
                     cached.group.clone(),
                     cached.data.clone(),
+                    cached.scope,
                 )
             } else {
                 let fm = stm
@@ -2429,6 +3151,13 @@ impl<'a> Interpreter<'a> {
                     .get("Group")
                     .and_then(|o| self.doc.resolve(o).ok())
                     .and_then(|o| o.as_dict().cloned());
+                let fs = if fr.is_some() {
+                    let s = *self.next_scope;
+                    *self.next_scope = self.next_scope.wrapping_add(1);
+                    s
+                } else {
+                    saved_scope
+                };
                 let decoded = self.doc.decode_stream(stm, Some(r))?;
                 if self.form_cache.len() < 1024 && decoded.len() <= 256 * 1024 {
                     self.form_cache.insert(
@@ -2439,10 +3168,11 @@ impl<'a> Interpreter<'a> {
                             matrix: fm,
                             resources: fr.clone(),
                             group: gd.clone(),
+                            scope: fs,
                         },
                     );
                 }
-                (fm, bb, fr, gd, decoded)
+                (fm, bb, fr, gd, decoded, fs)
             }
         } else {
             let fm = stm
@@ -2467,13 +3197,21 @@ impl<'a> Interpreter<'a> {
                 .get("Group")
                 .and_then(|o| self.doc.resolve(o).ok())
                 .and_then(|o| o.as_dict().cloned());
+            let fs = if fr.is_some() {
+                let s = *self.next_scope;
+                *self.next_scope = self.next_scope.wrapping_add(1);
+                s
+            } else {
+                saved_scope
+            };
             let decoded = self.doc.decode_stream(stm, None)?;
-            (fm, bb, fr, gd, decoded)
+            (fm, bb, fr, gd, decoded, fs)
         };
 
         self.gstate.ctm = mat_mul(form_mat, self.gstate.ctm);
         let form_initial_ctm = self.gstate.ctm;
         self.initial_ctm = form_initial_ctm;
+        self.res_scope = form_scope;
         if let Some(bbox) = bbox_opt {
             let mut bp = Path::new();
             let _ = bp.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1], self.limits);
@@ -2496,61 +3234,87 @@ impl<'a> Interpreter<'a> {
             .unwrap_or(false);
 
         self.depth += 1;
-        if has_group && (is_isolated || is_knockout || saved.fill_alpha < 0.999) {
-            if let Some(mut group_pix) =
-                Pixmap::new_transparent(self.pixmap.width, self.pixmap.height)
-            {
-                let mut inherited = saved.clone();
-                inherited.ctm = self.gstate.ctm;
-                inherited.clip = None;
-                inherited.smask = None;
-                inherited.fill_alpha = 1.0;
-                inherited.stroke_alpha = 1.0;
-                inherited.blend_mode = BlendMode::Normal;
-                let mut group_interp = Interpreter {
-                    doc: self.doc,
-                    pixmap: &mut group_pix,
-                    initial_ctm: form_initial_ctm,
-                    gstate: inherited,
-                    gstate_stack: Vec::new(),
-                    current_path: Path::new(),
-                    pending_clip: None,
-                    text_matrix: IDENTITY_MAT,
-                    text_line_matrix: IDENTITY_MAT,
-                    font_cache: self.font_cache,
-                    form_cache: self.form_cache,
-                    limits: self.limits,
-                    op_count: self.op_count,
-                    form_calls: self.form_calls,
-                    smask_calls: self.smask_calls,
-                    glyph_draws: self.glyph_draws,
-                    text_steps: self.text_steps,
-                    image_pixels_decoded: self.image_pixels_decoded,
-                    depth: self.depth,
-                    pattern_depth: self.pattern_depth,
-                    in_compat: false,
-                    text_clip_path: Path::new(),
-                    oc_stack: Vec::new(),
-                    type3_d0_mode: false,
-                    type3_saw_d0: false,
-                    knockout: is_knockout,
-                    active_forms: self.active_forms.clone(),
-                    active_patterns: self.active_patterns.clone(),
-                    active_type3: self.active_type3.clone(),
-                };
-                let _ = group_interp.execute_stream(&data, form_res);
-                self.op_count = group_interp.op_count;
-                self.form_calls = group_interp.form_calls;
-                self.smask_calls = group_interp.smask_calls;
-                self.glyph_draws = group_interp.glyph_draws;
-                self.pixmap.composite_over(
-                    &group_pix,
-                    saved.fill_alpha,
-                    saved.blend_mode,
-                    saved.clip.as_ref(),
-                );
+        if has_group
+            && (is_isolated
+                || is_knockout
+                || saved.fill_alpha < 0.999
+                || saved.blend_mode != BlendMode::Normal)
+        {
+            let comp_clip = self.effective_clip();
+            let roi = if let Some(ref cc) = comp_clip {
+                cc.non_zero_bounds()
+            } else {
+                Some((0, 0, self.pixmap.width, self.pixmap.height))
+            };
+            if let Some((gx0, gy0, gx1, gy1)) = roi {
+                if let Some(mut group_pix) = Pixmap::new_transparent(gx1 - gx0, gy1 - gy0) {
+                    let shift = [1.0, 0.0, 0.0, 1.0, -(gx0 as f64), -(gy0 as f64)];
+                    let shifted_ctm = mat_mul(self.gstate.ctm, shift);
+                    let shifted_initial = mat_mul(form_initial_ctm, shift);
+                    let mut inherited = saved.clone();
+                    inherited.ctm = shifted_ctm;
+                    inherited.clip = None;
+                    inherited.smask = None;
+                    inherited.fill_alpha = 1.0;
+                    inherited.stroke_alpha = 1.0;
+                    inherited.blend_mode = BlendMode::Normal;
+                    let mut group_interp = Interpreter {
+                        doc: self.doc,
+                        pixmap: &mut group_pix,
+                        initial_ctm: shifted_initial,
+                        gstate: inherited,
+                        gstate_stack: Vec::new(),
+                        current_path: Path::new(),
+                        pending_clip: None,
+                        text_matrix: IDENTITY_MAT,
+                        text_line_matrix: IDENTITY_MAT,
+                        font_cache: self.font_cache,
+                        named_font_cache: self.named_font_cache,
+                        res_scope: form_scope,
+                        next_scope: self.next_scope,
+                        form_cache: self.form_cache,
+                        smask_img_cache: self.smask_img_cache,
+                        limits: self.limits,
+                        op_count: self.op_count,
+                        form_calls: self.form_calls,
+                        smask_calls: self.smask_calls,
+                        glyph_draws: self.glyph_draws,
+                        text_steps: self.text_steps,
+                        image_pixels_decoded: self.image_pixels_decoded,
+                        depth: self.depth,
+                        pattern_depth: self.pattern_depth,
+                        in_compat: false,
+                        text_clip_path: Path::new(),
+                        oc_stack: Vec::new(),
+                        type3_d0_mode: false,
+                        type3_saw_d0: false,
+            type3_wx: None,
+                        knockout: is_knockout,
+                        active_forms: self.active_forms.clone(),
+                        active_patterns: self.active_patterns.clone(),
+                        active_type3: self.active_type3.clone(),
+                    };
+                    let _ = group_interp.execute_stream(&data, form_res);
+                    self.op_count = group_interp.op_count;
+                    self.form_calls = group_interp.form_calls;
+                    self.smask_calls = group_interp.smask_calls;
+                    self.glyph_draws = group_interp.glyph_draws;
+                    self.pixmap.composite_over_at(
+                        &group_pix,
+                        gx0,
+                        gy0,
+                        saved.fill_alpha,
+                        saved.blend_mode,
+                        comp_clip.as_ref(),
+                    );
+                }
             }
         } else {
+            if has_group {
+                self.gstate.fill_alpha = 1.0;
+                self.gstate.stroke_alpha = 1.0;
+                self.gstate.blend_mode = BlendMode::Normal;
+            }
             let _ = self.execute_stream(&data, form_res);
         }
         self.depth -= 1;
@@ -2559,6 +3323,7 @@ impl<'a> Interpreter<'a> {
         }
         self.gstate = saved;
         self.initial_ctm = saved_initial_ctm;
+        self.res_scope = saved_scope;
         Ok(())
     }
 
@@ -2625,14 +3390,40 @@ impl<'a> Interpreter<'a> {
 
         let (filters, parms) = extract_filters(&stm.dict);
         let is_jpeg = filters.iter().any(|&f| f == "DCTDecode" || f == "DCT");
+        let is_jpx = filters.iter().any(|&f| f == "JPXDecode");
         let is_jbig2 = filters.iter().any(|&f| f == "JBIG2Decode");
 
+        let (mut w, mut h) = (w, h);
         let rgba = if is_jpeg {
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
-            let Ok(jpeg) = decode_jpeg(&raw, self.limits) else {
+            let pre_jpeg = decode_prefix_filters(
+                &raw,
+                &stm.dict,
+                &["DCTDecode", "DCT"],
+                self.limits,
+            );
+            let color_transform = extract_color_transform(&stm.dict, &filters, &parms);
+            let Ok(jpeg) = decode_jpeg_with_options(&pre_jpeg, color_transform, self.limits) else {
                 return Ok(());
             };
+            if jpeg.width > 0 && jpeg.height > 0 {
+                w = jpeg.width;
+                h = jpeg.height;
+            }
             jpeg_to_rgba(&jpeg, decode_arr.as_deref())
+        } else if is_jpx {
+            let raw = self.doc.raw_stream_bytes(stm, obj_ref);
+            let pre_jpx = decode_prefix_filters(&raw, &stm.dict, &["JPXDecode"], self.limits);
+            let Ok(jpx) = decode_jpx(&pre_jpx, self.limits) else {
+                return Ok(());
+            };
+            w = jpx.width;
+            h = jpx.height;
+            let pdf_cs = stm
+                .dict
+                .get("ColorSpace")
+                .map(|o| self.resolve_colorspace(o, resources, 0));
+            jpx_to_rgba(&jpx, pdf_cs.as_ref(), decode_arr.as_deref())
         } else if is_jbig2 {
             // Resolve optional /DecodeParms -> /JBIG2Globals stream.
             let globals_bytes: Option<Vec<u8>> = parms
@@ -2650,19 +3441,7 @@ impl<'a> Interpreter<'a> {
                     }
                 });
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
-            // If another filter (e.g. FlateDecode) precedes JBIG2Decode, decode non-JBIG2 prefix.
-            let pre_jbig2 = if filters.len() > 1 && filters[0] != "JBIG2Decode" {
-                let mut pre_dict = stm.dict.clone();
-                let pre_filters: Vec<PdfObject> = filters
-                    .iter()
-                    .take_while(|f| **f != "JBIG2Decode")
-                    .map(|f| PdfObject::Name((*f).to_string()))
-                    .collect();
-                pre_dict.insert("Filter".to_string(), PdfObject::Array(pre_filters));
-                crate::filter::decode_stream_bytes(&raw, &pre_dict, self.limits).unwrap_or(raw)
-            } else {
-                raw
-            };
+            let pre_jbig2 = decode_prefix_filters(&raw, &stm.dict, &["JBIG2Decode"], self.limits);
             let Ok(pixels) =
                 crate::filter::decode_jbig2(&pre_jbig2, globals_bytes.as_deref(), self.limits)
             else {
@@ -2712,7 +3491,7 @@ impl<'a> Interpreter<'a> {
         // `/Mask <ImageMaskStream>` and `/SMask <GrayImageStream>` without downsampling to image size.
         let mut hi_mask: Option<(u32, u32, Vec<u8>)> = None;
 
-        // Explicit /Mask <Stream> (ImageMask: bit 0 = opaque, bit 1 = transparent)
+        // Explicit /Mask <Stream> (honors /Decode polarity; default [0 1]: bit 0 = opaque, bit 1 = transparent)
         if color_key_mask.is_none() {
             if let Some(mask_obj) = stm.dict.get("Mask") {
                 let mask_ref = mask_obj.as_ref();
@@ -2720,15 +3499,35 @@ impl<'a> Interpreter<'a> {
                     if let Ok(m_bytes) = self.doc.decode_stream(&m_stm, mask_ref) {
                         let mw = m_stm.dict.get("Width").and_then(|o| o.as_int()).unwrap_or(w as i64).max(1) as u32;
                         let mh = m_stm.dict.get("Height").and_then(|o| o.as_int()).unwrap_or(h as i64).max(1) as u32;
+                        let mask_decode: Option<Vec<f64>> = m_stm
+                            .dict
+                            .get("Decode")
+                            .and_then(|o| self.doc.resolve(o).ok())
+                            .and_then(|o| {
+                                o.as_array()
+                                    .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                            });
+                        let is_explicit_img_mask = m_stm
+                            .dict
+                            .get("ImageMask")
+                            .and_then(|o| o.as_bool())
+                            .unwrap_or(false);
+                        let default_invert =
+                            !is_explicit_img_mask && m_stm.dict.get("ColorSpace").is_some();
+                        let invert = mask_decode
+                            .as_deref()
+                            .map(|d| d.len() >= 2 && d[0] > d[1])
+                            .unwrap_or(default_invert);
                         if (mw as u64) * (mh as u64) <= self.limits.max_image_pixels {
                             let row_bytes = (mw as usize + 7) / 8;
-                            let mut buf = vec![255u8; (mw as usize) * (mh as usize)];
+                            let mut buf = vec![0u8; (mw as usize) * (mh as usize)];
                             for y in 0..mh as usize {
                                 for x in 0..mw as usize {
                                     let byte = m_bytes.get(y * row_bytes + x / 8).copied().unwrap_or(0);
                                     let bit = (byte >> (7 - (x % 8))) & 1;
-                                    if bit != 0 {
-                                        buf[y * mw as usize + x] = 0;
+                                    let opaque = if invert { bit == 1 } else { bit == 0 };
+                                    if opaque {
+                                        buf[y * mw as usize + x] = 255;
                                     }
                                 }
                             }
@@ -2739,32 +3538,80 @@ impl<'a> Interpreter<'a> {
             }
         }
 
-        // Apply optional /SMask soft mask image at its native resolution.
+        // Apply optional /SMask soft mask image at its native resolution (supports DCT, JPX & 1-16 bpc).
+        let mut hi_mask_arc: Option<Arc<(u32, u32, Vec<u8>)>> = None;
         if let Some(smask_obj) = stm.dict.get("SMask") {
             let smask_ref = smask_obj.as_ref();
-            if let Ok(PdfObject::Stream(sm_stm)) = self.doc.resolve(smask_obj) {
-                if let Ok(sm_bytes) = self.doc.decode_stream(&sm_stm, smask_ref) {
-                    let sw = sm_stm
-                        .dict
-                        .get("Width")
-                        .and_then(|o| o.as_int())
-                        .unwrap_or(w as i64)
-                        .max(1) as u32;
-                    let sh = sm_stm
-                        .dict
-                        .get("Height")
-                        .and_then(|o| o.as_int())
-                        .unwrap_or(h as i64)
-                        .max(1) as u32;
-                    if (sw as u64) * (sh as u64) <= self.limits.max_image_pixels {
-                        hi_mask = Some((sw, sh, sm_bytes));
+            if let Some(r) = smask_ref {
+                if let Some(cached) = self.smask_img_cache.get(&r) {
+                    hi_mask_arc = Some(cached.clone());
+                }
+            }
+            if hi_mask_arc.is_none() {
+                if let Ok(PdfObject::Stream(sm_stm)) = self.doc.resolve(smask_obj) {
+                    if let Some(decoded_sm) = self.decode_smask_image(&sm_stm, smask_ref) {
+                        let arc = Arc::new(decoded_sm);
+                        if let Some(r) = smask_ref {
+                            if self.smask_img_cache.len() < 128 {
+                                self.smask_img_cache.insert(r, arc.clone());
+                            }
+                        }
+                        hi_mask_arc = Some(arc);
                     }
                 }
             }
         }
 
         let eff_clip = self.effective_clip();
-        let hi_ref = hi_mask.as_ref().map(|(mw, mh, buf)| (*mw, *mh, buf.as_slice()));
+        if is_mask {
+            if let Some(pat_name) = self.gstate.fill_pattern.clone() {
+                if let Some(inv_ctm) = mat_invert(self.gstate.ctm) {
+                    let pw = self.pixmap.width as usize;
+                    let ph = self.pixmap.height as usize;
+                    let (rx0, ry0, rx1, ry1) = if let Some(ref c) = eff_clip {
+                        match c.non_zero_bounds() {
+                            Some(b) => (b.0 as usize, b.1 as usize, b.2 as usize, b.3 as usize),
+                            None => return Ok(()),
+                        }
+                    } else {
+                        (0, 0, pw, ph)
+                    };
+                    let mut mask_buf = vec![0u8; pw * ph];
+                    for y in ry0..ry1 {
+                        let py = y as f64 + 0.5;
+                        for x in rx0..rx1 {
+                            let px = x as f64 + 0.5;
+                            let (u, v) = mat_transform_point(inv_ctm, px, py);
+                            if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                                let ix = ((u * w as f64) as usize).min(w as usize - 1);
+                                let iy = (((1.0 - v) * h as f64) as usize).min(h as usize - 1);
+                                let ma = rgba[(iy * w as usize + ix) * 4 + 3];
+                                if ma > 0 {
+                                    let ca = eff_clip
+                                        .as_ref()
+                                        .map(|c| c.alpha[y * pw + x])
+                                        .unwrap_or(255);
+                                    mask_buf[y * pw + x] =
+                                        ((ma as u16 * ca as u16) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                    let mask = ClipMask {
+                        width: self.pixmap.width,
+                        height: self.pixmap.height,
+                        alpha: mask_buf,
+                    };
+                    self.paint_pattern(&pat_name, resources, &mask, self.gstate.fill_alpha, false);
+                }
+                return Ok(());
+            }
+        }
+        let hi_ref = if let Some(ref arc) = hi_mask_arc {
+            Some((arc.0, arc.1, arc.2.as_slice()))
+        } else {
+            hi_mask.as_ref().map(|(mw, mh, buf)| (*mw, *mh, buf.as_slice()))
+        };
         self.pixmap.draw_image_with_mask(
             w,
             h,
@@ -2776,6 +3623,150 @@ impl<'a> Interpreter<'a> {
             hi_ref,
         );
         Ok(())
+    }
+
+    fn decode_smask_image(
+        &self,
+        sm_stm: &PdfStream,
+        sm_ref: Option<ObjRef>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let sw = sm_stm
+            .dict
+            .get("Width")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| o.as_int())
+            .unwrap_or(0)
+            .max(0) as u32;
+        let sh = sm_stm
+            .dict
+            .get("Height")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| o.as_int())
+            .unwrap_or(0)
+            .max(0) as u32;
+        if sw == 0 || sh == 0 || (sw as u64) * (sh as u64) > self.limits.max_image_pixels {
+            return None;
+        }
+        let bpc = sm_stm
+            .dict
+            .get("BitsPerComponent")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| o.as_int())
+            .unwrap_or(8)
+            .clamp(1, 16) as usize;
+        let decode_arr: Option<Vec<f64>> = sm_stm
+            .dict
+            .get("Decode")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| {
+                o.as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            });
+        let apply_dec = |t: f64| -> u8 {
+            let v = if let Some(ref d) = decode_arr {
+                if d.len() >= 2 {
+                    d[0] + t * (d[1] - d[0])
+                } else {
+                    t
+                }
+            } else {
+                t
+            };
+            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        };
+
+        let (filters, parms) = extract_filters(&sm_stm.dict);
+        if filters.iter().any(|&f| f == "DCTDecode" || f == "DCT") {
+            let raw = self.doc.raw_stream_bytes(sm_stm, sm_ref);
+            let pre_jpeg = decode_prefix_filters(
+                &raw,
+                &sm_stm.dict,
+                &["DCTDecode", "DCT"],
+                self.limits,
+            );
+            let color_transform = extract_color_transform(&sm_stm.dict, &filters, &parms);
+            let jpeg = decode_jpeg_with_options(&pre_jpeg, color_transform, self.limits).ok()?;
+            if jpeg.width == 0 || jpeg.height == 0 {
+                return None;
+            }
+            let n = (jpeg.width as usize) * (jpeg.height as usize);
+            let mut buf = Vec::with_capacity(n);
+            match jpeg.channels {
+                1 => {
+                    for &g in &jpeg.data {
+                        buf.push(apply_dec(g as f64 / 255.0));
+                    }
+                }
+                3 => {
+                    for c in jpeg.data.chunks_exact(3) {
+                        let y = lum([c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]);
+                        buf.push(apply_dec(y as f64));
+                    }
+                }
+                _ => {
+                    for chunk in jpeg.data.chunks_exact(jpeg.channels as usize) {
+                        buf.push(apply_dec(chunk[0] as f64 / 255.0));
+                    }
+                }
+            }
+            return Some((jpeg.width, jpeg.height, buf));
+        }
+
+        if filters.iter().any(|&f| f == "JPXDecode") {
+            let raw = self.doc.raw_stream_bytes(sm_stm, sm_ref);
+            let pre_jpx = decode_prefix_filters(&raw, &sm_stm.dict, &["JPXDecode"], self.limits);
+            let jpx = decode_jpx(&pre_jpx, self.limits).ok()?;
+            let stride = jpx.channels as usize + usize::from(jpx.has_alpha);
+            if stride == 0 || jpx.width == 0 || jpx.height == 0 {
+                return None;
+            }
+            let mut buf = Vec::with_capacity((jpx.width as usize) * (jpx.height as usize));
+            for px in jpx.data.chunks_exact(stride) {
+                let y = if jpx.channels >= 3 {
+                    lum([px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0]) as f64
+                } else {
+                    px[0] as f64 / 255.0
+                };
+                buf.push(apply_dec(y));
+            }
+            return Some((jpx.width, jpx.height, buf));
+        }
+
+        let raw = self.doc.decode_stream(sm_stm, sm_ref).ok()?;
+        let row_bytes = ((sw as usize) * bpc + 7) / 8;
+        let max_val = ((1u32 << bpc) - 1).max(1) as f64;
+        // Downsample oversized soft masks directly during unpacking to stay fast and bounded.
+        let (out_w, out_h) = if sw > 4096 || sh > 4096 {
+            let scale = 2048.0 / (sw.max(sh) as f64);
+            (
+                ((sw as f64 * scale).round() as u32).max(1),
+                ((sh as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (sw, sh)
+        };
+        let mut buf = Vec::with_capacity((out_w as usize) * (out_h as usize));
+        for oy in 0..out_h as usize {
+            let sy = ((oy as u64 * sh as u64) / out_h as u64) as usize;
+            let row_start = sy * row_bytes;
+            for ox in 0..out_w as usize {
+                let sx = ((ox as u64 * sw as u64) / out_w as u64) as usize;
+                let sample = if bpc == 8 {
+                    raw.get(row_start + sx).copied().unwrap_or(0) as f64
+                } else if bpc == 16 {
+                    let hi = raw.get(row_start + sx * 2).copied().unwrap_or(0) as u16;
+                    let lo = raw.get(row_start + sx * 2 + 1).copied().unwrap_or(0) as u16;
+                    ((hi << 8) | lo) as f64
+                } else {
+                    let bit_pos = sx * bpc;
+                    let byte = raw.get(row_start + bit_pos / 8).copied().unwrap_or(0);
+                    let shift = 8 - bpc - (bit_pos % 8);
+                    ((byte >> shift) & ((1u8 << bpc.min(7)) - 1)) as f64
+                };
+                buf.push(apply_dec(sample / max_val));
+            }
+        }
+        Some((out_w, out_h, buf))
     }
 
     fn handle_inline_image(&mut self, lex: &mut Lexer<'_>, resources: &Dict) -> Result<()> {
@@ -2792,43 +3783,42 @@ impl<'a> Interpreter<'a> {
                     "CS" => "ColorSpace",
                     "F" => "Filter",
                     "IM" => "ImageMask",
+                    "D" => "Decode",
+                    "DP" => "DecodeParms",
+                    "I" => "Interpolate",
                     other => other,
                 };
                 if let Ok(val) = lex.parse_object(0) {
-                    let norm_val = match val {
-                        PdfObject::Name(ref n) if norm_key == "ColorSpace" => {
-                            PdfObject::Name(match n.as_str() {
-                                "G" => "DeviceGray".to_string(),
-                                "RGB" => "DeviceRGB".to_string(),
-                                "CMYK" => "DeviceCMYK".to_string(),
-                                other => other.to_string(),
-                            })
-                        }
-                        PdfObject::Name(ref n) if norm_key == "Filter" => {
-                            PdfObject::Name(match n.as_str() {
-                                "Fl" => "FlateDecode".to_string(),
-                                "AHx" => "ASCIIHexDecode".to_string(),
-                                "A85" => "ASCII85Decode".to_string(),
-                                "RL" => "RunLengthDecode".to_string(),
-                                "DCT" => "DCTDecode".to_string(),
-                                other => other.to_string(),
-                            })
-                        }
-                        other => other,
+                    let norm_val = match norm_key {
+                        "ColorSpace" => normalize_inline_names(val, normalize_inline_cs),
+                        "Filter" => normalize_inline_names(val, normalize_inline_filter),
+                        _ => val,
                     };
                     dict.insert(norm_key.to_string(), norm_val);
                 }
             }
         }
         let rem = lex.remaining();
-        if !rem.is_empty() && crate::lexer::is_whitespace(rem[0]) {
+        if rem.starts_with(b"\r\n") {
+            lex.pos += 2;
+        } else if !rem.is_empty() && crate::lexer::is_whitespace(rem[0]) {
             lex.pos += 1;
         }
         let start = lex.pos;
         let rem = lex.remaining();
+        let (inline_filters, _) = extract_filters(&dict);
+        let is_dct_inline = inline_filters.iter().any(|&f| f == "DCTDecode" || f == "DCT");
+        let scan_from = if is_dct_inline {
+            rem.windows(2)
+                .position(|w| w == [0xFF, 0xD9])
+                .map(|p| p + 2)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut end = rem.len();
         let mut found_ei = false;
-        for i in 0..rem.len().saturating_sub(2) {
+        for i in scan_from..rem.len().saturating_sub(2) {
             if crate::lexer::is_whitespace(rem[i])
                 && rem[i + 1] == b'E'
                 && rem[i + 2] == b'I'
@@ -2838,6 +3828,20 @@ impl<'a> Interpreter<'a> {
                 lex.pos = start + i + 3;
                 found_ei = true;
                 break;
+            }
+        }
+        if !found_ei {
+            // Fallback: some encoders emit `EI` immediately after the stream bytes without preceding whitespace.
+            for i in scan_from..rem.len().saturating_sub(1) {
+                if rem[i] == b'E'
+                    && rem[i + 1] == b'I'
+                    && (i + 2 == rem.len() || crate::lexer::is_whitespace(rem[i + 2]))
+                {
+                    end = i;
+                    lex.pos = start + i + 2;
+                    found_ei = true;
+                    break;
+                }
             }
         }
         if !found_ei {
@@ -2857,6 +3861,82 @@ impl<'a> Interpreter<'a> {
         }
         Ok(())
     }
+}
+
+fn jpx_to_rgba(
+    j: &crate::filter::DecodedJpx,
+    pdf_cs: Option<&ColorSpace>,
+    decode: Option<&[f64]>,
+) -> Vec<u8> {
+    let n = (j.width as usize) * (j.height as usize);
+    let stride = (j.channels as usize) + usize::from(j.has_alpha);
+    if stride == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n * 4);
+    let apply_dec = |raw: u8, ch: usize| -> f64 {
+        let t = raw as f64 / 255.0;
+        if let Some(d) = decode {
+            if ch * 2 + 1 < d.len() {
+                return d[ch * 2] + t * (d[ch * 2 + 1] - d[ch * 2]);
+            }
+        }
+        t
+    };
+    let is_indexed = matches!(pdf_cs, Some(ColorSpace::Indexed { .. }));
+
+    for px in j.data.chunks_exact(stride) {
+        let a = if j.has_alpha {
+            px[j.channels as usize]
+        } else {
+            255
+        };
+        if is_indexed && j.channels == 1 {
+            if let Some(cs) = pdf_cs {
+                let rgb = cs.to_rgb(&[px[0] as f64]);
+                out.extend_from_slice(&[
+                    (rgb[0] * 255.0 + 0.5) as u8,
+                    (rgb[1] * 255.0 + 0.5) as u8,
+                    (rgb[2] * 255.0 + 0.5) as u8,
+                    a,
+                ]);
+                continue;
+            }
+        }
+        match j.channels {
+            1 => {
+                let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                out.extend_from_slice(&[v, v, v, a]);
+            }
+            3 => {
+                out.extend_from_slice(&[
+                    (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (apply_dec(px[1], 1).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (apply_dec(px[2], 2).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    a,
+                ]);
+            }
+            4 => {
+                let rgb = crate::color::cmyk_to_rgb(
+                    apply_dec(px[0], 0),
+                    apply_dec(px[1], 1),
+                    apply_dec(px[2], 2),
+                    apply_dec(px[3], 3),
+                );
+                out.extend_from_slice(&[
+                    (rgb[0] * 255.0 + 0.5) as u8,
+                    (rgb[1] * 255.0 + 0.5) as u8,
+                    (rgb[2] * 255.0 + 0.5) as u8,
+                    a,
+                ]);
+            }
+            _ => {
+                let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                out.extend_from_slice(&[v, v, v, a]);
+            }
+        }
+    }
+    out
 }
 
 fn jpeg_to_rgba(j: &crate::filter::DecodedJpeg, decode: Option<&[f64]>) -> Vec<u8> {
@@ -2965,6 +4045,11 @@ fn decode_raw_image_to_rgba(
             for j in 0..nc {
                 let raw = if bpc == 8 {
                     pixels.get(row_start + x * nc + j).copied().unwrap_or(0) as f64
+                } else if bpc == 16 {
+                    let base = row_start + (x * nc + j) * 2;
+                    let hi = pixels.get(base).copied().unwrap_or(0) as u16;
+                    let lo = pixels.get(base + 1).copied().unwrap_or(0) as u16;
+                    ((hi << 8) | lo) as f64
                 } else {
                     let bit_pos = (x * nc + j) * bpc;
                     let byte = pixels.get(row_start + bit_pos / 8).copied().unwrap_or(0);
@@ -2980,12 +4065,14 @@ fn decode_raw_image_to_rgba(
                     } else if is_indexed {
                         raw
                     } else {
-                        raw / max_val
+                        let (lo, hi) = cs.component_range(j);
+                        lo + (raw / max_val) * (hi - lo)
                     }
                 } else if is_indexed {
                     raw
                 } else {
-                    raw / max_val
+                    let (lo, hi) = cs.component_range(j);
+                    lo + (raw / max_val) * (hi - lo)
                 };
             }
 
@@ -3021,4 +4108,89 @@ fn decode_raw_image_to_rgba(
 #[inline]
 fn num(args: &[PdfObject], idx: usize) -> f64 {
     args.get(idx).and_then(|o| o.as_f64()).unwrap_or(0.0)
+}
+
+fn decode_prefix_filters(raw: &[u8], dict: &Dict, stop_at: &[&str], limits: &Limits) -> Vec<u8> {
+    let (filters, _) = extract_filters(dict);
+    if filters.len() <= 1 || stop_at.contains(&filters[0]) {
+        return raw.to_vec();
+    }
+    let prefix_len = filters
+        .iter()
+        .take_while(|f| !stop_at.contains(f))
+        .count();
+    if prefix_len == 0 {
+        return raw.to_vec();
+    }
+    let mut pre_dict = Dict::new();
+    let pre_filters: Vec<PdfObject> = filters[..prefix_len]
+        .iter()
+        .map(|f| PdfObject::Name((*f).to_string()))
+        .collect();
+    pre_dict.insert("Filter".to_string(), PdfObject::Array(pre_filters));
+    if let Some(PdfObject::Array(dp_arr)) = dict.get("DecodeParms") {
+        let take = prefix_len.min(dp_arr.len());
+        pre_dict.insert(
+            "DecodeParms".to_string(),
+            PdfObject::Array(dp_arr[..take].to_vec()),
+        );
+    } else if let Some(dp) = dict.get("DecodeParms") {
+        pre_dict.insert("DecodeParms".to_string(), dp.clone());
+    }
+    crate::filter::decode_stream_bytes(raw, &pre_dict, limits).unwrap_or_else(|_| raw.to_vec())
+}
+
+fn extract_color_transform(
+    dict: &Dict,
+    filters: &[&str],
+    parms: &[Option<&Dict>],
+) -> Option<i64> {
+    parms
+        .iter()
+        .zip(filters.iter())
+        .find(|(_, f)| **f == "DCTDecode" || **f == "DCT")
+        .and_then(|(p, _)| *p)
+        .and_then(|d| d.get("ColorTransform"))
+        .and_then(|o| o.as_int())
+        .or_else(|| dict.get("ColorTransform").and_then(|o| o.as_int()))
+}
+
+fn normalize_inline_cs(n: &str) -> String {
+    match n {
+        "G" => "DeviceGray",
+        "RGB" => "DeviceRGB",
+        "CMYK" => "DeviceCMYK",
+        "I" => "Indexed",
+        other => other,
+    }
+    .to_string()
+}
+
+fn normalize_inline_filter(n: &str) -> String {
+    match n {
+        "Fl" => "FlateDecode",
+        "AHx" => "ASCIIHexDecode",
+        "A85" => "ASCII85Decode",
+        "RL" => "RunLengthDecode",
+        "DCT" => "DCTDecode",
+        "CCF" => "CCITTFaxDecode",
+        "LZW" => "LZWDecode",
+        other => other,
+    }
+    .to_string()
+}
+
+fn normalize_inline_names(val: PdfObject, map_fn: fn(&str) -> String) -> PdfObject {
+    match val {
+        PdfObject::Name(n) => PdfObject::Name(map_fn(&n)),
+        PdfObject::Array(arr) => PdfObject::Array(
+            arr.into_iter()
+                .map(|item| match item {
+                    PdfObject::Name(n) => PdfObject::Name(map_fn(&n)),
+                    other => other,
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }

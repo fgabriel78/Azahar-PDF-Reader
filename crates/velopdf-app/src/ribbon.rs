@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect,
-    RichText, Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke,
+    StrokeKind,
 };
 use velopdf_i18n::{Language, TextKey};
 
@@ -8,7 +8,7 @@ use crate::app::AzaharPdfApp;
 use crate::document_tab::{LayoutMode, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
 use crate::sidebar::SidebarTab;
-use crate::theme::{AppPalette, ReadingMode};
+use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette, ReadingMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
@@ -90,12 +90,23 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                     );
                 }
                 ui.painter().text(
-                    pos2(h_rect.left() + 31.0, h_rect.center().y),
+                    pos2((h_rect.left() + 31.0).round(), h_rect.center().y.round()),
                     Align2::LEFT_CENTER,
                     app.tr.t(TextKey::TabHome),
-                    FontId::proportional(12.0),
+                    if home_active { font_semibold(13.0) } else { font_regular(13.0) },
                     if home_active { palette.text } else { palette.text_muted },
                 );
+                if home_active {
+                    // Cover bottom seam so active tab blends cleanly into the panel below
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            pos2(h_rect.left(), h_rect.bottom() - 1.0),
+                            pos2(h_rect.right(), h_rect.bottom() + 4.0),
+                        ),
+                        CornerRadius::ZERO,
+                        palette.tab_active_bg,
+                    );
+                }
                 if h_resp.clicked() {
                     activate_home = true;
                 }
@@ -157,10 +168,10 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                         palette.pdf_badge_bg,
                                     );
                                     ui.painter().text(
-                                        dot_rect.center(),
+                                        pos2(dot_rect.center().x.round(), dot_rect.center().y.round()),
                                         Align2::CENTER_CENTER,
                                         "P",
-                                        FontId::proportional(8.5),
+                                        font_semibold(9.0),
                                         palette.pdf_badge_fg,
                                     );
 
@@ -174,16 +185,21 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                             shown_title.chars().take(21).collect::<String>()
                                         );
                                     }
+                                    let t_font = if is_active { font_semibold(13.0) } else { font_regular(13.0) };
+                                    let t_col = if is_active { palette.text } else { palette.text_muted };
                                     let galley = ui.painter().layout(
                                         shown_title,
-                                        FontId::proportional(11.8),
-                                        if is_active { palette.text } else { palette.text_muted },
+                                        t_font,
+                                        t_col,
                                         max_tx,
                                     );
                                     ui.painter().galley(
-                                        pos2(dot_rect.right() + 6.0, t_rect.center().y - galley.size().y * 0.5),
+                                        pos2(
+                                            (dot_rect.right() + 6.0).round(),
+                                            (t_rect.center().y - galley.size().y * 0.5).round(),
+                                        ),
                                         galley,
-                                        if is_active { palette.text } else { palette.text_muted },
+                                        t_col,
                                     );
 
                                     // Close button
@@ -257,8 +273,8 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                     }
                     let lang_code = app.tr.language().code().to_uppercase();
                     egui::ComboBox::from_id_salt("top_lang_selector")
-                        .selected_text(RichText::new(lang_code).size(11.0))
-                        .width(48.0)
+                        .selected_text(rich_semibold(lang_code, 12.0, palette.text))
+                        .width(50.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(*app.tr.language() == Language::Es, "Español")
@@ -323,7 +339,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                 ] {
                     let active = app.ribbon_tab == rt;
                     let label = app.tr.t(key);
-                    let font = FontId::proportional(12.2);
+                    let font = if active { font_semibold(13.0) } else { font_regular(13.0) };
                     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), palette.text);
                     let (rect, resp) = ui.allocate_exact_size(
                         vec2(galley.size().x + 22.0, 26.0),
@@ -334,7 +350,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                             .rect_filled(rect, CornerRadius::same(4), palette.hover_fill);
                     }
                     ui.painter().text(
-                        rect.center(),
+                        pos2(rect.center().x.round(), rect.center().y.round()),
                         Align2::CENTER_CENTER,
                         label,
                         font,
@@ -460,8 +476,8 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
 
                                 let zoom_str = format!("{}%", tab.zoom_pct);
                                 egui::ComboBox::from_id_salt("ribbon_zoom_preset")
-                                    .selected_text(RichText::new(zoom_str).size(12.0).strong())
-                                    .width(68.0)
+                                    .selected_text(rich_semibold(zoom_str, 12.0, palette.text))
+                                    .width(70.0)
                                     .show_ui(ui, |ui| {
                                         for preset in ZOOM_PRESETS {
                                             if ui
@@ -600,16 +616,23 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                 }
                                 ribbon_divider(ui, palette);
 
-                                ui.label(
-                                    RichText::new(app.tr.t(TextKey::ReadingBgLabel))
-                                        .size(11.0)
-                                        .color(palette.text_muted),
-                                );
+                                ui.label(rich_regular(
+                                    app.tr.t(TextKey::ReadingBgLabel),
+                                    12.0,
+                                    palette.text_muted,
+                                ));
                                 for mode in ReadingMode::ALL {
                                     let active = tab.reading_mode == mode;
                                     let label = app.tr.t(mode.label_key());
+                                    let pill_font = if active { font_semibold(12.0) } else { font_regular(12.0) };
+                                    let l_galley = ui.painter().layout_no_wrap(
+                                        label.to_string(),
+                                        pill_font.clone(),
+                                        if active { palette.accent } else { palette.text },
+                                    );
+                                    let pill_w = (l_galley.size().x + 36.0).max(66.0);
                                     let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(76.0, 32.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(pill_w, 32.0), Sense::click());
                                     let bg = if active {
                                         palette.accent_soft
                                     } else if resp.hovered() {
@@ -627,25 +650,19 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                         ),
                                         StrokeKind::Inside,
                                     );
-                                    let sw_center = pos2(rect.left() + 14.0, rect.center().y);
+                                    let sw_center = pos2((rect.left() + 14.0).round(), rect.center().y.round());
                                     ui.painter().circle_filled(sw_center, 6.5, mode.swatch_color());
                                     ui.painter().circle_stroke(
                                         sw_center,
                                         6.5,
                                         Stroke::new(1.0_f32, palette.border_strong),
                                     );
-                                    let mut short_label = label.to_string();
-                                    if short_label.chars().count() > 10 {
-                                        short_label = format!(
-                                            "{}…",
-                                            short_label.chars().take(9).collect::<String>()
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        pos2(rect.left() + 26.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        short_label,
-                                        FontId::proportional(10.5),
+                                    ui.painter().galley(
+                                        pos2(
+                                            (rect.left() + 26.0).round(),
+                                            (rect.center().y - l_galley.size().y * 0.5).round(),
+                                        ),
+                                        l_galley,
                                         if active { palette.accent } else { palette.text },
                                     );
                                     if resp.on_hover_text(label).clicked() {
@@ -674,11 +691,11 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                 if tab.auto_scroll && tab.layout_mode.is_continuous() {
                                     ui.vertical(|ui| {
                                         ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(app.tr.t(TextKey::ToolAutoScrollSpeed))
-                                                .size(10.0)
-                                                .color(palette.text_muted),
-                                        );
+                                        ui.label(rich_regular(
+                                            app.tr.t(TextKey::ToolAutoScrollSpeed),
+                                            11.0,
+                                            palette.text_muted,
+                                        ));
                                         ui.add(
                                             egui::Slider::new(&mut tab.auto_scroll_speed, 15.0..=260.0)
                                                 .show_value(false)
@@ -796,12 +813,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                                 Sense::hover(),
                                             );
                                             paint_icon(ui.painter(), ir, badge_ic, badge_col);
-                                            ui.label(
-                                                RichText::new(badge_txt)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
+                                            ui.label(rich_semibold(badge_txt, 12.0, badge_col));
                                         });
                                     });
                             }

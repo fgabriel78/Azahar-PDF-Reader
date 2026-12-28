@@ -1,5 +1,155 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Shadow, Stroke, Visuals};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
+    Shadow, Stroke, TextStyle, Visuals,
+};
 use velopdf_i18n::TextKey;
+
+pub const FONT_SEMIBOLD: &str = "semibold";
+
+pub fn font_regular(size: f32) -> FontId {
+    FontId::new(size.round(), FontFamily::Proportional)
+}
+
+pub fn font_semibold(size: f32) -> FontId {
+    FontId::new(size.round(), FontFamily::Name(Arc::from(FONT_SEMIBOLD)))
+}
+
+pub fn rich_regular(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(font_regular(size))
+        .color(color)
+}
+
+pub fn rich_semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(font_semibold(size))
+        .color(color)
+}
+
+fn try_load_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+
+    let mut reg_candidates: Vec<PathBuf> = Vec::new();
+    let mut semi_candidates: Vec<PathBuf> = Vec::new();
+    let mut sym_candidates: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts_dir = win_dir.join("Fonts");
+        reg_candidates.push(fonts_dir.join("segoeui.ttf"));
+        semi_candidates.push(fonts_dir.join("seguisb.ttf"));
+        semi_candidates.push(fonts_dir.join("segoeuib.ttf"));
+        sym_candidates.push(fonts_dir.join("seguisym.ttf"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        reg_candidates.push(PathBuf::from("/System/Library/Fonts/SFNS.ttf"));
+        reg_candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"));
+        semi_candidates.push(PathBuf::from(
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ));
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        reg_candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ));
+        reg_candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ));
+        semi_candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ));
+        semi_candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ));
+    }
+
+    let reg_name = if let Some(bytes) = try_load_font(&reg_candidates) {
+        let name = "azahar_ui_regular".to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        Some(name)
+    } else {
+        None
+    };
+
+    let semi_name = if let Some(bytes) = try_load_font(&semi_candidates) {
+        let name = "azahar_ui_semibold".to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        Some(name)
+    } else {
+        None
+    };
+
+    let sym_name = if let Some(bytes) = try_load_font(&sym_candidates) {
+        let name = "azahar_ui_symbols".to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        Some(name)
+    } else {
+        None
+    };
+
+    let base_prop = fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .clone();
+
+    let mut prop_list = Vec::new();
+    if let Some(ref r) = reg_name {
+        prop_list.push(r.clone());
+    }
+    if let Some(ref s) = sym_name {
+        prop_list.push(s.clone());
+    }
+    prop_list.extend(base_prop.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Proportional, prop_list.clone());
+
+    let mut semi_list = Vec::new();
+    if let Some(ref sb) = semi_name {
+        semi_list.push(sb.clone());
+    }
+    semi_list.extend(prop_list);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from(FONT_SEMIBOLD)), semi_list);
+
+    fonts
+}
+
+pub fn configure_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+    ctx.tessellation_options_mut(|opts| {
+        opts.round_text_to_pixels = true;
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadingMode {
@@ -111,8 +261,8 @@ impl AppPalette {
             canvas_bg: Color32::from_rgb(229, 233, 240),
             border: Color32::from_rgb(221, 226, 235),
             border_strong: Color32::from_rgb(198, 206, 219),
-            text: Color32::from_rgb(28, 34, 43),
-            text_muted: Color32::from_rgb(100, 111, 128),
+            text: Color32::from_rgb(17, 24, 39),
+            text_muted: Color32::from_rgb(75, 85, 99),
             hover_fill: Color32::from_rgba_unmultiplied(28, 34, 43, 14),
             pdf_badge_bg: Color32::from_rgb(218, 48, 42),
             pdf_badge_fg: Color32::WHITE,
@@ -147,8 +297,8 @@ impl AppPalette {
             canvas_bg: Color32::from_rgb(19, 22, 27),
             border: Color32::from_rgb(51, 57, 71),
             border_strong: Color32::from_rgb(72, 80, 99),
-            text: Color32::from_rgb(232, 236, 243),
-            text_muted: Color32::from_rgb(148, 158, 176),
+            text: Color32::from_rgb(240, 244, 250),
+            text_muted: Color32::from_rgb(160, 172, 192),
             hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             pdf_badge_bg: Color32::from_rgb(214, 58, 52),
             pdf_badge_fg: Color32::WHITE,
@@ -237,7 +387,16 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> AppPalette {
     style.spacing.window_margin = Margin::same(12);
     style.spacing.scroll = egui::style::ScrollStyle::floating();
     style.interaction.tooltip_delay = 0.35;
+    style.text_styles.insert(TextStyle::Heading, font_semibold(20.0));
+    style.text_styles.insert(TextStyle::Body, font_regular(14.0));
+    style.text_styles.insert(TextStyle::Button, font_regular(13.0));
+    style.text_styles.insert(TextStyle::Small, font_regular(12.0));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
     ctx.set_style(style);
+
+    ctx.tessellation_options_mut(|opts| {
+        opts.round_text_to_pixels = true;
+    });
 
     p
 }

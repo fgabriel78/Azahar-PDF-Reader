@@ -10,11 +10,13 @@ pub enum ColorSpace {
         lookup: Vec<u8>,
     },
     Separation {
+        is_none: bool,
         alternate: Box<ColorSpace>,
         tint_transform: Option<crate::function::PdfFunction>,
     },
     DeviceN {
         n_components: usize,
+        all_none: bool,
         alternate: Box<ColorSpace>,
         tint_transform: Option<crate::function::PdfFunction>,
     },
@@ -22,9 +24,12 @@ pub enum ColorSpace {
         gamma: f64,
     },
     CalRGB {
+        white_point: [f64; 3],
         gamma: [f64; 3],
+        matrix: [f64; 9],
     },
     Lab {
+        white_point: [f64; 3],
         range: [f64; 4],
     },
 }
@@ -37,6 +42,25 @@ impl ColorSpace {
             ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } | ColorSpace::Lab { .. } => 3,
             ColorSpace::DeviceCMYK => 4,
             ColorSpace::DeviceN { n_components, .. } => *n_components,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        match self {
+            ColorSpace::Separation { is_none, .. } => *is_none,
+            ColorSpace::DeviceN { all_none, .. } => *all_none,
+            _ => false,
+        }
+    }
+
+    pub fn component_range(&self, idx: usize) -> (f64, f64) {
+        match self {
+            ColorSpace::Lab { range, .. } => match idx {
+                0 => (0.0, 100.0),
+                1 => (range[0], range[1]),
+                _ => (range[2], range[3]),
+            },
+            _ => (0.0, 1.0),
         }
     }
 
@@ -71,26 +95,34 @@ impl ColorSpace {
                 components.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
                 components.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
             ],
-            ColorSpace::CalRGB { gamma } => [
-                components
+            ColorSpace::CalRGB {
+                white_point,
+                gamma,
+                matrix,
+            } => {
+                let a = components
                     .first()
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0)
-                    .powf(gamma[0]) as f32,
-                components
+                    .powf(gamma[0]);
+                let b = components
                     .get(1)
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0)
-                    .powf(gamma[1]) as f32,
-                components
+                    .powf(gamma[1]);
+                let c = components
                     .get(2)
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0)
-                    .powf(gamma[2]) as f32,
-            ],
+                    .powf(gamma[2]);
+                let x = matrix[0] * a + matrix[3] * b + matrix[6] * c;
+                let y = matrix[1] * a + matrix[4] * b + matrix[7] * c;
+                let z = matrix[2] * a + matrix[5] * b + matrix[8] * c;
+                xyz_to_srgb(x, y, z, *white_point)
+            }
             ColorSpace::DeviceCMYK => {
                 let c = components.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let m = components.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -110,7 +142,8 @@ impl ColorSpace {
                 if start + n <= lookup.len() {
                     let mut c = [0.0f64; 4];
                     for i in 0..n.min(4) {
-                        c[i] = lookup[start + i] as f64 / 255.0;
+                        let (lo, hi) = base.component_range(i);
+                        c[i] = lo + (lookup[start + i] as f64 / 255.0) * (hi - lo);
                     }
                     base.to_rgb(&c[..n.min(4)])
                 } else {
@@ -120,6 +153,7 @@ impl ColorSpace {
             ColorSpace::Separation {
                 alternate,
                 tint_transform,
+                ..
             } => {
                 let tint = components.first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
                 if let Some(func) = tint_transform {
@@ -142,7 +176,7 @@ impl ColorSpace {
                 }
                 alternate.to_rgb(components)
             }
-            ColorSpace::Lab { range } => {
+            ColorSpace::Lab { white_point, range } => {
                 let l = components.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
                 let a = components
                     .get(1)
@@ -154,24 +188,67 @@ impl ColorSpace {
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(range[2], range[3]);
-                lab_to_rgb(l, a, b)
+                lab_to_rgb(l, a, b, *white_point)
             }
         }
     }
 }
 
 pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
-    let r = (1.0 - c) * (1.0 - k);
-    let g = (1.0 - m) * (1.0 - k);
-    let b = (1.0 - y) * (1.0 - k);
+    use crate::cmyk_lut::{CMYK_LUT, CMYK_LUT_N};
+    let n = CMYK_LUT_N;
+    let span = (n - 1) as f64;
+    let mut idx0 = [0usize; 4];
+    let mut frac = [0.0f64; 4];
+    for (i, v) in [c, m, y, k].into_iter().enumerate() {
+        let t = if v.is_finite() { v.clamp(0.0, 1.0) * span } else { 0.0 };
+        let i0 = (t.floor() as usize).min(n - 2);
+        idx0[i] = i0;
+        frac[i] = t - i0 as f64;
+    }
+    let mut acc = [0.0f64; 3];
+    for corner in 0..16usize {
+        let mut w = 1.0f64;
+        let mut off = 0usize;
+        for d in 0..4 {
+            let bit = (corner >> d) & 1;
+            w *= if bit == 1 { frac[d] } else { 1.0 - frac[d] };
+            off = off * n + idx0[d] + bit;
+        }
+        if w <= 0.0 {
+            continue;
+        }
+        let base = off * 3;
+        acc[0] += w * CMYK_LUT[base] as f64;
+        acc[1] += w * CMYK_LUT[base + 1] as f64;
+        acc[2] += w * CMYK_LUT[base + 2] as f64;
+    }
     [
-        r.clamp(0.0, 1.0) as f32,
-        g.clamp(0.0, 1.0) as f32,
-        b.clamp(0.0, 1.0) as f32,
+        (acc[0] / 255.0).clamp(0.0, 1.0) as f32,
+        (acc[1] / 255.0).clamp(0.0, 1.0) as f32,
+        (acc[2] / 255.0).clamp(0.0, 1.0) as f32,
     ]
 }
 
-fn lab_to_rgb(l: f64, a: f64, b: f64) -> [f32; 3] {
+fn xyz_to_srgb(x: f64, y: f64, z: f64, wp: [f64; 3]) -> [f32; 3] {
+    let sx = x * (0.95047 / wp[0].max(1e-6));
+    let sy = y * (1.00000 / wp[1].max(1e-6));
+    let sz = z * (1.08883 / wp[2].max(1e-6));
+    let r_lin = 3.2406 * sx - 1.5372 * sy - 0.4986 * sz;
+    let g_lin = -0.9689 * sx + 1.8758 * sy + 0.0415 * sz;
+    let b_lin = 0.0557 * sx - 0.2040 * sy + 1.0570 * sz;
+    let srgb = |u: f64| {
+        let u = u.clamp(0.0, 1.0);
+        if u <= 0.0031308 {
+            12.92 * u
+        } else {
+            1.055 * u.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [srgb(r_lin) as f32, srgb(g_lin) as f32, srgb(b_lin) as f32]
+}
+
+fn lab_to_rgb(l: f64, a: f64, b: f64, wp: [f64; 3]) -> [f32; 3] {
     let m = (l + 16.0) / 116.0;
     let l_val = m + a / 500.0;
     let n = m - b / 200.0;
@@ -182,21 +259,10 @@ fn lab_to_rgb(l: f64, a: f64, b: f64) -> [f32; 3] {
             (108.0 / 841.0) * (x - 4.0 / 29.0)
         }
     };
-    let x = 0.95047 * g(l_val);
-    let y = 1.00000 * g(m);
-    let z = 1.08883 * g(n);
-    let r_lin = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-    let g_lin = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-    let b_lin = 0.0557 * x - 0.2040 * y + 1.0570 * z;
-    let srgb = |u: f64| {
-        let u = u.clamp(0.0, 1.0);
-        if u <= 0.0031308 {
-            12.92 * u
-        } else {
-            1.055 * u.powf(1.0 / 2.4) - 0.055
-        }
-    };
-    [srgb(r_lin) as f32, srgb(g_lin) as f32, srgb(b_lin) as f32]
+    let x = wp[0] * g(l_val);
+    let y = wp[1] * g(m);
+    let z = wp[2] * g(n);
+    xyz_to_srgb(x, y, z, wp)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

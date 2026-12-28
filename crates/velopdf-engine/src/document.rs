@@ -7,7 +7,7 @@ use crate::filter::decode_stream_bytes;
 use crate::interpreter::render_page_internal;
 use crate::lexer::{Lexer, Token};
 use crate::limits::{Limits, PdfError, Result};
-use crate::object::{parse_rect, Dict, ObjRef, PdfObject, PdfStream};
+use crate::object::{Dict, ObjRef, PdfObject, PdfStream};
 use crate::raster::Pixmap;
 use crate::xref::{load_xref, XrefEntry, XrefTable};
 
@@ -33,17 +33,37 @@ pub struct PageEntry {
     pub resources: Dict,
 }
 
+fn normalize_valid_rect(r: [f64; 4]) -> Option<[f64; 4]> {
+    let x0 = r[0].min(r[2]);
+    let y0 = r[1].min(r[3]);
+    let x1 = r[0].max(r[2]);
+    let y1 = r[1].max(r[3]);
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || (x1 - x0) < 1e-6
+        || (y1 - y0) < 1e-6
+    {
+        None
+    } else {
+        Some([x0, y0, x1, y1])
+    }
+}
+
 impl PageEntry {
     /// Effective visible box (intersection of CropBox and MediaBox).
     pub fn view_box(&self) -> [f64; 4] {
-        let x0 = self.media_box[0].max(self.crop_box[0]);
-        let y0 = self.media_box[1].max(self.crop_box[1]);
-        let x1 = self.media_box[2].min(self.crop_box[2]);
-        let y1 = self.media_box[3].min(self.crop_box[3]);
-        if x1 > x0 && y1 > y0 {
+        let mb = normalize_valid_rect(self.media_box).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let cb = normalize_valid_rect(self.crop_box).unwrap_or(mb);
+        let x0 = mb[0].max(cb[0]);
+        let y0 = mb[1].max(cb[1]);
+        let x1 = mb[2].min(cb[2]);
+        let y1 = mb[3].min(cb[3]);
+        if x1 - x0 >= 1e-6 && y1 - y0 >= 1e-6 {
             [x0, y0, x1, y1]
         } else {
-            self.media_box
+            mb
         }
     }
 
@@ -106,7 +126,7 @@ impl Document {
         if !data.windows(5).take(1024).any(|w| w == b"%PDF-") {
             return Err(PdfError::InvalidHeader);
         }
-        let xref = load_xref(&data, &limits)?;
+        let mut xref = load_xref(&data, &limits)?;
 
         // Parse security handler if /Encrypt is present in trailer.
         let mut security = None;
@@ -115,14 +135,31 @@ impl Document {
             .get("Encrypt")
             .and_then(|o| o.as_ref())
             .map(|r| r.num);
-        if let Some(enc_obj) = xref.trailer.get("Encrypt") {
-            let enc_dict = match enc_obj {
-                PdfObject::Dict(d) => Some(d.clone()),
-                PdfObject::Ref(r) => read_raw_object(&data, &xref, *r, &limits, None)
+        if let Some(enc_obj) = xref.trailer.get("Encrypt").cloned() {
+            let mut enc_dict = match enc_obj {
+                PdfObject::Dict(ref d) => Some(d.clone()),
+                PdfObject::Ref(r) => read_raw_object(&data, &xref, r, &limits, None)
                     .ok()
                     .and_then(|o| o.as_dict().cloned()),
                 _ => None,
             };
+            if enc_dict.is_none() {
+                if let PdfObject::Ref(r) = enc_obj {
+                    if let Ok(scanned) = crate::xref::scan_objects_fallback(&data, &limits) {
+                        for (num, entry) in scanned.entries {
+                            xref.entries.insert(num, entry);
+                        }
+                        if xref.trailer.get("Root").is_none() {
+                            if let Some(root) = scanned.trailer.get("Root").cloned() {
+                                xref.trailer.insert("Root".to_string(), root);
+                            }
+                        }
+                        enc_dict = read_raw_object(&data, &xref, r, &limits, None)
+                            .ok()
+                            .and_then(|o| o.as_dict().cloned());
+                    }
+                }
+            }
             if let Some(d) = enc_dict {
                 let id_first = xref
                     .trailer
@@ -150,7 +187,28 @@ impl Document {
             objstm_cache: Mutex::new(HashMap::new()),
         };
 
-        doc.index_pages()?;
+        let first_idx_res = doc.index_pages();
+        if first_idx_res.is_err() || doc.pages.is_empty() {
+            if let Ok(scanned) = crate::xref::scan_objects_fallback(&doc.data, &doc.limits) {
+                for (num, entry) in scanned.entries {
+                    doc.xref.entries.insert(num, entry);
+                }
+                if let Some(root) = scanned.trailer.get("Root").cloned() {
+                    doc.xref.trailer.entry("Root".to_string()).or_insert(root);
+                }
+                doc.pages.clear();
+                doc.objstm_cache.lock().unwrap().clear();
+                if doc.index_pages().is_err() || doc.pages.is_empty() {
+                    if let Some(root) = scanned.trailer.get("Root").cloned() {
+                        doc.xref.trailer.insert("Root".to_string(), root);
+                        doc.pages.clear();
+                        let _ = doc.index_pages();
+                    }
+                }
+            } else {
+                first_idx_res?;
+            }
+        }
         doc.load_ocg_states();
         Ok(doc)
     }
@@ -199,6 +257,20 @@ impl Document {
         out.creator = dict.get("Creator").and_then(|o| o.as_text_string());
         out.producer = dict.get("Producer").and_then(|o| o.as_text_string());
         out
+    }
+
+    /// Resolve a PDF rectangle array whose elements may themselves be indirect references.
+    pub fn resolve_rect(&self, obj: &PdfObject) -> Option<[f64; 4]> {
+        let resolved = self.resolve(obj).ok()?;
+        let arr = resolved.as_array()?;
+        if arr.len() < 4 {
+            return None;
+        }
+        let mut out = [0.0f64; 4];
+        for i in 0..4 {
+            out[i] = self.resolve(&arr[i]).ok()?.as_f64()?;
+        }
+        normalize_valid_rect(out)
     }
 
     /// Resolve a `PdfObject`: if it's an indirect reference, fetch and decrypt it.
@@ -398,14 +470,12 @@ impl Document {
             let media_box = frame
                 .dict
                 .get("MediaBox")
-                .and_then(|o| self.resolve(o).ok())
-                .and_then(|o| parse_rect(&o))
+                .and_then(|o| self.resolve_rect(o))
                 .or(frame.media_box);
             let crop_box = frame
                 .dict
                 .get("CropBox")
-                .and_then(|o| self.resolve(o).ok())
-                .and_then(|o| parse_rect(&o))
+                .and_then(|o| self.resolve_rect(o))
                 .or(frame.crop_box);
             let rotate = frame
                 .dict

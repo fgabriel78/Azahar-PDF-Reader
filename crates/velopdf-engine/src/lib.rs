@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ccitt;
+mod cmyk_lut;
 pub mod color;
 pub mod crypto;
 pub mod document;

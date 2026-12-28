@@ -14,6 +14,16 @@ pub struct DecodedJpeg {
     pub data: Vec<u8>,
 }
 
+/// Decoded image pixels returned by JPXDecode (via pure-Rust `hayro-jpeg2000`).
+#[derive(Debug, Clone)]
+pub struct DecodedJpx {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8, // color channels (excluding optional alpha)
+    pub has_alpha: bool,
+    pub data: Vec<u8>, // interleaved u8: `channels + usize::from(has_alpha)` bytes/px
+}
+
 /// Extract ordered list of filter names and optional DecodeParms dictionaries.
 pub fn extract_filters<'a>(dict: &'a Dict) -> (Vec<&'a str>, Vec<Option<&'a Dict>>) {
     let names: Vec<&str> = match dict.get("Filter") {
@@ -49,8 +59,8 @@ pub fn decode_stream_bytes(raw: &[u8], dict: &Dict, limits: &Limits) -> Result<V
             "LZWDecode" | "LZW" => decode_lzw(&current, parm, limits)?,
             "CCITTFaxDecode" | "CCF" => crate::ccitt::decode_ccitt(&current, parm, limits)?,
             "JBIG2Decode" => decode_jbig2(&current, None, limits)?,
-            "DCTDecode" | "DCT" => {
-                // Leave DCTDecode intact if caller wants raw bytes; images call decode_jpeg().
+            "DCTDecode" | "DCT" | "JPXDecode" => {
+                // Leave image-only filters intact if caller wants raw bytes.
                 return Ok(current);
             }
             other => return Err(PdfError::UnsupportedFilter(other.to_string())),
@@ -112,9 +122,93 @@ pub fn decode_jbig2(raw: &[u8], globals_data: Option<&[u8]>, limits: &Limits) ->
     Ok(out)
 }
 
+/// Decode a JPEG 2000 stream payload using pure-Rust `hayro-jpeg2000` (MIT/Apache-2.0, `#![forbid(unsafe_code)]`).
+pub fn decode_jpx(data: &[u8], limits: &Limits) -> Result<DecodedJpx> {
+    let mut settings = hayro_jpeg2000::DecodeSettings {
+        resolve_palette_indices: true,
+        strict: false,
+        target_resolution: None,
+        cancel: None,
+    };
+    let mut image = hayro_jpeg2000::Image::new(data, &settings)
+        .map_err(|e| PdfError::FilterError(format!("JPX header: {e:?}")))?;
+    let orig_w = image.width();
+    let orig_h = image.height();
+    if orig_w == 0 || orig_h == 0 {
+        return Err(PdfError::FilterError("JPX empty dimensions".to_string()));
+    }
+    if (orig_w as u64).saturating_mul(orig_h as u64) > limits.max_image_pixels {
+        return Err(PdfError::LimitExceeded("JPX image pixel count"));
+    }
+    let has_alpha = image.has_alpha();
+    let channels = match image.color_space() {
+        hayro_jpeg2000::ColorSpace::Gray => 1u8,
+        hayro_jpeg2000::ColorSpace::RGB => 3u8,
+        hayro_jpeg2000::ColorSpace::CMYK => 4u8,
+        hayro_jpeg2000::ColorSpace::Unknown { num_channels } => *num_channels,
+        hayro_jpeg2000::ColorSpace::Icc { num_channels, .. } => *num_channels,
+    };
+    if channels == 0 || channels > 8 {
+        return Err(PdfError::LimitExceeded("JPX component count"));
+    }
+    let max_bytes = limits.max_stream_decode_bytes.min(256 * 1024 * 1024) as u64;
+    let downsampled = (orig_w as u64).saturating_mul(orig_h as u64) > 16_000_000;
+    let (est_w, est_h) = if downsampled {
+        settings.target_resolution = Some((2048, 2048));
+        image = hayro_jpeg2000::Image::new(data, &settings)
+            .map_err(|e| PdfError::FilterError(format!("JPX header: {e:?}")))?;
+        (image.width(), image.height())
+    } else {
+        (orig_w, orig_h)
+    };
+    let est_bytes = (est_w as u64)
+        .saturating_mul(est_h as u64)
+        .saturating_mul((channels as u64 + u64::from(has_alpha)).max(1))
+        .saturating_mul(4);
+    if est_bytes > max_bytes {
+        return Err(PdfError::LimitExceeded("JPX decoded buffer size"));
+    }
+    let mut ctx = hayro_jpeg2000::DecoderContext::default();
+    let decoded = image
+        .decode(&mut ctx)
+        .map_err(|e| PdfError::FilterError(format!("JPX decode: {e:?}")))?;
+    let bytes = decoded
+        .data_u8()
+        .map_err(|e| PdfError::FilterError(format!("JPX data_u8: {e:?}")))?;
+    let stride = (channels as usize + usize::from(has_alpha)).max(1);
+    let pixels = bytes.len() / stride;
+    let (dec_w, dec_h) = if pixels == (est_w as usize) * (est_h as usize) {
+        (est_w, est_h)
+    } else {
+        // DWT resolution reductions halve dimensions (ceil) per level.
+        let mut found = None;
+        for r in 0..16u32 {
+            let d = 1u64 << r;
+            let w = ((orig_w as u64 + d - 1) / d) as u32;
+            let h = ((orig_h as u64 + d - 1) / d) as u32;
+            if (w as usize) * (h as usize) == pixels {
+                found = Some((w, h));
+                break;
+            }
+        }
+        found.ok_or_else(|| PdfError::FilterError("JPX decoded size mismatch".to_string()))?
+    };
+    Ok(DecodedJpx {
+        width: dec_w,
+        height: dec_h,
+        channels,
+        has_alpha,
+        data: bytes,
+    })
+}
+
 /// Decode a JPEG stream payload with `jpeg-decoder`.
 pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
-    let mut decoder = jpeg_decoder::Decoder::new(data);
+    decode_jpeg_with_options(data, None, limits)
+}
+
+fn run_jpeg_decoder(bytes: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
+    let mut decoder = jpeg_decoder::Decoder::new(bytes);
     decoder
         .read_info()
         .map_err(|e| PdfError::FilterError(format!("JPEG header: {e}")))?;
@@ -133,7 +227,6 @@ pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
         jpeg_decoder::PixelFormat::RGB24 => 3,
         jpeg_decoder::PixelFormat::CMYK32 => 4,
         jpeg_decoder::PixelFormat::L16 => {
-            // Downsample 16-bit grayscale to 8-bit.
             let out: Vec<u8> = decoded.chunks_exact(2).map(|c| c[0]).collect();
             return Ok(DecodedJpeg {
                 width: info.width as u32,
@@ -149,6 +242,97 @@ pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
         channels,
         data: decoded,
     })
+}
+
+/// Decode a JPEG stream payload with optional PDF `/ColorTransform` override.
+pub fn decode_jpeg_with_options(
+    data: &[u8],
+    color_transform: Option<i64>,
+    limits: &Limits,
+) -> Result<DecodedJpeg> {
+    let trimmed = if data.starts_with(&[0xFF, 0xD8]) {
+        data
+    } else if let Some(pos) = data.windows(2).position(|w| w == [0xFF, 0xD8]) {
+        &data[pos..]
+    } else {
+        data
+    };
+
+    let patched: Option<Vec<u8>> = if color_transform == Some(0)
+        && trimmed.starts_with(&[0xFF, 0xD8])
+        && !has_adobe_app14(trimmed)
+    {
+        const ADOBE_APP14_NO_TRANSFORM: [u8; 16] = [
+            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut buf = Vec::with_capacity(trimmed.len() + ADOBE_APP14_NO_TRANSFORM.len());
+        buf.extend_from_slice(&trimmed[..2]);
+        buf.extend_from_slice(&ADOBE_APP14_NO_TRANSFORM);
+        buf.extend_from_slice(&trimmed[2..]);
+        Some(buf)
+    } else {
+        None
+    };
+
+    let first_bytes = patched.as_deref().unwrap_or(trimmed);
+    let mut last_err = match run_jpeg_decoder(first_bytes, limits) {
+        Ok(img) => return Ok(img),
+        Err(e) => e,
+    };
+
+    if patched.is_some() {
+        match run_jpeg_decoder(trimmed, limits) {
+            Ok(img) => return Ok(img),
+            Err(e) => last_err = e,
+        }
+    }
+
+    if !first_bytes.ends_with(&[0xFF, 0xD9]) {
+        let mut with_eoi = Vec::with_capacity(first_bytes.len() + 2);
+        with_eoi.extend_from_slice(first_bytes);
+        with_eoi.extend_from_slice(&[0xFF, 0xD9]);
+        if let Ok(img) = run_jpeg_decoder(&with_eoi, limits) {
+            return Ok(img);
+        }
+    }
+
+    Err(last_err)
+}
+
+fn has_adobe_app14(data: &[u8]) -> bool {
+    let mut i = 2usize;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            break;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        if marker == 0xEE && seg_len >= 7 && &data[i + 2..i + 7] == b"Adobe" {
+            return true;
+        }
+        i += seg_len;
+    }
+    false
 }
 
 pub fn decode_flate(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result<Vec<u8>> {

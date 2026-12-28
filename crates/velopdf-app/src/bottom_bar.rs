@@ -1,13 +1,11 @@
-use eframe::egui::{
-    self, vec2, Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke,
-};
+use eframe::egui::{self, vec2, Align, CornerRadius, Layout, Margin, Sense, Stroke};
 use velopdf_i18n::TextKey;
 
 use crate::app::AzaharPdfApp;
 use crate::document_tab::{LayoutMode, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::sidebar::SidebarTab;
-use crate::theme::{AppPalette, ReadingMode};
+use crate::theme::{rich_regular, rich_semibold, AppPalette, ReadingMode};
 
 const ZOOM_PRESETS: [u32; 8] = [50, 75, 100, 125, 150, 200, 300, 400];
 
@@ -53,11 +51,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                         toggle_sidebar = true;
                     }
                     if let Some(ms) = tab.last_render_ms {
-                        ui.label(
-                            RichText::new(format!("{ms:.1} ms"))
-                                .size(11.0)
-                                .color(palette.text_muted),
-                        );
+                        ui.label(rich_regular(format!("{ms:.1} ms"), 12.0, palette.text_muted));
                     }
                     let (col, ic, text) = match tab.sig_summary() {
                         SigSummaryKind::None => (None, Icon::Info, String::new()),
@@ -88,7 +82,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                     let (ir, _) =
                                         ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
                                     paint_icon(ui.painter(), ir, ic, c);
-                                    ui.label(RichText::new(text).size(10.5).strong().color(c));
+                                    ui.label(rich_semibold(text, 12.0, c));
                                 });
                             })
                             .response
@@ -151,11 +145,11 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                             tab.page_input_buf = (tab.current_page + 1).to_string();
                         }
                     }
-                    ui.label(
-                        RichText::new(format!("/ {}", tab.page_count))
-                            .size(11.5)
-                            .color(palette.text_muted),
-                    );
+                    ui.label(rich_regular(
+                        format!("/ {}", tab.page_count),
+                        12.0,
+                        palette.text_muted,
+                    ));
 
                     if icon_button(
                         ui,
@@ -191,8 +185,8 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
 
                     let zoom_txt = format!("{}%", tab.zoom_pct);
                     egui::ComboBox::from_id_salt("bottom_zoom_presets")
-                        .selected_text(RichText::new(zoom_txt).size(11.0).strong())
-                        .width(56.0)
+                        .selected_text(rich_semibold(zoom_txt, 12.0, palette.text))
+                        .width(60.0)
                         .show_ui(ui, |ui| {
                             for p in ZOOM_PRESETS {
                                 if ui.selectable_label(tab.zoom_pct == p, format!("{p}%")).clicked()
