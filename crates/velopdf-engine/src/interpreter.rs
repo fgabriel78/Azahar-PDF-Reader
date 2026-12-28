@@ -10,7 +10,7 @@ use crate::font::{
     zapf_dingbats_name, LoadedFont,
 };
 use crate::function::PdfFunction;
-use crate::lexer::{Lexer, Token};
+use crate::lexer::{ContentToken, Lexer, Token};
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{
     mat_invert, mat_mul, mat_transform_point, parse_matrix, parse_rect, Dict, ObjRef, PdfObject,
@@ -22,7 +22,7 @@ use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type5_mesh, Shadi
 
 const MAX_FORM_CALLS: usize = 50_000;
 const MAX_FORM_DEPTH: usize = 16;
-const MAX_PATTERN_DEPTH: usize = 8;
+const MAX_PATTERN_DEPTH: usize = 64;
 const MAX_SMASK_CALLS: usize = 64;
 const MAX_GLYPH_DRAWS: usize = 100_000;
 
@@ -33,6 +33,43 @@ struct CachedForm {
     resources: Option<Arc<Dict>>,
     group: Option<Dict>,
     scope: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RenderCache {
+    forms: HashMap<ObjRef, CachedForm>,
+    form_pix: HashMap<(ObjRef, u32, u32, bool, u64), Arc<Pixmap>>,
+    pattern_mean: HashMap<(ObjRef, u64), [f32; 4]>,
+    pattern_tile: HashMap<(ObjRef, u32, u32, u64), Arc<Pixmap>>,
+}
+
+/// Cross-page persistent render caches owned by `Document` so multi-page scroll/jump
+/// (`pergamino`, `infinito`) reuses decoded fonts, Form XObjects, and soft masks.
+pub(crate) struct SessionRenderCache {
+    pub(crate) font_cache: HashMap<ObjRef, Arc<LoadedFont>>,
+    pub(crate) form_cache: RenderCache,
+    pub(crate) smask_img_cache: HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
+    pub(crate) next_scope: u64,
+}
+
+impl Default for SessionRenderCache {
+    fn default() -> Self {
+        Self {
+            font_cache: HashMap::new(),
+            form_cache: RenderCache::default(),
+            smask_img_cache: HashMap::new(),
+            next_scope: 1,
+        }
+    }
+}
+
+fn hash_f64_slice(vals: &[f64], seed: u64) -> u64 {
+    let mut h = seed;
+    for &v in vals {
+        h ^= v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = h.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    h
 }
 
 #[derive(Clone)]
@@ -97,12 +134,13 @@ impl Default for GraphicsState {
     }
 }
 
-pub fn render_page_internal(
+pub(crate) fn render_page_internal(
     doc: &Document,
     page: &PageEntry,
     width: u32,
     height: u32,
     extra_rotate_deg: i32,
+    session: &mut SessionRenderCache,
 ) -> Result<Pixmap> {
     // Per ISO 32000 §11.4.7, a page is an isolated transparent group; white paper is
     // composited only at the very end (in `to_rgb_bytes`).
@@ -116,11 +154,13 @@ pub fn render_page_internal(
     let base_ctm = build_page_ctm(vb, vw, vh, width as f64, height as f64, total_rot);
 
     let contents_bytes = collect_page_contents(doc, &page.dict)?;
-    let mut font_cache: HashMap<ObjRef, Arc<LoadedFont>> = HashMap::new();
+    // Keep resource-name-to-font mapping page-local so identical resource names (e.g. `/F1`)
+    // on different pages never collide, while `session.font_cache` (keyed by ObjRef) persists.
     let mut named_font_cache: HashMap<u64, HashMap<String, ActiveFont>> = HashMap::new();
-    let mut next_scope: u64 = 1;
-    let mut form_cache: HashMap<ObjRef, CachedForm> = HashMap::new();
-    let mut smask_img_cache: HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>> = HashMap::new();
+    let font_cache = &mut session.font_cache;
+    let next_scope = &mut session.next_scope;
+    let form_cache = &mut session.form_cache;
+    let smask_img_cache = &mut session.smask_img_cache;
 
     if !contents_bytes.is_empty() {
         let mut interp = Interpreter {
@@ -137,12 +177,12 @@ pub fn render_page_internal(
             pending_clip_fill: None,
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
-            font_cache: &mut font_cache,
+            font_cache,
             named_font_cache: &mut named_font_cache,
             res_scope: 0,
-            next_scope: &mut next_scope,
-            form_cache: &mut form_cache,
-            smask_img_cache: &mut smask_img_cache,
+            next_scope,
+            form_cache,
+            smask_img_cache,
             limits: &doc.limits,
             op_count: 0,
             form_op_count: 0,
@@ -153,6 +193,7 @@ pub fn render_page_internal(
             image_pixels_decoded: 0,
             depth: 0,
             pattern_depth: 0,
+            in_pattern_mean: false,
             in_compat: false,
             text_clip_path: Path::new(),
             oc_stack: Vec::new(),
@@ -172,11 +213,11 @@ pub fn render_page_internal(
         page,
         base_ctm,
         &mut pixmap,
-        &mut font_cache,
+        font_cache,
         &mut named_font_cache,
-        &mut next_scope,
-        &mut form_cache,
-        &mut smask_img_cache,
+        next_scope,
+        form_cache,
+        smask_img_cache,
     );
     Ok(pixmap)
 }
@@ -237,7 +278,7 @@ fn render_annotations(
     font_cache: &mut HashMap<ObjRef, Arc<LoadedFont>>,
     named_font_cache: &mut HashMap<u64, HashMap<String, ActiveFont>>,
     next_scope: &mut u64,
-    form_cache: &mut HashMap<ObjRef, CachedForm>,
+    form_cache: &mut RenderCache,
     smask_img_cache: &mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
 ) {
     let Some(annots_obj) = page.dict.get("Annots") else {
@@ -408,6 +449,7 @@ fn render_annotations(
                         image_pixels_decoded: 0,
                         depth: 1,
                         pattern_depth: 0,
+            in_pattern_mean: false,
                         in_compat: false,
                         text_clip_path: Path::new(),
                         oc_stack: Vec::new(),
@@ -465,6 +507,7 @@ fn render_annotations(
             image_pixels_decoded: 0,
             depth: 1,
             pattern_depth: 0,
+            in_pattern_mean: false,
             in_compat: false,
             text_clip_path: Path::new(),
             oc_stack: Vec::new(),
@@ -495,7 +538,7 @@ struct Interpreter<'a> {
     named_font_cache: &'a mut HashMap<u64, HashMap<String, ActiveFont>>,
     res_scope: u64,
     next_scope: &'a mut u64,
-    form_cache: &'a mut HashMap<ObjRef, CachedForm>,
+    form_cache: &'a mut RenderCache,
     smask_img_cache: &'a mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
     limits: &'a Limits,
     op_count: usize,
@@ -507,6 +550,7 @@ struct Interpreter<'a> {
     image_pixels_decoded: u64,
     depth: usize,
     pattern_depth: usize,
+    in_pattern_mean: bool,
     in_compat: bool,
     text_clip_path: Path,
     oc_stack: Vec<bool>,
@@ -548,9 +592,9 @@ impl<'a> Interpreter<'a> {
         let mut lex = Lexer::new(data, 0, self.limits);
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
 
-        while let Some(tok) = lex.read_token()? {
+        while let Some(tok) = lex.read_content_token()? {
             match tok {
-                Token::Keyword(op) => {
+                ContentToken::Keyword(op_bytes) => {
                     self.op_count += 1;
                     if self.depth > 0 {
                         self.form_op_count += 1;
@@ -563,21 +607,49 @@ impl<'a> Interpreter<'a> {
                         self.flush_pending_clip_fill();
                         return Err(PdfError::LimitExceeded("content stream operator count"));
                     }
-                    if op == "BI" {
+                    if op_bytes == b"BI" {
                         self.flush_pending_clip_fill();
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
                         continue;
                     }
-                    self.exec_op(&op, &operands, resources)?;
+                    if let Ok(op) = std::str::from_utf8(op_bytes) {
+                        self.exec_op(op, &operands, resources)?;
+                    }
                     operands.clear();
                 }
-                other => {
-                    if let Ok(obj) = lex.parse_object_from_token(other, 0) {
-                        operands.push(obj);
-                    }
+                ContentToken::Int(v) => {
+                    operands.push(PdfObject::Int(v));
                     if operands.len() > 4096 {
                         operands.drain(..2048);
+                    }
+                }
+                ContentToken::Real(v) => {
+                    operands.push(PdfObject::Real(v));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                }
+                ContentToken::SimpleName(s) => {
+                    operands.push(PdfObject::Name(s.to_owned()));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                }
+                ContentToken::Token(other) => {
+                    if let Token::Keyword(op) = other {
+                        self.op_count += 1;
+                        if self.op_count > self.limits.max_content_ops {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded("content stream operator count"));
+                        }
+                        self.exec_op(&op, &operands, resources)?;
+                        operands.clear();
+                    } else if let Ok(obj) = lex.parse_object_from_token(other, 0) {
+                        operands.push(obj);
+                        if operands.len() > 4096 {
+                            operands.drain(..2048);
+                        }
                     }
                 }
             }
@@ -1505,6 +1577,7 @@ impl<'a> Interpreter<'a> {
             image_pixels_decoded: self.image_pixels_decoded,
             depth: self.depth,
             pattern_depth: self.pattern_depth,
+            in_pattern_mean: self.in_pattern_mean,
             in_compat: false,
             text_clip_path: Path::new(),
             oc_stack: Vec::new(),
@@ -1699,6 +1772,132 @@ impl<'a> Interpreter<'a> {
                         let saved_scol = self.gstate.stroke_color.clone();
                         let mut rendered_fast = false;
 
+                        let bb_w = (bb_x1 - bb_x0).max(1e-9);
+                        let bb_h = (bb_y1 - bb_y0).max(1e-9);
+                        let step_x_px = base_ctm[0].hypot(base_ctm[1]) * x_step;
+                        let step_y_px = base_ctm[2].hypot(base_ctm[3]) * y_step;
+                        let max_step = step_x_px.max(step_y_px);
+                        let color_key = if paint_type == 2 {
+                            let (pcs, pcol) = if is_stroke {
+                                (&saved_scs, &saved_scol)
+                            } else {
+                                (&saved_cs, &saved_col)
+                            };
+                            hash_f64_slice(pcol, pcs.to_rgb(pcol)[0].to_bits() as u64)
+                        } else {
+                            0u64
+                        };
+
+                        // Subpixel DC mean-color fast path: when each pattern period is smaller than
+                        // ~1.25 device pixels (or while integrating a parent subpixel pattern's DC
+                        // mean), integrate one cell at 64x64 and memoize by `(ObjRef, color_key)`.
+                        if self.in_pattern_mean || (max_step < 1.25 && nx.saturating_mul(ny) >= 4) {
+                            let cached_mean = pat_ref.and_then(|r| {
+                                self.form_cache.pattern_mean.get(&(r, color_key)).copied()
+                            });
+                            let mean_rgba = if let Some(m) = cached_mean {
+                                m
+                            } else {
+                                const MW: u32 = 64;
+                                const MH: u32 = 64;
+                                let mut computed = [0.0f32; 4];
+                                if let Some(mut mean_pix) = Pixmap::new_transparent(MW, MH) {
+                                    let mean_ctm = [
+                                        MW as f64 / bb_w,
+                                        0.0,
+                                        0.0,
+                                        -(MH as f64 / bb_h),
+                                        -bb_x0 * (MW as f64 / bb_w),
+                                        bb_y1 * (MH as f64 / bb_h),
+                                    ];
+                                    let mut gs = GraphicsState {
+                                        ctm: mean_ctm,
+                                        clip: None,
+                                        fill_alpha: 1.0,
+                                        stroke_alpha: 1.0,
+                                        blend_mode: BlendMode::Normal,
+                                        ..Default::default()
+                                    };
+                                    if paint_type == 2 {
+                                        let (pcs, pcol) = if is_stroke {
+                                            (&saved_scs, &saved_scol)
+                                        } else {
+                                            (&saved_cs, &saved_col)
+                                        };
+                                        gs.fill_cs = pcs.clone();
+                                        gs.fill_color = pcol.clone();
+                                        gs.stroke_cs = pcs.clone();
+                                        gs.stroke_color = pcol.clone();
+                                    }
+                                    let mut sub = Interpreter {
+                                        doc: self.doc,
+                                        pixmap: &mut mean_pix,
+                                        initial_ctm: mean_ctm,
+                                        gstate: gs,
+                                        gstate_stack: Vec::new(),
+                                        current_path: Path::new(),
+                                        pending_clip: None,
+                                        pending_clip_fill: None,
+                                        text_matrix: IDENTITY_MAT,
+                                        text_line_matrix: IDENTITY_MAT,
+                                        font_cache: self.font_cache,
+                                        named_font_cache: self.named_font_cache,
+                                        res_scope: pat_scope,
+                                        next_scope: self.next_scope,
+                                        form_cache: self.form_cache,
+                                        smask_img_cache: self.smask_img_cache,
+                                        limits: self.limits,
+                                        op_count: self.op_count,
+                                        form_op_count: self.form_op_count,
+                                        form_calls: self.form_calls,
+                                        smask_calls: self.smask_calls,
+                                        glyph_draws: self.glyph_draws,
+                                        text_steps: self.text_steps,
+                                        image_pixels_decoded: self.image_pixels_decoded,
+                                        depth: self.depth + 1,
+                                        pattern_depth: self.pattern_depth,
+                                        in_pattern_mean: true,
+                                        in_compat: false,
+                                        text_clip_path: Path::new(),
+                                        oc_stack: Vec::new(),
+                                        type3_d0_mode: paint_type == 2,
+                                        type3_saw_d0: false,
+                                        type3_wx: None,
+                                        knockout: false,
+                                        active_forms: self.active_forms.clone(),
+                                        active_patterns: self.active_patterns.clone(),
+                                        active_type3: self.active_type3.clone(),
+                                    };
+                                    let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                    self.op_count = sub.op_count;
+                                    self.form_op_count = sub.form_op_count;
+                                    self.form_calls = sub.form_calls;
+                                    self.smask_calls = sub.smask_calls;
+                                    self.glyph_draws = sub.glyph_draws;
+                                    computed = mean_pix.mean_rgba();
+                                    let area_ratio = ((bb_w * bb_h) / (x_step * y_step)).clamp(0.0, 1.0) as f32;
+                                    computed[3] = (computed[3] * area_ratio).clamp(0.0, 1.0);
+                                }
+                                if let Some(r) = pat_ref {
+                                    if self.form_cache.pattern_mean.len() < 1024 {
+                                        self.form_cache.pattern_mean.insert((r, color_key), computed);
+                                    }
+                                }
+                                computed
+                            };
+                            self.pixmap.fill_mask_solid(
+                                mask,
+                                [mean_rgba[0], mean_rgba[1], mean_rgba[2]],
+                                paint_alpha * mean_rgba[3],
+                                self.gstate.blend_mode,
+                            );
+                            if pat_ref.is_some() {
+                                self.active_patterns.pop();
+                            }
+                            self.pattern_depth -= 1;
+                            return;
+                        }
+
                         // Fast exact integer-step axis-aligned tile path: render cell (0,0) once.
                         if base_ctm[1].abs() < 1e-6 && base_ctm[2].abs() < 1e-6 {
                             let sx_px = base_ctm[0] * x_step;
@@ -1787,6 +1986,7 @@ impl<'a> Interpreter<'a> {
                                         image_pixels_decoded: self.image_pixels_decoded,
                                         depth: self.depth + 1,
                                         pattern_depth: self.pattern_depth,
+            in_pattern_mean: self.in_pattern_mean,
                                         in_compat: false,
                                         text_clip_path: Path::new(),
                                         oc_stack: Vec::new(),
@@ -1844,11 +2044,143 @@ impl<'a> Interpreter<'a> {
                             }
                         }
 
-                        // General fallback path (rotated/skewed/fractional step).
+                        // Rotated / fractional-step single-tile path: render cell (0,0) once in
+                        // pattern-aligned coordinates (supersampled when small) and sample modulo
+                        // (XStep, YStep) across `mask`. Avoids O(nx*ny) cell rasterizations (`babel`).
+                        if !rendered_fast
+                            && max_step >= 1.25
+                            && max_step <= 256.0
+                            && nx.saturating_mul(ny) >= 4
+                            && bb_w <= x_step + 1e-4
+                            && bb_h <= y_step + 1e-4
+                        {
+                            let ss = if max_step < 16.0 {
+                                4.0
+                            } else if max_step < 64.0 {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            let tw = ((base_ctm[0].hypot(base_ctm[1]) * bb_w * ss).ceil() as u32)
+                                .clamp(4, 512);
+                            let th = ((base_ctm[2].hypot(base_ctm[3]) * bb_h * ss).ceil() as u32)
+                                .clamp(4, 512);
+                            let tile_cached = pat_ref.and_then(|r| {
+                                self.form_cache
+                                    .pattern_tile
+                                    .get(&(r, tw, th, color_key))
+                                    .cloned()
+                            });
+                            let tile_arc = if let Some(t) = tile_cached {
+                                Some(t)
+                            } else if let Some(mut tile_pix) = Pixmap::new_transparent(tw, th) {
+                                let tile_ctm = [
+                                    tw as f64 / bb_w,
+                                    0.0,
+                                    0.0,
+                                    -(th as f64 / bb_h),
+                                    -bb_x0 * (tw as f64 / bb_w),
+                                    bb_y1 * (th as f64 / bb_h),
+                                ];
+                                let mut gs = GraphicsState {
+                                    ctm: tile_ctm,
+                                    clip: None,
+                                    fill_alpha: 1.0,
+                                    stroke_alpha: 1.0,
+                                    blend_mode: BlendMode::Normal,
+                                    ..Default::default()
+                                };
+                                if paint_type == 2 {
+                                    let (pcs, pcol) = if is_stroke {
+                                        (&saved_scs, &saved_scol)
+                                    } else {
+                                        (&saved_cs, &saved_col)
+                                    };
+                                    gs.fill_cs = pcs.clone();
+                                    gs.fill_color = pcol.clone();
+                                    gs.stroke_cs = pcs.clone();
+                                    gs.stroke_color = pcol.clone();
+                                }
+                                let mut sub = Interpreter {
+                                    doc: self.doc,
+                                    pixmap: &mut tile_pix,
+                                    initial_ctm: tile_ctm,
+                                    gstate: gs,
+                                    gstate_stack: Vec::new(),
+                                    current_path: Path::new(),
+                                    pending_clip: None,
+                                    pending_clip_fill: None,
+                                    text_matrix: IDENTITY_MAT,
+                                    text_line_matrix: IDENTITY_MAT,
+                                    font_cache: self.font_cache,
+                                    named_font_cache: self.named_font_cache,
+                                    res_scope: pat_scope,
+                                    next_scope: self.next_scope,
+                                    form_cache: self.form_cache,
+                                    smask_img_cache: self.smask_img_cache,
+                                    limits: self.limits,
+                                    op_count: self.op_count,
+                                    form_op_count: self.form_op_count,
+                                    form_calls: self.form_calls,
+                                    smask_calls: self.smask_calls,
+                                    glyph_draws: self.glyph_draws,
+                                    text_steps: self.text_steps,
+                                    image_pixels_decoded: self.image_pixels_decoded,
+                                    depth: self.depth + 1,
+                                    pattern_depth: self.pattern_depth,
+                                    in_pattern_mean: self.in_pattern_mean,
+                                    in_compat: false,
+                                    text_clip_path: Path::new(),
+                                    oc_stack: Vec::new(),
+                                    type3_d0_mode: paint_type == 2,
+                                    type3_saw_d0: false,
+                                    type3_wx: None,
+                                    knockout: false,
+                                    active_forms: self.active_forms.clone(),
+                                    active_patterns: self.active_patterns.clone(),
+                                    active_type3: self.active_type3.clone(),
+                                };
+                                let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                self.op_count = sub.op_count;
+                                self.form_op_count = sub.form_op_count;
+                                self.form_calls = sub.form_calls;
+                                self.smask_calls = sub.smask_calls;
+                                self.glyph_draws = sub.glyph_draws;
+                                let arc = Arc::new(tile_pix);
+                                if let Some(r) = pat_ref {
+                                    if self.form_cache.pattern_tile.len() < 128 {
+                                        self.form_cache
+                                            .pattern_tile
+                                            .insert((r, tw, th, color_key), Arc::clone(&arc));
+                                    }
+                                }
+                                Some(arc)
+                            } else {
+                                None
+                            };
+                            if let Some(tile_pix) = tile_arc {
+                                self.pixmap.draw_tiled_pixmap(
+                                    &tile_pix,
+                                    [bb_x0, bb_y0, bb_x1, bb_y1],
+                                    x_step,
+                                    y_step,
+                                    base_ctm,
+                                    paint_alpha,
+                                    self.gstate.blend_mode,
+                                    mask,
+                                );
+                                if pat_ref.is_some() {
+                                    self.active_patterns.pop();
+                                }
+                                self.pattern_depth -= 1;
+                                return;
+                            }
+                        }
+
+                        // General fallback path (large zoomed-in cells or overlapping BBox > Step).
                         if !rendered_fast && nx.saturating_mul(ny) <= 16_384 {
                             let shift = [1.0, 0.0, 0.0, 1.0, -(mx0 as f64), -(my0 as f64)];
                             let roi_base_ctm = mat_mul(base_ctm, shift);
-                            let roi_initial_ctm = mat_mul(self.initial_ctm, shift);
                             let mut bp = Path::new();
                             let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
 
@@ -1875,14 +2207,24 @@ impl<'a> Interpreter<'a> {
                                     } else {
                                         continue;
                                     }
-                                    let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) else {
+                                    let cell_clip_opt = if crate::raster::path_covers_rect(
+                                        &dev_bp,
+                                        0.0,
+                                        0.0,
+                                        roi_w as f64,
+                                        roi_h as f64,
+                                    ) {
+                                        None
+                                    } else if let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) {
+                                        cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
+                                        Some(Arc::new(cell_clip))
+                                    } else {
                                         continue;
                                     };
-                                    cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
 
                                     let mut gs = GraphicsState {
                                         ctm: cell_ctm,
-                                        clip: Some(Arc::new(cell_clip)),
+                                        clip: cell_clip_opt,
                                         fill_alpha: 1.0,
                                         stroke_alpha: 1.0,
                                         blend_mode: BlendMode::Normal,
@@ -1902,7 +2244,7 @@ impl<'a> Interpreter<'a> {
                                     let mut sub = Interpreter {
                                         doc: self.doc,
                                         pixmap: &mut temp_pix,
-                                        initial_ctm: roi_initial_ctm,
+                                        initial_ctm: cell_ctm,
                                         gstate: gs,
                                         gstate_stack: Vec::new(),
                                         current_path: Path::new(),
@@ -1926,6 +2268,7 @@ impl<'a> Interpreter<'a> {
                                         image_pixels_decoded: self.image_pixels_decoded,
                                         depth: self.depth + 1,
                                         pattern_depth: self.pattern_depth,
+            in_pattern_mean: self.in_pattern_mean,
                                         in_compat: false,
                                         text_clip_path: Path::new(),
                                         oc_stack: Vec::new(),
@@ -3056,6 +3399,7 @@ impl<'a> Interpreter<'a> {
                                     image_pixels_decoded: self.image_pixels_decoded,
                                     depth: self.depth + 1,
                                     pattern_depth: self.pattern_depth,
+            in_pattern_mean: self.in_pattern_mean,
                                     in_compat: false,
                                     text_clip_path: Path::new(),
                                     oc_stack: Vec::new(),
@@ -3360,7 +3704,7 @@ impl<'a> Interpreter<'a> {
         let saved_initial_ctm = self.initial_ctm;
         let saved_scope = self.res_scope;
         let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope) = if let Some(r) = obj_ref {
-            if let Some(cached) = self.form_cache.get(&r) {
+            if let Some(cached) = self.form_cache.forms.get(&r) {
                 (
                     cached.matrix,
                     cached.bbox,
@@ -3400,8 +3744,8 @@ impl<'a> Interpreter<'a> {
                     saved_scope
                 };
                 let decoded = self.doc.decode_stream(stm, Some(r))?;
-                if self.form_cache.len() < 1024 && decoded.len() <= 256 * 1024 {
-                    self.form_cache.insert(
+                if self.form_cache.forms.len() < 1024 && decoded.len() <= 256 * 1024 {
+                    self.form_cache.forms.insert(
                         r,
                         CachedForm {
                             data: decoded.clone(),
@@ -3453,11 +3797,37 @@ impl<'a> Interpreter<'a> {
         let form_initial_ctm = self.gstate.ctm;
         self.initial_ctm = form_initial_ctm;
         self.res_scope = form_scope;
+
+        // Pre-clip viewport & active-clip culling on transformed BBox (avoids ClipMask clones
+        // and recursion for completely off-screen Form XObjects).
         if let Some(bbox) = bbox_opt {
-            let mut bp = Path::new();
-            let _ = bp.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1], self.limits);
-            let dev_bp = bp.transform(self.gstate.ctm);
-            self.apply_clip_path(&dev_bp, FillRule::NonZero);
+            let bc = [
+                mat_transform_point(self.gstate.ctm, bbox[0], bbox[1]),
+                mat_transform_point(self.gstate.ctm, bbox[2], bbox[1]),
+                mat_transform_point(self.gstate.ctm, bbox[2], bbox[3]),
+                mat_transform_point(self.gstate.ctm, bbox[0], bbox[3]),
+            ];
+            let dx0 = bc.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let dy0 = bc.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let dx1 = bc.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            let dy1 = bc.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let (vx0, vy0, vx1, vy1) = if let Some(ref cm) = self.gstate.clip {
+                (cm.bx0 as f64, cm.by0 as f64, cm.bx1 as f64, cm.by1 as f64)
+            } else {
+                (0.0, 0.0, self.pixmap.width as f64, self.pixmap.height as f64)
+            };
+            if dx1 <= vx0 || dx0 >= vx1 || dy1 <= vy0 || dy0 >= vy1 {
+                if obj_ref.is_some() {
+                    self.active_forms.pop();
+                }
+                self.gstate = saved;
+                self.gstate_stack.truncate(saved_stack_len);
+                self.current_path = saved_path;
+                self.pending_clip = saved_pending_clip;
+                self.initial_ctm = saved_initial_ctm;
+                self.res_scope = saved_scope;
+                return Ok(());
+            }
         }
 
         let form_res_owned = form_res_opt;
@@ -3473,6 +3843,144 @@ impl<'a> Interpreter<'a> {
             .as_ref()
             .and_then(|g| g.get("K").and_then(|v| v.as_bool()))
             .unwrap_or(false);
+
+        // Exact isolated transparency group DAG memoization (ISO 32000 §11.4.4):
+        // an isolated Form XObject with its own `/Resources` and `/BBox` depends only on its
+        // own contents (and inherited stroke/fill defaults), never on the caller's backdrop,
+        // blend mode, alpha, or soft mask. Caching its rasterized Pixmap turns exponential
+        // DAGs (`5^N` in `fractal`) into O(depth) linear work with exact compositing.
+        if has_group && is_isolated && form_res_owned.is_some() {
+            if let (Some(r), Some(bbox)) = (obj_ref, bbox_opt) {
+                let bx0 = bbox[0].min(bbox[2]);
+                let by0 = bbox[1].min(bbox[3]);
+                let bx1 = bbox[0].max(bbox[2]);
+                let by1 = bbox[1].max(bbox[3]);
+                let bw = bx1 - bx0;
+                let bh = by1 - by0;
+                if bw > 1e-6 && bh > 1e-6 {
+                    let sx = self.gstate.ctm[0].hypot(self.gstate.ctm[1]) * bw;
+                    let sy = self.gstate.ctm[2].hypot(self.gstate.ctm[3]) * bh;
+                    if sx <= 1024.0 && sy <= 1024.0 {
+                        let quant = |v: f64| -> u32 {
+                            let q = v.ceil().clamp(2.0, 1024.0) as u32;
+                            if q <= 32 {
+                                q
+                            } else {
+                                ((q + 7) & !7).min(1024)
+                            }
+                        };
+                        let tw = quant(sx);
+                        let th = quant(sy);
+                        let mut sh = hash_f64_slice(&saved.fill_color, 0x1234_5678);
+                        sh = hash_f64_slice(&saved.stroke_color, sh);
+                        sh = hash_f64_slice(&[saved.stroke.width], sh);
+                        let cache_key = (r, tw, th, is_knockout, sh);
+                        let cached_arc = if let Some(pix) = self.form_cache.form_pix.get(&cache_key) {
+                            Some(Arc::clone(pix))
+                        } else if let Some(mut form_pix) = Pixmap::new_transparent(tw, th) {
+                            let render_ctm = [
+                                tw as f64 / bw,
+                                0.0,
+                                0.0,
+                                -(th as f64 / bh),
+                                -bx0 * (tw as f64 / bw),
+                                by1 * (th as f64 / bh),
+                            ];
+                            let mut inherited = saved.clone();
+                            inherited.ctm = render_ctm;
+                            inherited.clip = None;
+                            inherited.smask = None;
+                            inherited.fill_alpha = 1.0;
+                            inherited.stroke_alpha = 1.0;
+                            inherited.blend_mode = BlendMode::Normal;
+                            self.depth += 1;
+                            let mut group_interp = Interpreter {
+                                doc: self.doc,
+                                pixmap: &mut form_pix,
+                                initial_ctm: render_ctm,
+                                gstate: inherited,
+                                gstate_stack: Vec::new(),
+                                current_path: Path::new(),
+                                pending_clip: None,
+                                pending_clip_fill: None,
+                                text_matrix: IDENTITY_MAT,
+                                text_line_matrix: IDENTITY_MAT,
+                                font_cache: self.font_cache,
+                                named_font_cache: self.named_font_cache,
+                                res_scope: form_scope,
+                                next_scope: self.next_scope,
+                                form_cache: self.form_cache,
+                                smask_img_cache: self.smask_img_cache,
+                                limits: self.limits,
+                                op_count: self.op_count,
+                                form_op_count: self.form_op_count,
+                                form_calls: self.form_calls,
+                                smask_calls: self.smask_calls,
+                                glyph_draws: self.glyph_draws,
+                                text_steps: self.text_steps,
+                                image_pixels_decoded: self.image_pixels_decoded,
+                                depth: self.depth,
+                                pattern_depth: self.pattern_depth,
+                                in_pattern_mean: self.in_pattern_mean,
+                                in_compat: false,
+                                text_clip_path: Path::new(),
+                                oc_stack: Vec::new(),
+                                type3_d0_mode: false,
+                                type3_saw_d0: false,
+                                type3_wx: None,
+                                knockout: is_knockout,
+                                active_forms: self.active_forms.clone(),
+                                active_patterns: self.active_patterns.clone(),
+                                active_type3: self.active_type3.clone(),
+                            };
+                            let _ = group_interp.execute_stream(&data, form_res);
+                            self.op_count = group_interp.op_count;
+                            self.form_op_count = group_interp.form_op_count;
+                            self.form_calls = group_interp.form_calls;
+                            self.smask_calls = group_interp.smask_calls;
+                            self.glyph_draws = group_interp.glyph_draws;
+                            self.depth -= 1;
+                            let arc = Arc::new(form_pix);
+                            if self.form_cache.form_pix.len() < 64 {
+                                self.form_cache.form_pix.insert(cache_key, Arc::clone(&arc));
+                            }
+                            Some(arc)
+                        } else {
+                            None
+                        };
+                        if let Some(pix_arc) = cached_arc {
+                            let comp_clip = self.effective_clip();
+                            let unit_to_bbox = [bw, 0.0, 0.0, bh, bx0, by0];
+                            let img_ctm = mat_mul(unit_to_bbox, self.gstate.ctm);
+                            self.pixmap.draw_pixmap_affine(
+                                &pix_arc,
+                                img_ctm,
+                                saved.fill_alpha,
+                                saved.blend_mode,
+                                comp_clip.as_deref(),
+                            );
+                            if obj_ref.is_some() {
+                                self.active_forms.pop();
+                            }
+                            self.gstate = saved;
+                            self.gstate_stack.truncate(saved_stack_len);
+                            self.current_path = saved_path;
+                            self.pending_clip = saved_pending_clip;
+                            self.initial_ctm = saved_initial_ctm;
+                            self.res_scope = saved_scope;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(bbox) = bbox_opt {
+            let mut bp = Path::new();
+            let _ = bp.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1], self.limits);
+            let dev_bp = bp.transform(self.gstate.ctm);
+            self.apply_clip_path(&dev_bp, FillRule::NonZero);
+        }
 
         self.depth += 1;
         if has_group
@@ -3526,6 +4034,7 @@ impl<'a> Interpreter<'a> {
                         image_pixels_decoded: self.image_pixels_decoded,
                         depth: self.depth,
                         pattern_depth: self.pattern_depth,
+            in_pattern_mean: self.in_pattern_mean,
                         in_compat: false,
                         text_clip_path: Path::new(),
                         oc_stack: Vec::new(),

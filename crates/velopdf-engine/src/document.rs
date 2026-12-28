@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::crypto::SecurityHandler;
 use crate::filter::decode_stream_bytes;
-use crate::interpreter::render_page_internal;
+use crate::interpreter::{render_page_internal, SessionRenderCache};
 use crate::lexer::{Lexer, Token};
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{Dict, ObjRef, PdfObject, PdfStream};
@@ -97,15 +97,33 @@ pub fn fit_dimensions(w_pt: f64, h_pt: f64, max_side: u32) -> (u32, u32) {
     (wpx as u32, hpx as u32)
 }
 
+#[derive(Clone)]
+struct InheritedPageAttrs {
+    media_box: Option<[f64; 4]>,
+    crop_box: Option<[f64; 4]>,
+    rotate: i32,
+    resources: Arc<Dict>,
+}
+
+struct LazyPages {
+    root_ref: Option<ObjRef>,
+    root_dict: Dict,
+    total_count: usize,
+    cache: Mutex<HashMap<usize, Arc<PageEntry>>>,
+    checkpoints: Mutex<Vec<(usize, ObjRef, InheritedPageAttrs)>>,
+}
+
 /// Loaded PDF document backed by an immutable byte buffer.
 pub struct Document {
     data: Arc<Vec<u8>>,
     pub xref: XrefTable,
     pub limits: Limits,
     security: Option<SecurityHandler>,
-    pages: Vec<PageEntry>,
+    pages: Vec<Arc<PageEntry>>,
+    lazy_pages: Option<LazyPages>,
     ocg_states: HashMap<ObjRef, bool>,
     objstm_cache: Mutex<HashMap<u32, Vec<(u32, PdfObject)>>>,
+    render_cache: Mutex<SessionRenderCache>,
 }
 
 impl Document {
@@ -183,12 +201,14 @@ impl Document {
             limits,
             security,
             pages: Vec::new(),
+            lazy_pages: None,
             ocg_states: HashMap::new(),
             objstm_cache: Mutex::new(HashMap::new()),
+            render_cache: Mutex::new(SessionRenderCache::default()),
         };
 
-        let first_idx_res = doc.index_pages();
-        if first_idx_res.is_err() || doc.pages.is_empty() {
+        let first_idx_res = doc.init_pages();
+        if first_idx_res.is_err() || doc.page_count() == 0 {
             if let Ok(scanned) = crate::xref::scan_objects_fallback(&doc.data, &doc.limits) {
                 for (num, entry) in scanned.entries {
                     doc.xref.entries.insert(num, entry);
@@ -197,12 +217,14 @@ impl Document {
                     doc.xref.trailer.entry("Root".to_string()).or_insert(root);
                 }
                 doc.pages.clear();
+                doc.lazy_pages = None;
                 doc.objstm_cache.lock().unwrap().clear();
-                if doc.index_pages().is_err() || doc.pages.is_empty() {
+                if doc.init_pages().is_err() || doc.page_count() == 0 {
                     if let Some(root) = scanned.trailer.get("Root").cloned() {
                         doc.xref.trailer.insert("Root".to_string(), root);
                         doc.pages.clear();
-                        let _ = doc.index_pages();
+                        doc.lazy_pages = None;
+                        let _ = doc.init_pages();
                     }
                 }
             } else {
@@ -222,11 +244,24 @@ impl Document {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        if let Some(ref lazy) = self.lazy_pages {
+            lazy.total_count
+        } else {
+            self.pages.len()
+        }
     }
 
-    pub fn page_info(&self, page_idx: usize) -> Result<&PageEntry> {
-        self.pages.get(page_idx).ok_or(PdfError::InvalidPage(page_idx))
+    pub fn page_info(&self, page_idx: usize) -> Result<Arc<PageEntry>> {
+        if let Some(ref lazy) = self.lazy_pages {
+            if page_idx >= lazy.total_count {
+                return Err(PdfError::InvalidPage(page_idx));
+            }
+            return self.get_lazy_page(lazy, page_idx);
+        }
+        self.pages
+            .get(page_idx)
+            .cloned()
+            .ok_or(PdfError::InvalidPage(page_idx))
     }
 
     pub fn root_ref(&self) -> Option<ObjRef> {
@@ -475,6 +510,268 @@ impl Document {
         }
     }
 
+    /// Initialize page access: uses fast O(1) lazy `/Pages` tree lookup for large documents
+    /// (`declared_count > 64`, e.g. `pergamino` 1k pages or `infinito` 1M pages) and eager
+    /// traversal for small/malformed PDFs (`<= 64` pages).
+    fn init_pages(&mut self) -> Result<()> {
+        let catalog = self.catalog()?;
+        let Some(pages_obj) = catalog.dict_get("Pages") else {
+            return Ok(());
+        };
+        let root_ref = pages_obj.as_ref();
+        let root_pages = self.resolve(pages_obj)?;
+        let Some(root_dict) = root_pages.as_dict().cloned() else {
+            return Ok(());
+        };
+        let declared_count = root_dict
+            .get("Count")
+            .and_then(|o| self.resolve(o).ok())
+            .and_then(|o| o.as_int())
+            .unwrap_or(0);
+        let has_nonempty_kids = root_dict
+            .get("Kids")
+            .and_then(|o| self.resolve(o).ok())
+            .and_then(|o| o.as_array().map(|a| !a.is_empty()))
+            .unwrap_or(false);
+        if declared_count > 64
+            && (declared_count as usize) <= self.limits.max_pages
+            && has_nonempty_kids
+        {
+            self.lazy_pages = Some(LazyPages {
+                root_ref,
+                root_dict,
+                total_count: declared_count as usize,
+                cache: Mutex::new(HashMap::new()),
+                checkpoints: Mutex::new(Vec::new()),
+            });
+            return Ok(());
+        }
+        self.index_pages()
+    }
+
+    /// Count-guided lazy lookup in `/Pages` tree with sparse checkpoints for deep degenerate
+    /// trees (`infinito`) and O(log N) descent for balanced trees (`pergamino`).
+    fn get_lazy_page(&self, lazy: &LazyPages, target_idx: usize) -> Result<Arc<PageEntry>> {
+        {
+            let cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&target_idx) {
+                return Ok(Arc::clone(entry));
+            }
+        }
+
+        // Start from the nearest checkpoint <= target_idx (or root).
+        let (mut cur_idx, start_ref, start_dict, start_attrs) = {
+            let cps = lazy.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = cps.partition_point(|(idx, _, _)| *idx <= target_idx);
+            if pos > 0 {
+                let (cp_idx, cp_ref, ref cp_attrs) = cps[pos - 1];
+                if let Ok(obj) = self.get_object(cp_ref) {
+                    if let Some(d) = obj.as_dict().cloned() {
+                        (cp_idx, Some(cp_ref), d, cp_attrs.clone())
+                    } else {
+                        (
+                            0,
+                            lazy.root_ref,
+                            lazy.root_dict.clone(),
+                            InheritedPageAttrs {
+                                media_box: None,
+                                crop_box: None,
+                                rotate: 0,
+                                resources: Arc::new(Dict::new()),
+                            },
+                        )
+                    }
+                } else {
+                    (
+                        0,
+                        lazy.root_ref,
+                        lazy.root_dict.clone(),
+                        InheritedPageAttrs {
+                            media_box: None,
+                            crop_box: None,
+                            rotate: 0,
+                            resources: Arc::new(Dict::new()),
+                        },
+                    )
+                }
+            } else {
+                (
+                    0,
+                    lazy.root_ref,
+                    lazy.root_dict.clone(),
+                    InheritedPageAttrs {
+                        media_box: None,
+                        crop_box: None,
+                        rotate: 0,
+                        resources: Arc::new(Dict::new()),
+                    },
+                )
+            }
+        };
+
+        let mut stack: Vec<(Option<ObjRef>, Dict, InheritedPageAttrs)> =
+            vec![(start_ref, start_dict, start_attrs)];
+        let mut visited: HashSet<ObjRef> = HashSet::new();
+        if let Some(r) = start_ref {
+            visited.insert(r);
+        }
+        let mut last_cp_idx = cur_idx;
+        let max_steps = self.limits.max_pages.saturating_mul(2).max(200_000);
+        let mut steps = 0usize;
+
+        while let Some((node_ref, dict, inherited)) = stack.pop() {
+            steps += 1;
+            if steps > max_steps {
+                return Err(PdfError::LimitExceeded("lazy page tree walk"));
+            }
+
+            let media_box = dict
+                .get("MediaBox")
+                .and_then(|o| self.resolve_rect(o))
+                .or(inherited.media_box);
+            let crop_box = dict
+                .get("CropBox")
+                .and_then(|o| self.resolve_rect(o))
+                .or(inherited.crop_box);
+            let rotate = dict
+                .get("Rotate")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| o.as_int())
+                .map(|r| ((r % 360 + 360) % 360) as i32)
+                .unwrap_or(inherited.rotate);
+            let resources = if let Some(res_obj) = dict.get("Resources") {
+                if let Ok(resolved_res) = self.resolve(res_obj) {
+                    if let Some(res_dict) = resolved_res.as_dict() {
+                        let mut merged = (*inherited.resources).clone();
+                        merge_resources(&mut merged, res_dict);
+                        Arc::new(merged)
+                    } else {
+                        Arc::clone(&inherited.resources)
+                    }
+                } else {
+                    Arc::clone(&inherited.resources)
+                }
+            } else {
+                Arc::clone(&inherited.resources)
+            };
+
+            let node_type = dict.get("Type").and_then(|o| o.as_name()).unwrap_or("");
+            let has_kids = dict.contains_key("Kids");
+
+            if node_type == "Page" || (!has_kids && node_type != "Pages") {
+                if cur_idx == target_idx {
+                    let mb = media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                    let cb = crop_box.unwrap_or(mb);
+                    let user_unit = dict
+                        .get("UserUnit")
+                        .and_then(|o| self.resolve(o).ok())
+                        .and_then(|o| o.as_f64())
+                        .filter(|&u| u > 0.0 && u.is_finite())
+                        .unwrap_or(1.0);
+                    let entry = Arc::new(PageEntry {
+                        obj_ref: node_ref,
+                        dict,
+                        media_box: mb,
+                        crop_box: cb,
+                        rotate,
+                        user_unit,
+                        resources: (*resources).clone(),
+                    });
+                    let mut cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(target_idx, Arc::clone(&entry));
+                    return Ok(entry);
+                }
+                cur_idx += 1;
+                continue;
+            }
+
+            // Record sparse checkpoints along deep page chains every 512 pages.
+            if let Some(r) = node_ref {
+                if cur_idx >= last_cp_idx + 512 {
+                    last_cp_idx = cur_idx;
+                    let mut cps = lazy.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+                    let pos = cps.partition_point(|(idx, _, _)| *idx < cur_idx);
+                    if cps.get(pos).map_or(true, |(idx, _, _)| *idx != cur_idx) && cps.len() < 4096 {
+                        cps.insert(
+                            pos,
+                            (
+                                cur_idx,
+                                r,
+                                InheritedPageAttrs {
+                                    media_box: inherited.media_box,
+                                    crop_box: inherited.crop_box,
+                                    rotate: inherited.rotate,
+                                    resources: Arc::clone(&inherited.resources),
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let next_attrs = InheritedPageAttrs {
+                media_box,
+                crop_box,
+                rotate,
+                resources,
+            };
+
+            if let Some(kids_obj) = dict.get("Kids") {
+                if let Ok(kids_res) = self.resolve(kids_obj) {
+                    if let Some(kids) = kids_res.as_array() {
+                        // Scan kids left-to-right, skipping entire subtrees whose /Count <= target - cur_idx.
+                        let mut to_visit: Vec<(Option<ObjRef>, Dict)> = Vec::new();
+                        for kid in kids {
+                            let kid_ref = kid.as_ref();
+                            if let Some(r) = kid_ref {
+                                if !visited.insert(r) {
+                                    continue;
+                                }
+                            }
+                            let Ok(kid_obj) = self.resolve(kid) else {
+                                continue;
+                            };
+                            let Some(kid_dict) = kid_obj.as_dict().cloned() else {
+                                continue;
+                            };
+                            let kt = kid_dict.get("Type").and_then(|o| o.as_name()).unwrap_or("");
+                            let k_has_kids = kid_dict.contains_key("Kids");
+                            if kt == "Page" || (!k_has_kids && kt != "Pages") {
+                                if cur_idx == target_idx {
+                                    to_visit.push((kid_ref, kid_dict));
+                                    break;
+                                }
+                                cur_idx += 1;
+                            } else {
+                                let sub_count = kid_dict
+                                    .get("Count")
+                                    .and_then(|o| self.resolve(o).ok())
+                                    .and_then(|o| o.as_int())
+                                    .unwrap_or(-1);
+                                if sub_count >= 0 && cur_idx + (sub_count as usize) <= target_idx {
+                                    cur_idx += sub_count as usize;
+                                    continue;
+                                }
+                                to_visit.push((kid_ref, kid_dict));
+                                if sub_count >= 0 && cur_idx + (sub_count as usize) > target_idx {
+                                    break;
+                                }
+                            }
+                        }
+                        for (kr, kd) in to_visit.into_iter().rev() {
+                            stack.push((kr, kd, next_attrs.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(PdfError::InvalidPage(target_idx))
+    }
+
     /// Iterative traversal of the `/Pages` tree (safe against cycles and extreme depth).
     fn index_pages(&mut self) -> Result<()> {
         let catalog = self.catalog()?;
@@ -550,7 +847,7 @@ impl Document {
                     .and_then(|o| o.as_f64())
                     .filter(|&u| u > 0.0 && u.is_finite())
                     .unwrap_or(1.0);
-                self.pages.push(PageEntry {
+                self.pages.push(Arc::new(PageEntry {
                     obj_ref: frame.obj_ref,
                     dict: frame.dict,
                     media_box: mb,
@@ -558,7 +855,7 @@ impl Document {
                     rotate,
                     user_unit,
                     resources,
-                });
+                }));
                 if self.pages.len() > self.limits.max_pages {
                     return Err(PdfError::LimitExceeded("page count"));
                 }
@@ -616,7 +913,8 @@ impl Document {
         if (width as u64) * (height as u64) > self.limits.max_image_pixels {
             return Err(PdfError::LimitExceeded("render output pixel count"));
         }
-        render_page_internal(self, entry, width, height, extra_rotate_deg)
+        let mut session = self.render_cache.lock().unwrap_or_else(|e| e.into_inner());
+        render_page_internal(self, &entry, width, height, extra_rotate_deg, &mut session)
     }
 
     pub fn max_obj_num(&self) -> u32 {

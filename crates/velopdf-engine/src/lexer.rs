@@ -29,6 +29,15 @@ pub enum Token {
     Keyword(String),
 }
 
+#[derive(Debug, Clone)]
+pub enum ContentToken<'a> {
+    Int(i64),
+    Real(f64),
+    Keyword(&'a [u8]),
+    SimpleName(&'a str),
+    Token(Token),
+}
+
 pub struct Lexer<'a> {
     data: &'a [u8],
     pub pos: usize,
@@ -72,6 +81,71 @@ impl<'a> Lexer<'a> {
     pub fn peek_byte(&mut self) -> Option<u8> {
         self.skip_ws_and_comments();
         self.data.get(self.pos).copied()
+    }
+
+    /// Zero-allocation fast token reader for PDF content streams.
+    /// Avoids heap-allocating `String` for operators and simple `/Names`, and avoids
+    /// indirect-reference lookahead (illegal in content streams per ISO 32000 §7.8.2).
+    #[inline]
+    pub fn read_content_token(&mut self) -> Result<Option<ContentToken<'a>>> {
+        self.skip_ws_and_comments();
+        let len = self.data.len();
+        if self.pos >= len {
+            return Ok(None);
+        }
+        let b = self.data[self.pos];
+        match b {
+            b'/' => {
+                let start = self.pos + 1;
+                let mut p = start;
+                let mut has_hash = false;
+                while p < len {
+                    let c = self.data[p];
+                    if is_whitespace(c) || is_delimiter(c) {
+                        break;
+                    }
+                    if c == b'#' {
+                        has_hash = true;
+                        break;
+                    }
+                    p += 1;
+                }
+                if !has_hash && p - start <= self.limits.max_name_len {
+                    if let Ok(s) = std::str::from_utf8(&self.data[start..p]) {
+                        self.pos = p;
+                        return Ok(Some(ContentToken::SimpleName(s)));
+                    }
+                }
+                self.read_name().map(|n| Some(ContentToken::Token(Token::Name(n))))
+            }
+            b'(' | b'<' | b'>' | b'[' | b']' | b')' | b'{' | b'}' => {
+                self.read_token().map(|opt| opt.map(ContentToken::Token))
+            }
+            _ => {
+                let start = self.pos;
+                let mut p = start + 1;
+                while p < len {
+                    let c = self.data[p];
+                    if is_whitespace(c) || is_delimiter(c) {
+                        break;
+                    }
+                    p += 1;
+                }
+                self.pos = p;
+                let raw = &self.data[start..p];
+                if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.') {
+                    if let Some(tok) = parse_number_fast(raw) {
+                        return Ok(Some(tok));
+                    }
+                }
+                match raw {
+                    b"true" => Ok(Some(ContentToken::Token(Token::Bool(true)))),
+                    b"false" => Ok(Some(ContentToken::Token(Token::Bool(false)))),
+                    b"null" => Ok(Some(ContentToken::Token(Token::Null))),
+                    _ => Ok(Some(ContentToken::Keyword(raw))),
+                }
+            }
+        }
     }
 
     pub fn read_token(&mut self) -> Result<Option<Token>> {
@@ -426,6 +500,93 @@ pub fn hex_val(b: u8) -> Option<u8> {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const POW10: [f64; 16] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+    10_000_000_000.0,
+    100_000_000_000.0,
+    1_000_000_000_000.0,
+    10_000_000_000_000.0,
+    100_000_000_000_000.0,
+    1_000_000_000_000_000.0,
+];
+
+/// Fast exact parser for PDF integers and fixed-point decimals (<= 15 significant digits
+/// divide an exact `u64` mantissa by an exact `f64` power of 10 -> 0.5 ULP IEEE-754 exact).
+#[inline]
+fn parse_number_fast<'a>(raw: &'a [u8]) -> Option<ContentToken<'a>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let neg = if raw[0] == b'-' {
+        i = 1;
+        true
+    } else if raw[0] == b'+' {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    if i >= raw.len() {
+        return None;
+    }
+    let mut mantissa: u64 = 0;
+    let mut sig_digits: usize = 0;
+    let mut frac_digits: usize = 0;
+    let mut has_dot = false;
+    let mut has_digit = false;
+    let mut overflow = false;
+
+    while i < raw.len() {
+        let b = raw[i];
+        if b.is_ascii_digit() {
+            has_digit = true;
+            let d = (b - b'0') as u64;
+            if sig_digits > 0 || d != 0 {
+                sig_digits += 1;
+                if sig_digits <= 15 {
+                    mantissa = mantissa * 10 + d;
+                } else {
+                    overflow = true;
+                }
+            }
+            if has_dot {
+                frac_digits += 1;
+            }
+        } else if b == b'.' && !has_dot {
+            has_dot = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !has_digit {
+        return None;
+    }
+    if !has_dot && !overflow {
+        let v = mantissa as i64;
+        return Some(ContentToken::Int(if neg { -v } else { v }));
+    }
+    if !overflow && frac_digits < POW10.len() {
+        let f = (mantissa as f64) / POW10[frac_digits];
+        return Some(ContentToken::Real(if neg { -f } else { f }));
+    }
+    match parse_number(raw)? {
+        Token::Int(v) => Some(ContentToken::Int(v)),
+        Token::Real(v) => Some(ContentToken::Real(v)),
         _ => None,
     }
 }
