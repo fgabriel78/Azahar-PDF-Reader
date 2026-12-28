@@ -73,6 +73,59 @@ impl LoadedFont {
 
     pub fn from_standard_name(base_font: &str) -> Self {
         let lower = base_font.to_ascii_lowercase();
+        let std14 = match lower.as_str() {
+            "helvetica" => Some((0usize, pdf_standard_fonts::StandardFont::Helvetica, 556.0)),
+            "helvetica-bold" => Some((1, pdf_standard_fonts::StandardFont::HelveticaBold, 556.0)),
+            "helvetica-oblique" | "helvetica-italic" => {
+                Some((2, pdf_standard_fonts::StandardFont::HelveticaOblique, 556.0))
+            }
+            "helvetica-boldoblique" | "helvetica-bolditalic" => {
+                Some((3, pdf_standard_fonts::StandardFont::HelveticaBoldOblique, 556.0))
+            }
+            "times-roman" | "times" => Some((4, pdf_standard_fonts::StandardFont::TimesRoman, 480.0)),
+            "times-bold" => Some((5, pdf_standard_fonts::StandardFont::TimesBold, 480.0)),
+            "times-italic" | "times-oblique" => {
+                Some((6, pdf_standard_fonts::StandardFont::TimesItalic, 480.0))
+            }
+            "times-bolditalic" | "times-boldoblique" => {
+                Some((7, pdf_standard_fonts::StandardFont::TimesBoldItalic, 480.0))
+            }
+            "courier" => Some((8, pdf_standard_fonts::StandardFont::Courier, 600.0)),
+            "courier-bold" => Some((9, pdf_standard_fonts::StandardFont::CourierBold, 600.0)),
+            "courier-oblique" | "courier-italic" => {
+                Some((10, pdf_standard_fonts::StandardFont::CourierOblique, 600.0))
+            }
+            "courier-boldoblique" | "courier-bolditalic" => {
+                Some((11, pdf_standard_fonts::StandardFont::CourierBoldOblique, 600.0))
+            }
+            "zapfdingbats" | "dingbats" => {
+                Some((13, pdf_standard_fonts::StandardFont::ZapfDingbats, 790.0))
+            }
+            _ if lower.contains("zapfdingbat") || lower.contains("dingbat") => {
+                Some((13, pdf_standard_fonts::StandardFont::ZapfDingbats, 790.0))
+            }
+            _ => None,
+        };
+        if let Some((slot, sf, def_w)) = std14 {
+            static STD14_CACHE: [OnceLock<Option<Arc<CffOrType1Font>>>; 14] = [
+                OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(),
+                OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(),
+                OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(),
+                OnceLock::new(), OnceLock::new(),
+            ];
+            if let Some(cff) = STD14_CACHE[slot]
+                .get_or_init(|| {
+                    crate::type1_cff::parse_cff(sf.data(), &Limits::default()).map(Arc::new)
+                })
+                .clone()
+            {
+                return Self {
+                    cff_or_t1: Some(cff),
+                    default_width: def_w,
+                    ..Default::default()
+                };
+            }
+        }
         let sys_data = load_system_font(&lower);
         let mut f = match sys_data {
             Some(arc) => {
@@ -860,6 +913,66 @@ pub fn zapf_dingbats_decode(b: u8) -> Option<char> {
         0xF5 => Some('➵'), 0xF6 => Some('➶'), 0xF7 => Some('➷'), 0xF8 => Some('➸'),
         0xF9 => Some('➹'), 0xFA => Some('➺'), 0xFB => Some('➻'), 0xFC => Some('➼'),
         0xFD => Some('➽'), 0xFE => Some('➾'),
+        _ => None,
+    }
+}
+
+/// ISO 32000-1 Annex D.6 ZapfDingbats encoding (byte code -> Adobe glyph name).
+pub fn zapf_dingbats_name(b: u8) -> Option<&'static str> {
+    match b {
+        0x20 => Some("space"),
+        0x21 => Some("a1"), 0x22 => Some("a2"), 0x23 => Some("a202"), 0x24 => Some("a3"),
+        0x25 => Some("a4"), 0x26 => Some("a5"), 0x27 => Some("a119"), 0x28 => Some("a118"),
+        0x29 => Some("a117"), 0x2A => Some("a11"), 0x2B => Some("a12"), 0x2C => Some("a13"),
+        0x2D => Some("a14"), 0x2E => Some("a15"), 0x2F => Some("a16"), 0x30 => Some("a105"),
+        0x31 => Some("a17"), 0x32 => Some("a18"), 0x33 => Some("a19"), 0x34 => Some("a20"),
+        0x35 => Some("a21"), 0x36 => Some("a22"), 0x37 => Some("a23"), 0x38 => Some("a24"),
+        0x39 => Some("a25"), 0x3A => Some("a26"), 0x3B => Some("a27"), 0x3C => Some("a28"),
+        0x3D => Some("a6"), 0x3E => Some("a7"), 0x3F => Some("a8"),
+        0x40 => Some("a9"), 0x41 => Some("a10"), 0x42 => Some("a29"), 0x43 => Some("a30"),
+        0x44 => Some("a31"), 0x45 => Some("a32"), 0x46 => Some("a33"), 0x47 => Some("a34"),
+        0x48 => Some("a35"), 0x49 => Some("a36"), 0x4A => Some("a37"), 0x4B => Some("a38"),
+        0x4C => Some("a39"), 0x4D => Some("a40"), 0x4E => Some("a41"), 0x4F => Some("a42"),
+        0x50 => Some("a43"), 0x51 => Some("a44"), 0x52 => Some("a45"), 0x53 => Some("a46"),
+        0x54 => Some("a47"), 0x55 => Some("a48"), 0x56 => Some("a49"), 0x57 => Some("a50"),
+        0x58 => Some("a51"), 0x59 => Some("a52"), 0x5A => Some("a53"), 0x5B => Some("a54"),
+        0x5C => Some("a55"), 0x5D => Some("a56"), 0x5E => Some("a57"), 0x5F => Some("a58"),
+        0x60 => Some("a59"), 0x61 => Some("a60"), 0x62 => Some("a61"), 0x63 => Some("a62"),
+        0x64 => Some("a63"), 0x65 => Some("a64"), 0x66 => Some("a65"), 0x67 => Some("a66"),
+        0x68 => Some("a67"), 0x69 => Some("a68"), 0x6A => Some("a69"), 0x6B => Some("a70"),
+        0x6C => Some("a71"), 0x6D => Some("a72"), 0x6E => Some("a73"), 0x6F => Some("a74"),
+        0x70 => Some("a203"), 0x71 => Some("a75"), 0x72 => Some("a204"), 0x73 => Some("a76"),
+        0x74 => Some("a77"), 0x75 => Some("a78"), 0x76 => Some("a79"), 0x77 => Some("a81"),
+        0x78 => Some("a82"), 0x79 => Some("a83"), 0x7A => Some("a84"), 0x7B => Some("a97"),
+        0x7C => Some("a98"), 0x7D => Some("a99"), 0x7E => Some("a100"),
+        0x80 => Some("a89"), 0x81 => Some("a90"), 0x82 => Some("a93"), 0x83 => Some("a94"),
+        0x84 => Some("a91"), 0x85 => Some("a92"), 0x86 => Some("a205"), 0x87 => Some("a85"),
+        0x88 => Some("a206"), 0x89 => Some("a86"), 0x8A => Some("a87"), 0x8B => Some("a88"),
+        0x8C => Some("a95"), 0x8D => Some("a96"),
+        0xA1 => Some("a101"), 0xA2 => Some("a102"), 0xA3 => Some("a103"), 0xA4 => Some("a104"),
+        0xA5 => Some("a106"), 0xA6 => Some("a107"), 0xA7 => Some("a108"), 0xA8 => Some("a112"),
+        0xA9 => Some("a111"), 0xAA => Some("a110"), 0xAB => Some("a109"), 0xAC => Some("a120"),
+        0xAD => Some("a121"), 0xAE => Some("a122"), 0xAF => Some("a123"), 0xB0 => Some("a124"),
+        0xB1 => Some("a125"), 0xB2 => Some("a126"), 0xB3 => Some("a127"), 0xB4 => Some("a128"),
+        0xB5 => Some("a129"), 0xB6 => Some("a130"), 0xB7 => Some("a131"), 0xB8 => Some("a132"),
+        0xB9 => Some("a133"), 0xBA => Some("a134"), 0xBB => Some("a135"), 0xBC => Some("a136"),
+        0xBD => Some("a137"), 0xBE => Some("a138"), 0xBF => Some("a139"),
+        0xC0 => Some("a140"), 0xC1 => Some("a141"), 0xC2 => Some("a142"), 0xC3 => Some("a143"),
+        0xC4 => Some("a144"), 0xC5 => Some("a145"), 0xC6 => Some("a146"), 0xC7 => Some("a147"),
+        0xC8 => Some("a148"), 0xC9 => Some("a149"), 0xCA => Some("a150"), 0xCB => Some("a151"),
+        0xCC => Some("a152"), 0xCD => Some("a153"), 0xCE => Some("a154"), 0xCF => Some("a155"),
+        0xD0 => Some("a156"), 0xD1 => Some("a157"), 0xD2 => Some("a158"), 0xD3 => Some("a159"),
+        0xD4 => Some("a160"), 0xD5 => Some("a161"), 0xD6 => Some("a163"), 0xD7 => Some("a164"),
+        0xD8 => Some("a196"), 0xD9 => Some("a165"), 0xDA => Some("a192"), 0xDB => Some("a166"),
+        0xDC => Some("a167"), 0xDD => Some("a168"), 0xDE => Some("a169"), 0xDF => Some("a170"),
+        0xE0 => Some("a171"), 0xE1 => Some("a172"), 0xE2 => Some("a173"), 0xE3 => Some("a162"),
+        0xE4 => Some("a174"), 0xE5 => Some("a175"), 0xE6 => Some("a176"), 0xE7 => Some("a177"),
+        0xE8 => Some("a178"), 0xE9 => Some("a179"), 0xEA => Some("a193"), 0xEB => Some("a180"),
+        0xEC => Some("a199"), 0xED => Some("a181"), 0xEE => Some("a200"), 0xEF => Some("a182"),
+        0xF1 => Some("a201"), 0xF2 => Some("a183"), 0xF3 => Some("a184"), 0xF4 => Some("a197"),
+        0xF5 => Some("a185"), 0xF6 => Some("a194"), 0xF7 => Some("a198"), 0xF8 => Some("a186"),
+        0xF9 => Some("a195"), 0xFA => Some("a187"), 0xFB => Some("a188"), 0xFC => Some("a189"),
+        0xFD => Some("a190"), 0xFE => Some("a191"),
         _ => None,
     }
 }

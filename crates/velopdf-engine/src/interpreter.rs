@@ -6,7 +6,8 @@ use crate::document::{Document, PageEntry};
 use crate::filter::{decode_jpeg_with_options, decode_jpx, extract_filters};
 use crate::font::{
     glyph_name_to_char, mac_roman_decode, parse_cid_cmap, parse_tounicode_cmap,
-    standard_encoding_name, win_ansi_decode, win_ansi_name, zapf_dingbats_decode, LoadedFont,
+    standard_encoding_name, win_ansi_decode, win_ansi_name, zapf_dingbats_decode,
+    zapf_dingbats_name, LoadedFont,
 };
 use crate::function::PdfFunction;
 use crate::lexer::{Lexer, Token};
@@ -2305,6 +2306,9 @@ impl<'a> Interpreter<'a> {
         // 1. Seed base encoding names & Unicode chars.
         if is_dingbats {
             for b in 0..=255u8 {
+                if let Some(n) = zapf_dingbats_name(b) {
+                    font.code_names.insert(b, n.to_string());
+                }
                 if let Some(ch) = zapf_dingbats_decode(b) {
                     font.code_to_char[b as usize] = Some(ch);
                 }
@@ -2323,8 +2327,14 @@ impl<'a> Interpreter<'a> {
                     for b in 0..=255u8 {
                         let ch = mac_roman_decode(b);
                         font.code_to_char[b as usize] = Some(ch);
-                        if let Some(n) = standard_encoding_name(b) {
-                            font.code_names.insert(b, n.to_string());
+                        if b == 0xCA {
+                            font.code_names.insert(b, "space".to_string());
+                        } else if b < 0x80 {
+                            if let Some(n) = standard_encoding_name(b) {
+                                font.code_names.insert(b, n.to_string());
+                            }
+                        } else if let Some(n) = win_ansi_name(b) {
+                            let _ = n;
                         }
                     }
                 }

@@ -2850,6 +2850,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-standard-fonts"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b82602abe302e9ed4696528044aa1cd01e8277a30c738252dbae015ef653880"
+
+[[package]]
 name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4147,6 +4153,7 @@ dependencies = [
  "hayro-jpeg2000",
  "jpeg-decoder",
  "md-5",
+ "pdf-standard-fonts",
  "rayon",
  "sha2",
  "ttf-parser",

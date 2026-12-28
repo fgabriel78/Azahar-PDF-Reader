@@ -361,6 +361,11 @@ impl Pixmap {
         let downscale = (src_dx > 1.15 || src_dy > 1.15) && iw > 1 && ih > 1;
         let half_du = 0.5 * (inv[0].abs() + inv[2].abs());
         let half_dv = 0.5 * (inv[1].abs() + inv[3].abs());
+        let mask_downscale = hi_mask.is_some_and(|(mw, mh, _)| {
+            let mdx = (inv[0].abs() + inv[2].abs()) * mw as f64;
+            let mdy = (inv[1].abs() + inv[3].abs()) * mh as f64;
+            (mdx > 1.15 || mdy > 1.15) && mw > 1 && mh > 1
+        });
 
         let start_byte = y0 * w * 4;
         let end_byte = y1 * w * 4;
@@ -375,20 +380,27 @@ impl Pixmap {
                 for x in x0..x1 {
                     let px = x as f64 + 0.5;
                     let (u, v) = mat_transform_point(inv, px, py);
-                    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
-                        continue;
-                    }
                     let (sr, sg, sb, sa_img) = if downscale {
+                        if u + half_du <= 0.0
+                            || u - half_du >= 1.0
+                            || v + half_dv <= 0.0
+                            || v - half_dv >= 1.0
+                        {
+                            continue;
+                        }
                         let u_lo = (u - half_du).max(0.0) * iw as f64;
                         let u_hi = (u + half_du).min(1.0) * iw as f64;
                         let v_lo = (1.0 - (v + half_dv).min(1.0)) * ih as f64;
                         let v_hi = (1.0 - (v - half_dv).max(0.0)) * ih as f64;
+                        if u_hi <= u_lo || v_hi <= v_lo {
+                            continue;
+                        }
                         let u0 = (u_lo.floor() as usize).min(iw - 1);
                         let u1 = (u_hi.ceil() as usize).clamp(u0 + 1, iw);
                         let v0 = (v_lo.floor() as usize).min(ih - 1);
                         let v1 = (v_hi.ceil() as usize).clamp(v0 + 1, ih);
-                        let step_x = ((u1 - u0) / 5).max(1);
-                        let step_y = ((v1 - v0) / 5).max(1);
+                        let step_x = ((u1 - u0) / 8).max(1);
+                        let step_y = ((v1 - v0) / 8).max(1);
                         let mut acc_r = 0.0f32;
                         let mut acc_g = 0.0f32;
                         let mut acc_b = 0.0f32;
@@ -429,9 +441,19 @@ impl Pixmap {
                         if total_w <= 0.0 || acc_a <= 0.0005 {
                             continue;
                         }
-                        let avg_a = acc_a / total_w;
+                        // Scale coverage by the fraction of the device pixel footprint inside [0,1]^2
+                        // so edge pixels get exact partial coverage instead of being dropped or over-darkened.
+                        let foot_area = if step_x == 1 && step_y == 1 {
+                            ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                        } else {
+                            total_w
+                        };
+                        let avg_a = acc_a / foot_area.max(total_w);
                         (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
                     } else {
+                        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+                            continue;
+                        }
                         // PDF image coordinates: u=0..1 left-to-right, v=1..0 top-to-bottom.
                         let sx = ((u * iw as f64) as usize).min(iw - 1);
                         let sy = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
@@ -450,6 +472,36 @@ impl Pixmap {
                         .map(|cs| cs[row_off + x] as f32 / 255.0)
                         .unwrap_or(1.0);
                     let mask_a = match hi_mask {
+                        Some((mw, mh, mbuf)) if mask_downscale => {
+                            let mw_u = mw as usize;
+                            let mh_u = mh as usize;
+                            let mu_lo = (u - half_du).max(0.0) * mw_u as f64;
+                            let mu_hi = (u + half_du).min(1.0) * mw_u as f64;
+                            let mv_lo = (1.0 - (v + half_dv).min(1.0)) * mh_u as f64;
+                            let mv_hi = (1.0 - (v - half_dv).max(0.0)) * mh_u as f64;
+                            let mu0 = (mu_lo.floor() as usize).min(mw_u - 1);
+                            let mu1 = (mu_hi.ceil() as usize).clamp(mu0 + 1, mw_u);
+                            let mv0 = (mv_lo.floor() as usize).min(mh_u - 1);
+                            let mv1 = (mv_hi.ceil() as usize).clamp(mv0 + 1, mh_u);
+                            let msx = ((mu1 - mu0) / 8).max(1);
+                            let msy = ((mv1 - mv0) / 8).max(1);
+                            let mut m_sum = 0.0f32;
+                            let mut m_cnt = 0.0f32;
+                            let mut my = mv0;
+                            while my < mv1 {
+                                let mrow = my * mw_u;
+                                let mut mx = mu0;
+                                while mx < mu1 {
+                                    if let Some(&mv) = mbuf.get(mrow + mx) {
+                                        m_sum += mv as f32 / 255.0;
+                                        m_cnt += 1.0;
+                                    }
+                                    mx += msx;
+                                }
+                                my += msy;
+                            }
+                            if m_cnt > 0.0 { m_sum / m_cnt } else { 0.0 }
+                        }
                         Some((mw, mh, mbuf)) => {
                             let mx = ((u * mw as f64) as usize).min(mw as usize - 1);
                             let my = (((1.0 - v) * mh as f64) as usize).min(mh as usize - 1);

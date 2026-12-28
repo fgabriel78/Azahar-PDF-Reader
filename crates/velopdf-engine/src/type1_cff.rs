@@ -263,7 +263,7 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
     let (charstrings, _) = read_cff_index(data, cs_off)?;
     let n_glyphs = charstrings.len();
 
-    let default_local_subrs = read_private_subrs(data, private_info);
+    let (default_local_subrs, default_wx, nominal_wx) = read_private_dict(data, private_info);
     let mut fd_infos: Vec<FontDictInfo<'_>> = Vec::new();
     let mut gid_to_fd: Vec<usize> = Vec::new();
 
@@ -290,8 +290,9 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
                         }
                         _ => {}
                     });
+                    let (local_subrs, _, _) = read_private_dict(data, pinfo);
                     fd_infos.push(FontDictInfo {
-                        local_subrs: read_private_subrs(data, pinfo),
+                        local_subrs,
                         scale: fd_scale,
                     });
                 }
@@ -363,6 +364,14 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
         } else if let Some(&sid) = gid_to_sid.get(gid) {
             let name = get_str(sid);
             if !name.is_empty() {
+                let wx = runner
+                    .glyph_width
+                    .map(|d| nominal_wx + d)
+                    .unwrap_or(default_wx);
+                if wx > 0.0 || default_wx > 0.0 || nominal_wx > 0.0 {
+                    font.glyph_widths_by_name
+                        .insert(name.clone(), wx * scale * 1000.0);
+                }
                 font.glyphs_by_name.insert(name, runner.path.clone());
             }
         }
@@ -472,26 +481,41 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
     Some(font)
 }
 
-fn read_private_subrs<'a>(data: &'a [u8], private_info: Option<(usize, usize)>) -> Vec<&'a [u8]> {
+fn read_private_dict<'a>(
+    data: &'a [u8],
+    private_info: Option<(usize, usize)>,
+) -> (Vec<&'a [u8]>, f64, f64) {
     let Some((poff, psize)) = private_info else {
-        return Vec::new();
+        return (Vec::new(), 0.0, 0.0);
     };
     if poff.saturating_add(psize) > data.len() {
-        return Vec::new();
+        return (Vec::new(), 0.0, 0.0);
     }
     let pdict = &data[poff..poff + psize];
     let mut subr_rel = None;
-    parse_cff_dict(pdict, |op, ops| {
-        if op == 19 {
+    let mut default_wx = 0.0f64;
+    let mut nominal_wx = 0.0f64;
+    parse_cff_dict(pdict, |op, ops| match op {
+        19 => {
             subr_rel = ops.first().map(|&v| v.max(0.0) as usize);
         }
-    });
-    if let Some(rel) = subr_rel {
-        if let Some((ls, _)) = read_cff_index(data, poff.saturating_add(rel)) {
-            return ls;
+        20 => {
+            if let Some(&v) = ops.first() {
+                default_wx = v;
+            }
         }
-    }
-    Vec::new()
+        21 => {
+            if let Some(&v) = ops.first() {
+                nominal_wx = v;
+            }
+        }
+        _ => {}
+    });
+    let subrs = subr_rel
+        .and_then(|rel| read_cff_index(data, poff.saturating_add(rel)))
+        .map(|(ls, _)| ls)
+        .unwrap_or_default();
+    (subrs, default_wx, nominal_wx)
 }
 
 fn parse_fd_select(data: &[u8], off: usize, n_glyphs: usize) -> Vec<usize> {
@@ -817,6 +841,7 @@ impl<'a> CharStringRunner<'a> {
                 self.stack.len() % 2 == 0
             };
             if has && !self.stack.is_empty() {
+                self.glyph_width = Some(self.stack[0]);
                 return 1;
             }
         }
@@ -956,6 +981,7 @@ impl<'a> CharStringRunner<'a> {
                     let rem_len = self.stack.len();
                     let start = if !self.has_width && (rem_len == 1 || rem_len == 5) {
                         self.has_width = true;
+                        self.glyph_width = Some(self.stack[0]);
                         1
                     } else {
                         0
