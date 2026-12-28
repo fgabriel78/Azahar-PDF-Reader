@@ -1,0 +1,471 @@
+use crate::limits::{Limits, PdfError, Result};
+use crate::object::{Dict, ObjRef, PdfObject, PdfStream};
+
+#[inline]
+pub fn is_whitespace(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+#[inline]
+pub fn is_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Name(String),
+    Str(Vec<u8>),
+    Null,
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    Keyword(String),
+}
+
+pub struct Lexer<'a> {
+    data: &'a [u8],
+    pub pos: usize,
+    limits: &'a Limits,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(data: &'a [u8], pos: usize, limits: &'a Limits) -> Self {
+        Self {
+            data,
+            pos: pos.min(data.len()),
+            limits,
+        }
+    }
+
+    pub fn remaining(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    pub fn skip_ws_and_comments(&mut self) {
+        let len = self.data.len();
+        while self.pos < len {
+            let b = self.data[self.pos];
+            if is_whitespace(b) {
+                self.pos += 1;
+            } else if b == b'%' {
+                self.pos += 1;
+                while self.pos < len && !matches!(self.data[self.pos], b'\n' | b'\r') {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn peek_byte(&mut self) -> Option<u8> {
+        self.skip_ws_and_comments();
+        self.data.get(self.pos).copied()
+    }
+
+    pub fn read_token(&mut self) -> Result<Option<Token>> {
+        self.skip_ws_and_comments();
+        if self.pos >= self.data.len() {
+            return Ok(None);
+        }
+        let b = self.data[self.pos];
+        match b {
+            b'/' => self.read_name().map(|n| Some(Token::Name(n))),
+            b'(' => self.read_literal_string().map(|s| Some(Token::Str(s))),
+            b'<' => {
+                if self.data.get(self.pos + 1) == Some(&b'<') {
+                    self.pos += 2;
+                    Ok(Some(Token::DictStart))
+                } else {
+                    self.read_hex_string().map(|s| Some(Token::Str(s)))
+                }
+            }
+            b'>' => {
+                if self.data.get(self.pos + 1) == Some(&b'>') {
+                    self.pos += 2;
+                    Ok(Some(Token::DictEnd))
+                } else {
+                    self.pos += 1;
+                    Ok(Some(Token::Keyword(">".to_string())))
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                Ok(Some(Token::ArrayStart))
+            }
+            b']' => {
+                self.pos += 1;
+                Ok(Some(Token::ArrayEnd))
+            }
+            b')' | b'{' | b'}' => {
+                self.pos += 1;
+                Ok(Some(Token::Keyword((b as char).to_string())))
+            }
+            _ => {
+                let start = self.pos;
+                while self.pos < self.data.len() {
+                    let c = self.data[self.pos];
+                    if is_whitespace(c) || is_delimiter(c) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return Ok(None);
+                }
+                let raw = &self.data[start..self.pos];
+                if let Some(tok) = parse_number(raw) {
+                    return Ok(Some(tok));
+                }
+                match raw {
+                    b"true" => Ok(Some(Token::Bool(true))),
+                    b"false" => Ok(Some(Token::Bool(false))),
+                    b"null" => Ok(Some(Token::Null)),
+                    _ => Ok(Some(Token::Keyword(
+                        String::from_utf8_lossy(raw).into_owned(),
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn read_name(&mut self) -> Result<String> {
+        self.pos += 1; // skip '/'
+        let mut out = Vec::new();
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            if is_whitespace(b) || is_delimiter(b) {
+                break;
+            }
+            if out.len() >= self.limits.max_name_len {
+                return Err(PdfError::LimitExceeded("PDF name length"));
+            }
+            if b == b'#' && self.pos + 2 < self.data.len() {
+                let h1 = hex_val(self.data[self.pos + 1]);
+                let h2 = hex_val(self.data[self.pos + 2]);
+                if let (Some(a), Some(c)) = (h1, h2) {
+                    out.push((a << 4) | c);
+                    self.pos += 3;
+                    continue;
+                }
+            }
+            out.push(b);
+            self.pos += 1;
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn read_literal_string(&mut self) -> Result<Vec<u8>> {
+        self.pos += 1; // skip '('
+        let mut out = Vec::new();
+        let mut depth: usize = 1;
+        while self.pos < self.data.len() && depth > 0 {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            match b {
+                b'(' => {
+                    depth = depth.saturating_add(1);
+                    if depth > self.limits.max_recursion_depth * 4 {
+                        return Err(PdfError::LimitExceeded("string parenthesis depth"));
+                    }
+                    out.push(b'(');
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(b')');
+                    }
+                }
+                b'\\' => {
+                    if self.pos >= self.data.len() {
+                        break;
+                    }
+                    let esc = self.data[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'(' => out.push(b'('),
+                        b')' => out.push(b')'),
+                        b'\\' => out.push(b'\\'),
+                        b'\r' => {
+                            if self.data.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        b'\n' => {}
+                        b'0'..=b'7' => {
+                            let mut val = (esc - b'0') as u32;
+                            for _ in 0..2 {
+                                if let Some(&d) = self.data.get(self.pos) {
+                                    if (b'0'..=b'7').contains(&d) {
+                                        val = val * 8 + (d - b'0') as u32;
+                                        self.pos += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            out.push((val & 0xFF) as u8);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                b'\r' => {
+                    if self.data.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    out.push(b'\n');
+                }
+                other => out.push(other),
+            }
+            if out.len() > self.limits.max_string_len {
+                return Err(PdfError::LimitExceeded("literal string length"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_hex_string(&mut self) -> Result<Vec<u8>> {
+        self.pos += 1; // skip '<'
+        let mut out = Vec::new();
+        let mut high: Option<u8> = None;
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == b'>' {
+                break;
+            }
+            if is_whitespace(b) {
+                continue;
+            }
+            if let Some(v) = hex_val(b) {
+                if let Some(h) = high.take() {
+                    out.push((h << 4) | v);
+                } else {
+                    high = Some(v);
+                }
+                if out.len() > self.limits.max_string_len {
+                    return Err(PdfError::LimitExceeded("hex string length"));
+                }
+            }
+        }
+        if let Some(h) = high {
+            out.push(h << 4);
+        }
+        Ok(out)
+    }
+
+    /// Parse a PDF object starting at current position (supports indirect refs `N G R`).
+    pub fn parse_object(&mut self, depth: usize) -> Result<PdfObject> {
+        if depth > self.limits.max_recursion_depth {
+            return Err(PdfError::LimitExceeded("object nesting depth"));
+        }
+        let tok = self
+            .read_token()?
+            .ok_or_else(|| PdfError::Syntax("unexpected EOF parsing object".to_string()))?;
+        self.parse_object_from_token(tok, depth)
+    }
+
+    pub fn parse_object_from_token(&mut self, tok: Token, depth: usize) -> Result<PdfObject> {
+        if depth > self.limits.max_recursion_depth {
+            return Err(PdfError::LimitExceeded("object nesting depth"));
+        }
+        match tok {
+            Token::Null => Ok(PdfObject::Null),
+            Token::Bool(b) => Ok(PdfObject::Bool(b)),
+            Token::Name(n) => Ok(PdfObject::Name(n)),
+            Token::Str(s) => Ok(PdfObject::Str(s)),
+            Token::Real(r) => Ok(PdfObject::Real(r)),
+            Token::Int(n) => {
+                // Check for indirect reference: `n gen R`
+                if n >= 0 && n <= u32::MAX as i64 {
+                    let saved = self.pos;
+                    if let Ok(Some(Token::Int(g))) = self.read_token() {
+                        if g >= 0 && g <= u16::MAX as i64 {
+                            if let Ok(Some(Token::Keyword(k))) = self.read_token() {
+                                if k == "R" {
+                                    return Ok(PdfObject::Ref(ObjRef::new(n as u32, g as u16)));
+                                }
+                            }
+                        }
+                    }
+                    self.pos = saved;
+                }
+                Ok(PdfObject::Int(n))
+            }
+            Token::ArrayStart => {
+                let mut arr = Vec::new();
+                loop {
+                    let next = self.read_token()?.ok_or_else(|| {
+                        PdfError::Syntax("unterminated array".to_string())
+                    })?;
+                    if matches!(next, Token::ArrayEnd) {
+                        break;
+                    }
+                    arr.push(self.parse_object_from_token(next, depth + 1)?);
+                }
+                Ok(PdfObject::Array(arr))
+            }
+            Token::DictStart => {
+                let mut dict = Dict::new();
+                loop {
+                    let next = self.read_token()?.ok_or_else(|| {
+                        PdfError::Syntax("unterminated dictionary".to_string())
+                    })?;
+                    if matches!(next, Token::DictEnd) {
+                        break;
+                    }
+                    let key = match next {
+                        Token::Name(k) => k,
+                        _ => {
+                            return Err(PdfError::Syntax(
+                                "dictionary key must be a name".to_string(),
+                            ));
+                        }
+                    };
+                    let val = self.parse_object(depth + 1)?;
+                    dict.insert(key, val);
+                }
+                Ok(PdfObject::Dict(dict))
+            }
+            Token::ArrayEnd | Token::DictEnd => Err(PdfError::Syntax(
+                "unexpected closing delimiter".to_string(),
+            )),
+            Token::Keyword(k) => Err(PdfError::Syntax(format!("unexpected keyword: {k}"))),
+        }
+    }
+
+    /// Parse an indirect object body right after `N G obj`. Handles streams lazily.
+    pub fn parse_indirect_object_body(
+        &mut self,
+        declared_length: Option<usize>,
+    ) -> Result<PdfObject> {
+        let obj = self.parse_object(0)?;
+        if let PdfObject::Dict(dict) = obj {
+            let saved = self.pos;
+            if let Ok(Some(Token::Keyword(k))) = self.read_token() {
+                if k == "stream" {
+                    // Per ISO 32000 7.3.8.1: EOL after `stream` is CRLF or LF (or rarely CR).
+                    if self.data.get(self.pos) == Some(&b'\r') {
+                        self.pos += 1;
+                        if self.data.get(self.pos) == Some(&b'\n') {
+                            self.pos += 1;
+                        }
+                    } else if self.data.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    let data_offset = self.pos;
+                    let data_len = if let Some(len) = declared_length {
+                        len.min(self.data.len().saturating_sub(data_offset))
+                    } else {
+                        find_endstream(&self.data[data_offset..])
+                    };
+                    self.pos = data_offset.saturating_add(data_len).min(self.data.len());
+                    return Ok(PdfObject::Stream(PdfStream {
+                        dict,
+                        data_offset,
+                        data_len,
+                        inline_data: None,
+                    }));
+                }
+            }
+            self.pos = saved;
+            return Ok(PdfObject::Dict(dict));
+        }
+        Ok(obj)
+    }
+
+    /// Skip ahead to `endstream` (used when /Length is missing or invalid).
+    pub fn find_endstream_from(data: &[u8], offset: usize) -> usize {
+        find_endstream(&data[offset.min(data.len())..])
+    }
+}
+
+fn find_endstream(slice: &[u8]) -> usize {
+    let needle = b"endstream";
+    if slice.len() < needle.len() {
+        return slice.len();
+    }
+    let mut i = 0;
+    while i + needle.len() <= slice.len() {
+        if &slice[i..i + needle.len()] == needle {
+            let mut end = i;
+            if end > 0 && slice[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if end > 0 && slice[end - 1] == b'\r' {
+                end -= 1;
+            }
+            return end;
+        }
+        i += 1;
+    }
+    slice.len()
+}
+
+pub fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_number(raw: &[u8]) -> Option<Token> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut has_dot = false;
+    let mut has_digit = false;
+    let mut i = 0;
+    if raw[0] == b'+' || raw[0] == b'-' {
+        i = 1;
+    }
+    if i >= raw.len() {
+        return None;
+    }
+    while i < raw.len() {
+        match raw[i] {
+            b'0'..=b'9' => has_digit = true,
+            b'.' if !has_dot => has_dot = true,
+            _ => return None,
+        }
+        i += 1;
+    }
+    if !has_digit {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    if !has_dot {
+        if let Ok(v) = s.parse::<i64>() {
+            return Some(Token::Int(v));
+        }
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() {
+            return Some(Token::Real(v));
+        }
+        // Very large/small number literal: clamp rather than panic or NaN.
+        if v.is_sign_negative() {
+            return Some(Token::Real(f64::MIN / 2.0));
+        }
+        return Some(Token::Real(f64::MAX / 2.0));
+    }
+    None
+}

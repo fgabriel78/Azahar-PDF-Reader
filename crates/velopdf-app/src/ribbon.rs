@@ -1,0 +1,838 @@
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect,
+    RichText, Sense, Stroke, StrokeKind,
+};
+use velopdf_i18n::{Language, TextKey};
+
+use crate::app::AzaharPdfApp;
+use crate::document_tab::{LayoutMode, SigSummaryKind};
+use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
+use crate::sidebar::SidebarTab;
+use crate::theme::{AppPalette, ReadingMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    Home,
+    View,
+    Sign,
+}
+
+const ZOOM_PRESETS: [u32; 8] = [50, 75, 100, 125, 150, 200, 300, 400];
+
+pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPalette) {
+    if app.slideshow {
+        return;
+    }
+
+    // Tier 1: Multi-document tab strip (PDFgear style)
+    let mut activate_home = false;
+    let mut activate_tab: Option<usize> = None;
+    let mut close_tab: Option<usize> = None;
+    let mut open_new = false;
+    let mut toggle_theme = false;
+    let mut set_lang: Option<Language> = None;
+    let mut enter_slideshow = false;
+
+    egui::TopBottomPanel::top("tab_strip")
+        .exact_height(36.0)
+        .frame(
+            egui::Frame::default()
+                .fill(palette.tab_strip_bg)
+                .inner_margin(Margin::symmetric(8, 0))
+                .stroke(Stroke::new(1.0_f32, palette.border)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                // Home tab pill
+                let home_active = app.active_tab.is_none();
+                let (h_rect, h_resp) = ui.allocate_exact_size(vec2(82.0, 28.0), Sense::click());
+                let h_bg = if home_active {
+                    palette.tab_active_bg
+                } else if h_resp.hovered() {
+                    palette.tab_hover_bg
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if h_bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(
+                        h_rect,
+                        CornerRadius {
+                            nw: 7,
+                            ne: 7,
+                            sw: if home_active { 0 } else { 7 },
+                            se: if home_active { 0 } else { 7 },
+                        },
+                        h_bg,
+                    );
+                }
+                if home_active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(h_rect.left_top(), pos2(h_rect.right(), h_rect.top() + 2.5)),
+                        CornerRadius::same(2),
+                        palette.accent,
+                    );
+                }
+                if let Some(ref tex) = app.app_icon_tex {
+                    ui.painter().image(
+                        tex.id(),
+                        Rect::from_center_size(pos2(h_rect.left() + 17.0, h_rect.center().y), vec2(16.0, 16.0)),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(h_rect.left() + 17.0, h_rect.center().y), vec2(15.0, 15.0)),
+                        Icon::Home,
+                        if home_active { palette.accent } else { palette.text_muted },
+                    );
+                }
+                ui.painter().text(
+                    pos2(h_rect.left() + 31.0, h_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    app.tr.t(TextKey::TabHome),
+                    FontId::proportional(12.0),
+                    if home_active { palette.text } else { palette.text_muted },
+                );
+                if h_resp.clicked() {
+                    activate_home = true;
+                }
+
+                // Document tabs
+                let right_reserve = 148.0;
+                let tabs_avail = (ui.available_width() - right_reserve).max(60.0);
+                ui.allocate_ui(vec2(tabs_avail, 30.0), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("doc_tabs_scroll")
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for (i, tab) in app.tabs.iter().enumerate() {
+                                    let is_active = app.active_tab == Some(i);
+                                    let tab_w = 186.0_f32.min((tabs_avail / (app.tabs.len().max(1) as f32) - 4.0).max(118.0));
+                                    let (t_rect, t_resp) =
+                                        ui.allocate_exact_size(vec2(tab_w, 28.0), Sense::click());
+                                    let t_bg = if is_active {
+                                        palette.tab_active_bg
+                                    } else if t_resp.hovered() {
+                                        palette.tab_hover_bg
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    if t_bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(
+                                            t_rect,
+                                            CornerRadius {
+                                                nw: 7,
+                                                ne: 7,
+                                                sw: if is_active { 0 } else { 7 },
+                                                se: if is_active { 0 } else { 7 },
+                                            },
+                                            t_bg,
+                                        );
+                                    }
+                                    if is_active {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(
+                                                t_rect.left_top(),
+                                                pos2(t_rect.right(), t_rect.top() + 2.5),
+                                            ),
+                                            CornerRadius::same(2),
+                                            palette.accent,
+                                        );
+                                    }
+
+                                    // Small PDF dot
+                                    let dot_rect = Rect::from_center_size(
+                                        pos2(t_rect.left() + 14.0, t_rect.center().y),
+                                        vec2(14.0, 14.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        dot_rect,
+                                        CornerRadius::same(3),
+                                        palette.pdf_badge_bg,
+                                    );
+                                    ui.painter().text(
+                                        dot_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "P",
+                                        FontId::proportional(8.5),
+                                        palette.pdf_badge_fg,
+                                    );
+
+                                    // Title (truncated cleanly)
+                                    let close_center = pos2(t_rect.right() - 14.0, t_rect.center().y);
+                                    let max_tx = (close_center.x - 14.0 - (dot_rect.right() + 7.0)).max(24.0);
+                                    let mut shown_title = tab.title.clone();
+                                    if shown_title.chars().count() > 22 {
+                                        shown_title = format!(
+                                            "{}…",
+                                            shown_title.chars().take(21).collect::<String>()
+                                        );
+                                    }
+                                    let galley = ui.painter().layout(
+                                        shown_title,
+                                        FontId::proportional(11.8),
+                                        if is_active { palette.text } else { palette.text_muted },
+                                        max_tx,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(dot_rect.right() + 6.0, t_rect.center().y - galley.size().y * 0.5),
+                                        galley,
+                                        if is_active { palette.text } else { palette.text_muted },
+                                    );
+
+                                    // Close button
+                                    let x_rect = Rect::from_center_size(close_center, vec2(18.0, 18.0));
+                                    let mut child =
+                                        ui.new_child(egui::UiBuilder::new().max_rect(x_rect));
+                                    let x_resp = icon_button(
+                                        &mut child,
+                                        palette,
+                                        Icon::Close,
+                                        18.0,
+                                        false,
+                                        true,
+                                        app.tr.t(TextKey::CloseTabTooltip),
+                                    );
+                                    let full_tip = tab
+                                        .path
+                                        .as_ref()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| tab.title.clone());
+                                    let t_resp = t_resp.on_hover_text(full_tip);
+
+                                    if x_resp.clicked() || t_resp.middle_clicked() {
+                                        close_tab = Some(i);
+                                    } else if t_resp.clicked() {
+                                        activate_tab = Some(i);
+                                    }
+                                }
+
+                                if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Plus,
+                                    26.0,
+                                    false,
+                                    true,
+                                    app.tr.t(TextKey::NewTabTooltip),
+                                )
+                                .clicked()
+                                {
+                                    open_new = true;
+                                }
+                            });
+                        });
+                });
+
+                // Right-aligned quick controls
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if app.active_tab.is_some()
+                        && icon_button(
+                            ui,
+                            palette,
+                            Icon::Slideshow,
+                            26.0,
+                            false,
+                            true,
+                            app.tr.t(TextKey::ToolSlideshow),
+                        )
+                        .clicked()
+                    {
+                        enter_slideshow = true;
+                    }
+                    let (t_icon, t_tip) = if app.dark_mode {
+                        (Icon::Sun, app.tr.t(TextKey::ThemeLight))
+                    } else {
+                        (Icon::Moon, app.tr.t(TextKey::ThemeDark))
+                    };
+                    if icon_button(ui, palette, t_icon, 26.0, false, true, t_tip).clicked() {
+                        toggle_theme = true;
+                    }
+                    let lang_code = app.tr.language().code().to_uppercase();
+                    egui::ComboBox::from_id_salt("top_lang_selector")
+                        .selected_text(RichText::new(lang_code).size(11.0))
+                        .width(48.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(*app.tr.language() == Language::Es, "Español")
+                                .clicked()
+                            {
+                                set_lang = Some(Language::Es);
+                            }
+                            if ui
+                                .selectable_label(*app.tr.language() == Language::En, "English")
+                                .clicked()
+                            {
+                                set_lang = Some(Language::En);
+                            }
+                        });
+                });
+            });
+        });
+
+    if activate_home {
+        app.active_tab = None;
+    }
+    if let Some(i) = activate_tab {
+        app.active_tab = Some(i);
+    }
+    if let Some(i) = close_tab {
+        app.close_tab(i);
+    }
+    if open_new {
+        app.prompt_open_file(false);
+    }
+    if toggle_theme {
+        app.dark_mode = !app.dark_mode;
+    }
+    if let Some(l) = set_lang {
+        app.tr.set_language(l);
+    }
+    if enter_slideshow {
+        app.set_slideshow(ctx, true);
+    }
+
+    // Tier 2: Office / PDFgear style Ribbon (only when a document tab is active)
+    if app.active_tab.is_none() {
+        return;
+    }
+
+    // Ribbon category bar
+    egui::TopBottomPanel::top("ribbon_categories")
+        .exact_height(28.0)
+        .frame(
+            egui::Frame::default()
+                .fill(palette.surface)
+                .inner_margin(Margin::symmetric(10, 0))
+                .stroke(Stroke::new(1.0_f32, palette.border)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (rt, key) in [
+                    (RibbonTab::Home, TextKey::RibbonHome),
+                    (RibbonTab::View, TextKey::RibbonView),
+                    (RibbonTab::Sign, TextKey::RibbonSign),
+                ] {
+                    let active = app.ribbon_tab == rt;
+                    let label = app.tr.t(key);
+                    let font = FontId::proportional(12.2);
+                    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), palette.text);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(galley.size().x + 22.0, 26.0),
+                        Sense::click(),
+                    );
+                    if resp.hovered() && !active {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), palette.hover_fill);
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        font,
+                        if active { palette.accent } else { palette.text_muted },
+                    );
+                    if active {
+                        let line = Rect::from_min_max(
+                            pos2(rect.left() + 6.0, rect.bottom() - 2.5),
+                            pos2(rect.right() - 6.0, rect.bottom()),
+                        );
+                        ui.painter()
+                            .rect_filled(line, CornerRadius::same(2), palette.accent);
+                    }
+                    if resp.clicked() {
+                        app.ribbon_tab = rt;
+                        app.ribbon_collapsed = false;
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (c_icon, c_tip) = if app.ribbon_collapsed {
+                        (Icon::ChevronDown, app.tr.t(TextKey::RibbonExpand))
+                    } else {
+                        (Icon::ChevronUp, app.tr.t(TextKey::RibbonCollapse))
+                    };
+                    if icon_button(ui, palette, c_icon, 22.0, false, true, c_tip).clicked() {
+                        app.ribbon_collapsed = !app.ribbon_collapsed;
+                    }
+                });
+            });
+        });
+
+    if app.ribbon_collapsed {
+        return;
+    }
+
+    // Ribbon tool strip
+    let mut ribbon_open = false;
+    let mut ribbon_save = false;
+    let mut ribbon_sign = false;
+    let mut ribbon_verify = false;
+    let mut ribbon_props = false;
+    let mut ribbon_slideshow = false;
+    let mut ribbon_toggle_sidebar = false;
+
+    egui::TopBottomPanel::top("ribbon_tools")
+        .exact_height(60.0)
+        .frame(
+            egui::Frame::default()
+                .fill(palette.surface)
+                .inner_margin(Margin::symmetric(10, 4))
+                .stroke(Stroke::new(1.0_f32, palette.border)),
+        )
+        .show(ctx, |ui| {
+            let sr = ctx.screen_rect();
+            let avail_w = (sr.width() - if app.show_sidebar { 300.0 } else { 52.0 }).max(240.0);
+            let avail_h = (sr.height() - 160.0).max(240.0);
+
+            egui::ScrollArea::horizontal()
+                .id_salt("ribbon_tools_scroll")
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let Some(idx) = app.active_tab else { return };
+                        let Some(tab) = app.tabs.get_mut(idx) else { return };
+
+                        match app.ribbon_tab {
+                            RibbonTab::Home => {
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::OpenFolder,
+                                    app.tr.t(TextKey::ToolbarOpen),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_open = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
+                                    app.tr.t(TextKey::ToolSaveCopy),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save = true;
+                                }
+                                ribbon_divider(ui, palette);
+
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Hand,
+                                    app.tr.t(TextKey::ToolHand),
+                                    tab.hand_tool,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.hand_tool = !tab.hand_tool;
+                                }
+                                ribbon_divider(ui, palette);
+
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::ZoomOut,
+                                    app.tr.t(TextKey::ToolbarZoomOut),
+                                    false,
+                                    tab.zoom_pct > 25,
+                                )
+                                .clicked()
+                                {
+                                    tab.set_zoom(tab.zoom_pct.saturating_sub(25));
+                                }
+
+                                let zoom_str = format!("{}%", tab.zoom_pct);
+                                egui::ComboBox::from_id_salt("ribbon_zoom_preset")
+                                    .selected_text(RichText::new(zoom_str).size(12.0).strong())
+                                    .width(68.0)
+                                    .show_ui(ui, |ui| {
+                                        for preset in ZOOM_PRESETS {
+                                            if ui
+                                                .selectable_label(
+                                                    tab.zoom_pct == preset,
+                                                    format!("{preset}%"),
+                                                )
+                                                .clicked()
+                                            {
+                                                tab.set_zoom(preset);
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .selectable_label(false, app.tr.t(TextKey::ToolbarFitWidth))
+                                            .clicked()
+                                        {
+                                            tab.fit_width(avail_w);
+                                        }
+                                        if ui
+                                            .selectable_label(false, app.tr.t(TextKey::ToolbarFitPage))
+                                            .clicked()
+                                        {
+                                            tab.fit_page(avail_w, avail_h);
+                                        }
+                                    });
+
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::ZoomIn,
+                                    app.tr.t(TextKey::ToolbarZoomIn),
+                                    false,
+                                    tab.zoom_pct < 400,
+                                )
+                                .clicked()
+                                {
+                                    tab.set_zoom(tab.zoom_pct.saturating_add(25));
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::FitWidth,
+                                    app.tr.t(TextKey::ToolbarFitWidth),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.fit_width(avail_w);
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::FitPage,
+                                    app.tr.t(TextKey::ToolbarFitPage),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.fit_page(avail_w, avail_h);
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::ActualSize,
+                                    app.tr.t(TextKey::ToolbarZoom100),
+                                    tab.zoom_pct == 100,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.set_zoom(100);
+                                }
+                                ribbon_divider(ui, palette);
+
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::RotateLeft,
+                                    app.tr.t(TextKey::ToolRotateLeft),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.rotate_left();
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::RotateRight,
+                                    app.tr.t(TextKey::ToolRotateRight),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.rotate_right();
+                                }
+                                ribbon_divider(ui, palette);
+
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Sign,
+                                    app.tr.t(TextKey::ToolbarSign),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_sign = true;
+                                }
+                            }
+                            RibbonTab::View => {
+                                for (mode, ic, key) in [
+                                    (LayoutMode::SinglePage, Icon::SinglePage, TextKey::LayoutSingle),
+                                    (LayoutMode::Continuous, Icon::Continuous, TextKey::LayoutContinuous),
+                                    (LayoutMode::TwoPage, Icon::TwoPage, TextKey::LayoutTwoPage),
+                                    (LayoutMode::TwoPageContinuous, Icon::TwoPageCont, TextKey::LayoutTwoPageCont),
+                                ] {
+                                    if ribbon_button(
+                                        ui,
+                                        palette,
+                                        ic,
+                                        app.tr.t(key),
+                                        tab.layout_mode == mode,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        tab.set_layout(mode);
+                                    }
+                                }
+                                ribbon_divider(ui, palette);
+
+                                ui.label(
+                                    RichText::new(app.tr.t(TextKey::ReadingBgLabel))
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                );
+                                for mode in ReadingMode::ALL {
+                                    let active = tab.reading_mode == mode;
+                                    let label = app.tr.t(mode.label_key());
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(vec2(76.0, 32.0), Sense::click());
+                                    let bg = if active {
+                                        palette.accent_soft
+                                    } else if resp.hovered() {
+                                        palette.hover_fill
+                                    } else {
+                                        palette.surface_subtle
+                                    };
+                                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        Stroke::new(
+                                            if active { 1.4_f32 } else { 1.0_f32 },
+                                            if active { palette.accent } else { palette.border },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    let sw_center = pos2(rect.left() + 14.0, rect.center().y);
+                                    ui.painter().circle_filled(sw_center, 6.5, mode.swatch_color());
+                                    ui.painter().circle_stroke(
+                                        sw_center,
+                                        6.5,
+                                        Stroke::new(1.0_f32, palette.border_strong),
+                                    );
+                                    let mut short_label = label.to_string();
+                                    if short_label.chars().count() > 10 {
+                                        short_label = format!(
+                                            "{}…",
+                                            short_label.chars().take(9).collect::<String>()
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        pos2(rect.left() + 26.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        short_label,
+                                        FontId::proportional(10.5),
+                                        if active { palette.accent } else { palette.text },
+                                    );
+                                    if resp.on_hover_text(label).clicked() {
+                                        tab.set_reading_mode(mode);
+                                    }
+                                }
+                                ribbon_divider(ui, palette);
+
+                                let scroll_icon = if tab.auto_scroll {
+                                    Icon::Pause
+                                } else {
+                                    Icon::AutoScroll
+                                };
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    scroll_icon,
+                                    app.tr.t(TextKey::ToolAutoScroll),
+                                    tab.auto_scroll,
+                                    tab.layout_mode.is_continuous(),
+                                )
+                                .clicked()
+                                {
+                                    tab.auto_scroll = !tab.auto_scroll;
+                                }
+                                if tab.auto_scroll && tab.layout_mode.is_continuous() {
+                                    ui.vertical(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(app.tr.t(TextKey::ToolAutoScrollSpeed))
+                                                .size(10.0)
+                                                .color(palette.text_muted),
+                                        );
+                                        ui.add(
+                                            egui::Slider::new(&mut tab.auto_scroll_speed, 15.0..=260.0)
+                                                .show_value(false)
+                                                .step_by(5.0),
+                                        );
+                                    });
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Slideshow,
+                                    app.tr.t(TextKey::ToolSlideshow),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_slideshow = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Sidebar,
+                                    app.tr.t(TextKey::ToolbarSidebar),
+                                    app.show_sidebar,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_toggle_sidebar = true;
+                                }
+                            }
+                            RibbonTab::Sign => {
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Sign,
+                                    app.tr.t(TextKey::ToolbarSign),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_sign = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::ShieldOk,
+                                    app.tr.t(TextKey::ToolVerify),
+                                    app.show_sidebar && app.sidebar_tab == SidebarTab::Signatures,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_verify = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Info,
+                                    app.tr.t(TextKey::TabProperties),
+                                    app.show_sidebar && app.sidebar_tab == SidebarTab::Properties,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_props = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
+                                    app.tr.t(TextKey::ToolSaveCopy),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save = true;
+                                }
+                                ribbon_divider(ui, palette);
+
+                                let (badge_col, badge_ic, badge_txt) = match tab.sig_summary() {
+                                    SigSummaryKind::None => (
+                                        palette.text_muted,
+                                        Icon::Info,
+                                        app.tr.t(TextKey::SigUnsignedBadge).to_string(),
+                                    ),
+                                    SigSummaryKind::Valid(n) => (
+                                        palette.status_ok,
+                                        Icon::ShieldOk,
+                                        app.tr.t_fmt(TextKey::SigValidBadge, &[("count", &n.to_string())]),
+                                    ),
+                                    SigSummaryKind::Modified(n) => (
+                                        palette.status_warn,
+                                        Icon::ShieldWarn,
+                                        app.tr.t_fmt(TextKey::SigWarnBadge, &[("count", &n.to_string())]),
+                                    ),
+                                    SigSummaryKind::Invalid => (
+                                        palette.status_err,
+                                        Icon::ShieldErr,
+                                        app.tr.t(TextKey::SigInvalidBadge).to_string(),
+                                    ),
+                                };
+                                egui::Frame::default()
+                                    .fill(badge_col.linear_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, badge_col.linear_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::symmetric(10, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                vec2(15.0, 15.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_icon(ui.painter(), ir, badge_ic, badge_col);
+                                            ui.label(
+                                                RichText::new(badge_txt)
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(badge_col),
+                                            );
+                                        });
+                                    });
+                            }
+                        }
+                    });
+                });
+        });
+
+    if ribbon_open {
+        app.prompt_open_file(false);
+    }
+    if ribbon_save {
+        app.save_copy_active_tab();
+    }
+    if ribbon_sign {
+        if let Some(page) = app.active_tab.and_then(|i| app.tabs.get(i).map(|t| t.current_page)) {
+            app.sign_dialog.open_for_page(page);
+        }
+    }
+    if ribbon_verify {
+        app.show_sidebar = true;
+        app.sidebar_tab = SidebarTab::Signatures;
+    }
+    if ribbon_props {
+        app.show_sidebar = true;
+        app.sidebar_tab = SidebarTab::Properties;
+    }
+    if ribbon_slideshow {
+        app.set_slideshow(ctx, true);
+    }
+    if ribbon_toggle_sidebar {
+        app.show_sidebar = !app.show_sidebar;
+    }
+}

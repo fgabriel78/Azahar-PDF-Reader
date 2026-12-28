@@ -1,0 +1,677 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::crypto::SecurityHandler;
+use crate::filter::decode_stream_bytes;
+use crate::interpreter::render_page_internal;
+use crate::lexer::{Lexer, Token};
+use crate::limits::{Limits, PdfError, Result};
+use crate::object::{parse_rect, Dict, ObjRef, PdfObject, PdfStream};
+use crate::raster::Pixmap;
+use crate::xref::{load_xref, XrefEntry, XrefTable};
+
+/// Metadata extracted from the document `/Info` dictionary.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentInfo {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub creator: Option<String>,
+    pub producer: Option<String>,
+}
+
+/// Resolved metadata for a single page (including inherited attributes from `/Pages` tree).
+#[derive(Debug, Clone)]
+pub struct PageEntry {
+    pub obj_ref: Option<ObjRef>,
+    pub dict: Dict,
+    pub media_box: [f64; 4],
+    pub crop_box: [f64; 4],
+    pub rotate: i32, // normalized to 0, 90, 180, 270
+    pub user_unit: f64,
+    pub resources: Dict,
+}
+
+impl PageEntry {
+    /// Effective visible box (intersection of CropBox and MediaBox).
+    pub fn view_box(&self) -> [f64; 4] {
+        let x0 = self.media_box[0].max(self.crop_box[0]);
+        let y0 = self.media_box[1].max(self.crop_box[1]);
+        let x1 = self.media_box[2].min(self.crop_box[2]);
+        let y1 = self.media_box[3].min(self.crop_box[3]);
+        if x1 > x0 && y1 > y0 {
+            [x0, y0, x1, y1]
+        } else {
+            self.media_box
+        }
+    }
+
+    /// Page dimensions in PDF points after applying `/UserUnit` and `/Rotate`.
+    pub fn size_pt(&self) -> (f64, f64) {
+        let vb = self.view_box();
+        let w = (vb[2] - vb[0]).abs() * self.user_unit;
+        let h = (vb[3] - vb[1]).abs() * self.user_unit;
+        if self.rotate == 90 || self.rotate == 270 {
+            (h.max(1e-6), w.max(1e-6))
+        } else {
+            (w.max(1e-6), h.max(1e-6))
+        }
+    }
+}
+
+/// Match PDF-Arena's `encajar()` rounding rule from `comun.h`.
+pub fn fit_dimensions(w_pt: f64, h_pt: f64, max_side: u32) -> (u32, u32) {
+    let lado = max_side.max(1) as f64;
+    let (mut wpx, mut hpx) = if w_pt >= h_pt {
+        (lado as i64, (lado * h_pt / w_pt + 0.5) as i64)
+    } else {
+        ((lado * w_pt / h_pt + 0.5) as i64, lado as i64)
+    };
+    if wpx < 1 {
+        wpx = 1;
+    }
+    if hpx < 1 {
+        hpx = 1;
+    }
+    (wpx as u32, hpx as u32)
+}
+
+/// Loaded PDF document backed by an immutable byte buffer.
+pub struct Document {
+    data: Arc<Vec<u8>>,
+    pub xref: XrefTable,
+    pub limits: Limits,
+    security: Option<SecurityHandler>,
+    pages: Vec<PageEntry>,
+    ocg_states: HashMap<ObjRef, bool>,
+    objstm_cache: Mutex<HashMap<u32, Vec<(u32, PdfObject)>>>,
+}
+
+impl Document {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(Arc::new(bytes))
+    }
+
+    pub fn from_bytes(data: Arc<Vec<u8>>) -> Result<Self> {
+        Self::from_bytes_with_options(data, b"", Limits::default())
+    }
+
+    pub fn from_bytes_with_options(
+        data: Arc<Vec<u8>>,
+        password: &[u8],
+        limits: Limits,
+    ) -> Result<Self> {
+        if !data.windows(5).take(1024).any(|w| w == b"%PDF-") {
+            return Err(PdfError::InvalidHeader);
+        }
+        let xref = load_xref(&data, &limits)?;
+
+        // Parse security handler if /Encrypt is present in trailer.
+        let mut security = None;
+        let enc_ref_num = xref
+            .trailer
+            .get("Encrypt")
+            .and_then(|o| o.as_ref())
+            .map(|r| r.num);
+        if let Some(enc_obj) = xref.trailer.get("Encrypt") {
+            let enc_dict = match enc_obj {
+                PdfObject::Dict(d) => Some(d.clone()),
+                PdfObject::Ref(r) => read_raw_object(&data, &xref, *r, &limits, None)
+                    .ok()
+                    .and_then(|o| o.as_dict().cloned()),
+                _ => None,
+            };
+            if let Some(d) = enc_dict {
+                let id_first = xref
+                    .trailer
+                    .get("ID")
+                    .and_then(|o| o.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.as_bytes())
+                    .unwrap_or(&[]);
+                security = Some(SecurityHandler::from_encrypt_dict(
+                    &d,
+                    id_first,
+                    password,
+                    enc_ref_num,
+                )?);
+            }
+        }
+
+        let mut doc = Self {
+            data,
+            xref,
+            limits,
+            security,
+            pages: Vec::new(),
+            ocg_states: HashMap::new(),
+            objstm_cache: Mutex::new(HashMap::new()),
+        };
+
+        doc.index_pages()?;
+        doc.load_ocg_states();
+        Ok(doc)
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn raw_bytes_arc(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.data)
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn page_info(&self, page_idx: usize) -> Result<&PageEntry> {
+        self.pages.get(page_idx).ok_or(PdfError::InvalidPage(page_idx))
+    }
+
+    pub fn root_ref(&self) -> Option<ObjRef> {
+        self.xref.trailer.get("Root").and_then(|o| o.as_ref())
+    }
+
+    pub fn catalog(&self) -> Result<PdfObject> {
+        match self.xref.trailer.get("Root") {
+            Some(obj) => self.resolve(obj),
+            None => Err(PdfError::InvalidObject("missing trailer /Root".to_string())),
+        }
+    }
+
+    pub fn info(&self) -> DocumentInfo {
+        let mut out = DocumentInfo::default();
+        let Some(info_obj) = self.xref.trailer.get("Info") else {
+            return out;
+        };
+        let Ok(resolved) = self.resolve(info_obj) else {
+            return out;
+        };
+        let Some(dict) = resolved.as_dict() else {
+            return out;
+        };
+        out.title = dict.get("Title").and_then(|o| o.as_text_string());
+        out.author = dict.get("Author").and_then(|o| o.as_text_string());
+        out.subject = dict.get("Subject").and_then(|o| o.as_text_string());
+        out.creator = dict.get("Creator").and_then(|o| o.as_text_string());
+        out.producer = dict.get("Producer").and_then(|o| o.as_text_string());
+        out
+    }
+
+    /// Resolve a `PdfObject`: if it's an indirect reference, fetch and decrypt it.
+    pub fn resolve(&self, obj: &PdfObject) -> Result<PdfObject> {
+        let mut current = obj.clone();
+        let mut visited = HashSet::new();
+        for _ in 0..self.limits.max_recursion_depth {
+            match current {
+                PdfObject::Ref(r) => {
+                    if !visited.insert(r) {
+                        return Err(PdfError::InvalidObject(format!(
+                            "cyclic object reference {} {} R",
+                            r.num, r.gen
+                        )));
+                    }
+                    current = self.get_object(r)?;
+                }
+                other => return Ok(other),
+            }
+        }
+        Err(PdfError::LimitExceeded("indirect reference chain"))
+    }
+
+    pub fn get_object(&self, obj_ref: ObjRef) -> Result<PdfObject> {
+        let Some(&entry) = self.xref.entries.get(&obj_ref.num) else {
+            return Ok(PdfObject::Null);
+        };
+        match entry {
+            XrefEntry::Free => Ok(PdfObject::Null),
+            XrefEntry::InUse { offset, gen } => {
+                let actual_ref = ObjRef::new(obj_ref.num, gen);
+                let mut lex = Lexer::new(&self.data, offset as usize, &self.limits);
+                let _n = lex.read_token()?;
+                let _g = lex.read_token()?;
+                let kw = lex.read_token()?;
+                if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+                    return Err(PdfError::InvalidObject(format!(
+                        "expected 'obj' at offset {offset} for {} {} R",
+                        obj_ref.num, obj_ref.gen
+                    )));
+                }
+                let mut obj = lex.parse_indirect_object_body(None)?;
+                // Resolve indirect /Length if stream length might differ from endstream scan.
+                if let PdfObject::Stream(ref mut stm) = obj {
+                    if let Some(len_ref) = stm.dict.get("Length").and_then(|o| o.as_ref()) {
+                        if let Ok(PdfObject::Int(declared)) = self.get_object_no_recurse(len_ref) {
+                            if declared >= 0 {
+                                let avail = self.data.len().saturating_sub(stm.data_offset);
+                                let d = declared as usize;
+                                if d <= avail {
+                                    stm.data_len = d;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Decrypt strings inside object if security handler is active.
+                if let Some(ref sec) = self.security {
+                    decrypt_object_strings(&mut obj, actual_ref, sec);
+                }
+                Ok(obj)
+            }
+            XrefEntry::Compressed { obj_stm, index } => {
+                self.get_compressed_object(obj_stm, index)
+            }
+        }
+    }
+
+    fn get_object_no_recurse(&self, obj_ref: ObjRef) -> Result<PdfObject> {
+        let Some(&XrefEntry::InUse { offset, .. }) = self.xref.entries.get(&obj_ref.num) else {
+            return Ok(PdfObject::Null);
+        };
+        let mut lex = Lexer::new(&self.data, offset as usize, &self.limits);
+        let _ = lex.read_token()?;
+        let _ = lex.read_token()?;
+        let kw = lex.read_token()?;
+        if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+            return Ok(PdfObject::Null);
+        }
+        lex.parse_object(0)
+    }
+
+    fn get_compressed_object(&self, stm_num: u32, index: usize) -> Result<PdfObject> {
+        {
+            let cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(objs) = cache.get(&stm_num) {
+                return Ok(objs
+                    .get(index)
+                    .map(|(_, o)| o.clone())
+                    .unwrap_or(PdfObject::Null));
+            }
+        }
+        let stm_obj = self.get_object(ObjRef::new(stm_num, 0))?;
+        let Some(stm) = stm_obj.as_stream() else {
+            return Ok(PdfObject::Null);
+        };
+        let n = stm.dict.get("N").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
+        let first = stm
+            .dict
+            .get("First")
+            .and_then(|o| o.as_int())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let raw = self.decode_stream(stm, Some(ObjRef::new(stm_num, 0)))?;
+        let mut lex = Lexer::new(&raw, 0, &self.limits);
+        let mut pairs = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let num = match lex.read_token()? {
+                Some(Token::Int(v)) if v >= 0 => v as u32,
+                _ => break,
+            };
+            let off = match lex.read_token()? {
+                Some(Token::Int(v)) if v >= 0 => v as usize,
+                _ => break,
+            };
+            pairs.push((num, off));
+        }
+        let mut parsed = Vec::with_capacity(pairs.len());
+        for (num, off) in pairs {
+            let abs = first.saturating_add(off).min(raw.len());
+            let mut olex = Lexer::new(&raw, abs, &self.limits);
+            let obj = olex.parse_object(0).unwrap_or(PdfObject::Null);
+            parsed.push((num, obj));
+        }
+        let result = parsed
+            .get(index)
+            .map(|(_, o)| o.clone())
+            .unwrap_or(PdfObject::Null);
+        let mut cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(stm_num, parsed);
+        Ok(result)
+    }
+
+    /// Retrieve raw (possibly decrypted) bytes of a stream before filter decoding.
+    pub fn raw_stream_bytes(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Vec<u8> {
+        let base = if let Some(ref inline) = stm.inline_data {
+            inline.as_slice()
+        } else {
+            let end = stm
+                .data_offset
+                .saturating_add(stm.data_len)
+                .min(self.data.len());
+            let start = stm.data_offset.min(end);
+            &self.data[start..end]
+        };
+        if let (Some(ref sec), Some(r)) = (&self.security, obj_ref) {
+            sec.decrypt_stream(r, base)
+        } else {
+            base.to_vec()
+        }
+    }
+
+    /// Decrypt and decode a PDF stream using its `/Filter` pipeline.
+    pub fn decode_stream(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Result<Vec<u8>> {
+        let raw = self.raw_stream_bytes(stm, obj_ref);
+        decode_stream_bytes(&raw, &stm.dict, &self.limits)
+    }
+
+    /// Iterative traversal of the `/Pages` tree (safe against cycles and extreme depth).
+    fn index_pages(&mut self) -> Result<()> {
+        let catalog = self.catalog()?;
+        let Some(pages_obj) = catalog.dict_get("Pages") else {
+            return Ok(());
+        };
+        let root_ref = pages_obj.as_ref();
+        let root_pages = self.resolve(pages_obj)?;
+        let Some(root_dict) = root_pages.as_dict().cloned() else {
+            return Ok(());
+        };
+
+        struct Frame {
+            obj_ref: Option<ObjRef>,
+            dict: Dict,
+            media_box: Option<[f64; 4]>,
+            crop_box: Option<[f64; 4]>,
+            rotate: i32,
+            resources: Dict,
+        }
+
+        let mut stack = vec![Frame {
+            obj_ref: root_ref,
+            dict: root_dict,
+            media_box: None,
+            crop_box: None,
+            rotate: 0,
+            resources: Dict::new(),
+        }];
+        let mut visited: HashSet<ObjRef> = HashSet::new();
+        if let Some(r) = root_ref {
+            visited.insert(r);
+        }
+
+        while let Some(frame) = stack.pop() {
+            let media_box = frame
+                .dict
+                .get("MediaBox")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| parse_rect(&o))
+                .or(frame.media_box);
+            let crop_box = frame
+                .dict
+                .get("CropBox")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| parse_rect(&o))
+                .or(frame.crop_box);
+            let rotate = frame
+                .dict
+                .get("Rotate")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| o.as_int())
+                .map(|r| ((r % 360 + 360) % 360) as i32)
+                .unwrap_or(frame.rotate);
+
+            let mut resources = frame.resources.clone();
+            if let Some(res_obj) = frame.dict.get("Resources") {
+                if let Ok(resolved_res) = self.resolve(res_obj) {
+                    if let Some(res_dict) = resolved_res.as_dict() {
+                        merge_resources(&mut resources, res_dict);
+                    }
+                }
+            }
+
+            let node_type = frame.dict.get("Type").and_then(|o| o.as_name()).unwrap_or("");
+            let has_kids = frame.dict.contains_key("Kids");
+
+            if node_type == "Page" || (!has_kids && node_type != "Pages") {
+                let mb = media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let cb = crop_box.unwrap_or(mb);
+                let user_unit = frame
+                    .dict
+                    .get("UserUnit")
+                    .and_then(|o| self.resolve(o).ok())
+                    .and_then(|o| o.as_f64())
+                    .filter(|&u| u > 0.0 && u.is_finite())
+                    .unwrap_or(1.0);
+                self.pages.push(PageEntry {
+                    obj_ref: frame.obj_ref,
+                    dict: frame.dict,
+                    media_box: mb,
+                    crop_box: cb,
+                    rotate,
+                    user_unit,
+                    resources,
+                });
+                if self.pages.len() > self.limits.max_pages {
+                    return Err(PdfError::LimitExceeded("page count"));
+                }
+            } else if let Some(kids_obj) = frame.dict.get("Kids") {
+                if let Ok(kids_res) = self.resolve(kids_obj) {
+                    if let Some(kids) = kids_res.as_array() {
+                        // Push in reverse so first kid is popped first.
+                        for kid in kids.iter().rev() {
+                            let kid_ref = kid.as_ref();
+                            if let Some(r) = kid_ref {
+                                if !visited.insert(r) {
+                                    continue; // Cycle detected and skipped safely.
+                                }
+                            }
+                            if let Ok(kid_obj) = self.resolve(kid) {
+                                if let Some(kid_dict) = kid_obj.as_dict().cloned() {
+                                    stack.push(Frame {
+                                        obj_ref: kid_ref,
+                                        dict: kid_dict,
+                                        media_box,
+                                        crop_box,
+                                        rotate,
+                                        resources: resources.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Render a page fitted so its longest side equals `max_side` pixels.
+    /// Returns `(pixmap, (w_pt, h_pt))`.
+    pub fn render_page_fit(&self, page_idx: usize, max_side: u32) -> Result<(Pixmap, (f64, f64))> {
+        let entry = self.page_info(page_idx)?;
+        let (w_pt, h_pt) = entry.size_pt();
+        let (w_px, h_px) = fit_dimensions(w_pt, h_pt, max_side);
+        let pix = self.render_page_size(page_idx, w_px, h_px, 0)?;
+        Ok((pix, (w_pt, h_pt)))
+    }
+
+    /// Render a page to explicit pixel dimensions with an extra UI rotation (0, 90, 180, 270).
+    pub fn render_page_size(
+        &self,
+        page_idx: usize,
+        width: u32,
+        height: u32,
+        extra_rotate_deg: i32,
+    ) -> Result<Pixmap> {
+        let entry = self.page_info(page_idx)?;
+        if (width as u64) * (height as u64) > self.limits.max_image_pixels {
+            return Err(PdfError::LimitExceeded("render output pixel count"));
+        }
+        render_page_internal(self, entry, width, height, extra_rotate_deg)
+    }
+
+    pub fn max_obj_num(&self) -> u32 {
+        self.xref.entries.keys().copied().max().unwrap_or(0)
+    }
+
+    /// Evaluate whether an optional content object (`/OCG` or `/OCMD`) is visible.
+    pub fn is_oc_visible(&self, obj: &PdfObject) -> bool {
+        let mut seen = HashSet::new();
+        self.eval_oc_visible(obj, &mut seen, 0)
+    }
+
+    fn eval_oc_visible(&self, obj: &PdfObject, seen: &mut HashSet<ObjRef>, depth: usize) -> bool {
+        if depth > self.limits.max_recursion_depth {
+            return true;
+        }
+        let obj_ref = obj.as_ref();
+        if let Some(r) = obj_ref {
+            if !seen.insert(r) {
+                return true;
+            }
+        }
+        let Ok(resolved) = self.resolve(obj) else {
+            return true;
+        };
+        let Some(dict) = resolved.as_dict() else {
+            return true;
+        };
+        let oc_type = dict.get("Type").and_then(|o| o.as_name()).unwrap_or("");
+        if oc_type == "OCG" {
+            if let Some(r) = obj_ref {
+                return self.ocg_states.get(&r).copied().unwrap_or(true);
+            }
+            return true;
+        }
+        if oc_type == "OCMD" {
+            let policy = dict.get("P").and_then(|o| o.as_name()).unwrap_or("AnyOn");
+            let Some(ocgs_obj) = dict.get("OCGs") else {
+                return true;
+            };
+            let list: Vec<PdfObject> = match self.resolve(ocgs_obj) {
+                Ok(PdfObject::Array(a)) => a,
+                Ok(_) => vec![ocgs_obj.clone()],
+                Err(_) => return true,
+            };
+            let mut states = Vec::with_capacity(list.len());
+            for item in &list {
+                if matches!(item, PdfObject::Null) {
+                    continue;
+                }
+                states.push(self.eval_oc_visible(item, seen, depth + 1));
+            }
+            if states.is_empty() {
+                return true;
+            }
+            return match policy {
+                "AllOn" => states.iter().all(|&s| s),
+                "AnyOff" => states.iter().any(|&s| !s),
+                "AllOff" => states.iter().all(|&s| !s),
+                _ => states.iter().any(|&s| s), // AnyOn
+            };
+        }
+        true
+    }
+
+    fn load_ocg_states(&mut self) {
+        let Ok(catalog) = self.catalog() else {
+            return;
+        };
+        let Some(oc_props_obj) = catalog.dict_get("OCProperties") else {
+            return;
+        };
+        let Ok(oc_props) = self.resolve(oc_props_obj) else {
+            return;
+        };
+        let mut all_ocgs: Vec<ObjRef> = Vec::new();
+        if let Some(ocgs_obj) = oc_props.dict_get("OCGs") {
+            if let Ok(PdfObject::Array(arr)) = self.resolve(ocgs_obj) {
+                for item in arr {
+                    if let Some(r) = item.as_ref() {
+                        all_ocgs.push(r);
+                    }
+                }
+            }
+        }
+        let Some(d_obj) = oc_props.dict_get("D") else {
+            return;
+        };
+        let Ok(d) = self.resolve(d_obj) else {
+            return;
+        };
+        let base_on = d.dict_get("BaseState").and_then(|o| o.as_name()) != Some("OFF");
+        for r in all_ocgs {
+            self.ocg_states.insert(r, base_on);
+        }
+        if let Some(on_obj) = d.dict_get("ON") {
+            if let Ok(PdfObject::Array(arr)) = self.resolve(on_obj) {
+                for item in arr {
+                    if let Some(r) = item.as_ref() {
+                        self.ocg_states.insert(r, true);
+                    }
+                }
+            }
+        }
+        if let Some(off_obj) = d.dict_get("OFF") {
+            if let Ok(PdfObject::Array(arr)) = self.resolve(off_obj) {
+                for item in arr {
+                    if let Some(r) = item.as_ref() {
+                        self.ocg_states.insert(r, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_raw_object(
+    data: &[u8],
+    xref: &XrefTable,
+    obj_ref: ObjRef,
+    limits: &Limits,
+    _sec: Option<&SecurityHandler>,
+) -> Result<PdfObject> {
+    let Some(&XrefEntry::InUse { offset, .. }) = xref.entries.get(&obj_ref.num) else {
+        return Ok(PdfObject::Null);
+    };
+    let mut lex = Lexer::new(data, offset as usize, limits);
+    let _ = lex.read_token()?;
+    let _ = lex.read_token()?;
+    let kw = lex.read_token()?;
+    if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+        return Ok(PdfObject::Null);
+    }
+    lex.parse_indirect_object_body(None)
+}
+
+fn decrypt_object_strings(obj: &mut PdfObject, obj_ref: ObjRef, sec: &SecurityHandler) {
+    match obj {
+        PdfObject::Str(ref mut s) => {
+            *s = sec.decrypt_string(obj_ref, s);
+        }
+        PdfObject::Array(ref mut arr) => {
+            for item in arr.iter_mut() {
+                decrypt_object_strings(item, obj_ref, sec);
+            }
+        }
+        PdfObject::Dict(ref mut dict) => {
+            for val in dict.values_mut() {
+                decrypt_object_strings(val, obj_ref, sec);
+            }
+        }
+        PdfObject::Stream(ref mut stm) => {
+            for val in stm.dict.values_mut() {
+                decrypt_object_strings(val, obj_ref, sec);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn merge_resources(base: &mut Dict, child: &Dict) {
+    for (k, v) in child {
+        if let (Some(PdfObject::Dict(existing)), PdfObject::Dict(incoming)) = (base.get_mut(k), v) {
+            for (sk, sv) in incoming {
+                existing.insert(sk.clone(), sv.clone());
+            }
+        } else {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+}

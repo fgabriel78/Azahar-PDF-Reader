@@ -1,0 +1,527 @@
+use rayon::prelude::*;
+
+use crate::color::{blend_pixel, BlendMode};
+use crate::object::{mat_invert, mat_transform_point};
+use crate::path::{FillRule, Path};
+
+/// RGBA8 straight-alpha pixmap used for rendering pages and isolated transparency groups.
+#[derive(Debug, Clone)]
+pub struct Pixmap {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>, // 4 bytes per pixel: R, G, B, A
+}
+
+impl Pixmap {
+    pub fn new_white(width: u32, height: u32) -> Option<Self> {
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        Some(Self {
+            width,
+            height,
+            data: vec![255u8; len],
+        })
+    }
+
+    pub fn new_transparent(width: u32, height: u32) -> Option<Self> {
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        Some(Self {
+            width,
+            height,
+            data: vec![0u8; len],
+        })
+    }
+
+    /// Extract tightly packed RGB8 bytes (compositing any remaining alpha over white).
+    pub fn to_rgb_bytes(&self) -> Vec<u8> {
+        let n = (self.width as usize) * (self.height as usize);
+        let mut rgb = Vec::with_capacity(n * 3);
+        for px in self.data.chunks_exact(4) {
+            let a = px[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            rgb.push((px[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+            rgb.push((px[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+            rgb.push((px[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+        }
+        rgb
+    }
+
+    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        if x >= self.width || y >= self.height {
+            return [255, 255, 255, 255];
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        [
+            self.data[idx],
+            self.data[idx + 1],
+            self.data[idx + 2],
+            self.data[idx + 3],
+        ]
+    }
+
+    /// Fill a device-space path with analytic scanline supersampled coverage.
+    pub fn fill_path(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+    ) {
+        self.fill_path_knockout(path, rule, color_rgb, alpha, blend_mode, clip, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_path_knockout(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+    ) {
+        if path.is_empty() || alpha <= 0.0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let Some(bounds) = path.bounds() else {
+            return;
+        };
+        let y_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
+        let y_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
+        let x_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
+        let x_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
+        if y_min >= y_max || x_min >= x_max {
+            return;
+        }
+
+        let edges = build_edges(path);
+        if edges.is_empty() {
+            return;
+        }
+
+        let row_count = y_max - y_min;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let parallel = row_count >= 64 && edges.len() >= 128;
+
+        let paint_row = |y: usize, row_data: &mut [u8]| {
+            let mut cov = vec![0.0f32; x_max - x_min];
+            rasterize_row_coverage(&edges, y, x_min, x_max, rule, &mut cov);
+            let row_off = y * w;
+            for (dx, &c) in cov.iter().enumerate() {
+                if c <= 0.0 {
+                    continue;
+                }
+                let x = x_min + dx;
+                let clip_a = match clip_slice {
+                    Some(cs) => cs[row_off + x] as f32 / 255.0,
+                    None => 1.0,
+                };
+                let eff_a = c * alpha * clip_a;
+                if eff_a <= 0.0005 {
+                    continue;
+                }
+                let off = x * 4;
+                if knockout {
+                    // Per ISO 32000 §11.4.6, inside a knockout group each object composites over
+                    // the group's initial transparent backdrop (interpolating by coverage*clip).
+                    let m = (c * clip_a).clamp(0.0, 1.0);
+                    let inv = 1.0 - m;
+                    let src_a = alpha.clamp(0.0, 1.0);
+                    row_data[off] = ((color_rgb[0] * 255.0 * m + row_data[off] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 1] = ((color_rgb[1] * 255.0 * m + row_data[off + 1] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 2] = ((color_rgb[2] * 255.0 * m + row_data[off + 2] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 3] = ((src_a * 255.0 * m + row_data[off + 3] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
+                } else {
+                    let bd = [
+                        row_data[off] as f32 / 255.0,
+                        row_data[off + 1] as f32 / 255.0,
+                        row_data[off + 2] as f32 / 255.0,
+                        row_data[off + 3] as f32 / 255.0,
+                    ];
+                    let out = blend_pixel(bd, color_rgb, eff_a, blend_mode);
+                    row_data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        };
+
+        let start_byte = y_min * w * 4;
+        let end_byte = y_max * w * 4;
+        let slice = &mut self.data[start_byte..end_byte];
+        if parallel {
+            slice
+                .par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(dy, row_data)| paint_row(y_min + dy, row_data));
+        } else {
+            for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
+                paint_row(y_min + dy, row_data);
+            }
+        }
+    }
+
+    /// Composite another same-sized pixmap (e.g. an isolated transparency group) over `self`.
+    pub fn composite_over(&mut self, src: &Pixmap, alpha: f32, mode: BlendMode, clip: Option<&ClipMask>) {
+        if self.width != src.width || self.height != src.height {
+            return;
+        }
+        let n = (self.width as usize) * (self.height as usize);
+        for i in 0..n {
+            let off = i * 4;
+            let sa = (src.data[off + 3] as f32 / 255.0) * alpha;
+            if sa <= 0.0005 {
+                continue;
+            }
+            let ca = clip.map(|c| c.alpha[i] as f32 / 255.0).unwrap_or(1.0);
+            let eff_a = sa * ca;
+            if eff_a <= 0.0005 {
+                continue;
+            }
+            let bd = [
+                self.data[off] as f32 / 255.0,
+                self.data[off + 1] as f32 / 255.0,
+                self.data[off + 2] as f32 / 255.0,
+                self.data[off + 3] as f32 / 255.0,
+            ];
+            let srgb = [
+                src.data[off] as f32 / 255.0,
+                src.data[off + 1] as f32 / 255.0,
+                src.data[off + 2] as f32 / 255.0,
+            ];
+            let out = blend_pixel(bd, srgb, eff_a, mode);
+            self.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            self.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            self.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            self.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// Draw an RGBA8 image mapped from unit square `[0,1]x[0,1]` via `mat` (device space).
+    /// Note: PDF images have row 0 at y=1 and row H-1 at y=0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        img_rgba: &[u8],
+        mat: [f64; 6],
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+    ) {
+        self.draw_image_with_mask(img_w, img_h, img_rgba, mat, alpha, mode, clip, None);
+    }
+
+    /// Draw an image with an optional independent-resolution 8-bit alpha mask (`mascara_fina`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_with_mask(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        img_rgba: &[u8],
+        mat: [f64; 6],
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+        hi_mask: Option<(u32, u32, &[u8])>,
+    ) {
+        if img_w == 0 || img_h == 0 || alpha <= 0.0 {
+            return;
+        }
+        let Some(inv) = mat_invert(mat) else {
+            return;
+        };
+        let corners = [
+            mat_transform_point(mat, 0.0, 0.0),
+            mat_transform_point(mat, 1.0, 0.0),
+            mat_transform_point(mat, 1.0, 1.0),
+            mat_transform_point(mat, 0.0, 1.0),
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            min_x = min_x.min(cx);
+            min_y = min_y.min(cy);
+            max_x = max_x.max(cx);
+            max_y = max_y.max(cy);
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let x0 = (min_x.floor() as isize).clamp(0, w as isize) as usize;
+        let x1 = (max_x.ceil() as isize).clamp(0, w as isize) as usize;
+        let y0 = (min_y.floor() as isize).clamp(0, h as isize) as usize;
+        let y1 = (max_y.ceil() as isize).clamp(0, h as isize) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let iw = img_w as usize;
+        let ih = img_h as usize;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+
+        let start_byte = y0 * w * 4;
+        let end_byte = y1 * w * 4;
+        let slice = &mut self.data[start_byte..end_byte];
+        slice
+            .par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(dy, row_data)| {
+                let y = y0 + dy;
+                let row_off = y * w;
+                let py = y as f64 + 0.5;
+                for x in x0..x1 {
+                    let px = x as f64 + 0.5;
+                    let (u, v) = mat_transform_point(inv, px, py);
+                    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+                        continue;
+                    }
+                    // PDF image coordinates: u=0..1 left-to-right, v=1..0 top-to-bottom.
+                    let sx = ((u * iw as f64) as usize).min(iw - 1);
+                    let sy = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
+                    let ioff = (sy * iw + sx) * 4;
+                    if ioff + 3 >= img_rgba.len() {
+                        continue;
+                    }
+                    let ca = clip_slice
+                        .map(|cs| cs[row_off + x] as f32 / 255.0)
+                        .unwrap_or(1.0);
+                    let mask_a = match hi_mask {
+                        Some((mw, mh, mbuf)) => {
+                            let mx = ((u * mw as f64) as usize).min(mw as usize - 1);
+                            let my = (((1.0 - v) * mh as f64) as usize).min(mh as usize - 1);
+                            mbuf.get(my * mw as usize + mx).copied().unwrap_or(255) as f32 / 255.0
+                        }
+                        None => 1.0,
+                    };
+                    let eff_a = (img_rgba[ioff + 3] as f32 / 255.0) * mask_a * alpha * ca;
+                    if eff_a <= 0.0005 {
+                        continue;
+                    }
+                    let off = x * 4;
+                    let bd = [
+                        row_data[off] as f32 / 255.0,
+                        row_data[off + 1] as f32 / 255.0,
+                        row_data[off + 2] as f32 / 255.0,
+                        row_data[off + 3] as f32 / 255.0,
+                    ];
+                    let srgb = [
+                        img_rgba[ioff] as f32 / 255.0,
+                        img_rgba[ioff + 1] as f32 / 255.0,
+                        img_rgba[ioff + 2] as f32 / 255.0,
+                    ];
+                    let out = blend_pixel(bd, srgb, eff_a, mode);
+                    row_data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row_data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+    }
+}
+
+/// 8-bit alpha clipping mask intersected in-place to handle long chains of clips cleanly (`cebolla`).
+#[derive(Debug, Clone)]
+pub struct ClipMask {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl ClipMask {
+    pub fn full(width: u32, height: u32) -> Option<Self> {
+        let len = (width as usize).checked_mul(height as usize)?;
+        Some(Self {
+            width,
+            height,
+            alpha: vec![255u8; len],
+        })
+    }
+
+    /// Intersect this mask in place with the filled coverage of `path`.
+    pub fn intersect_path(&mut self, path: &Path, rule: FillRule) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let edges = build_edges(path);
+        if edges.is_empty() {
+            self.alpha.fill(0);
+            return;
+        }
+        let bounds = path.bounds().unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let y_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
+        let y_max = (bounds[3].ceil() as isize).clamp(0, h as isize) as usize;
+        let x_min = (bounds[0].floor() as isize).clamp(0, w as isize) as usize;
+        let x_max = (bounds[2].ceil() as isize).clamp(0, w as isize) as usize;
+
+        // Zero rows outside path bounds
+        self.alpha[..y_min * w].fill(0);
+        if y_max < h {
+            self.alpha[y_max * w..].fill(0);
+        }
+
+        if y_min >= y_max || x_min >= x_max {
+            self.alpha.fill(0);
+            return;
+        }
+
+        // Fast skip if mask is already completely empty.
+        if self.alpha.iter().all(|&a| a == 0) {
+            return;
+        }
+        let slice = &mut self.alpha[y_min * w..y_max * w];
+        let parallel = (y_max - y_min) >= 64 && edges.len() >= 128;
+        let work = |(dy, row): (usize, &mut [u8])| {
+            let y = y_min + dy;
+            row[..x_min].fill(0);
+            row[x_max..].fill(0);
+            let mut cov = vec![0.0f32; x_max - x_min];
+            rasterize_row_coverage(&edges, y, x_min, x_max, rule, &mut cov);
+            for (dx, &c) in cov.iter().enumerate() {
+                let x = x_min + dx;
+                let prev = row[x] as f32 / 255.0;
+                row[x] = (prev * c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        };
+        if parallel {
+            slice.par_chunks_mut(w).enumerate().for_each(work);
+        } else {
+            slice.chunks_mut(w).enumerate().for_each(work);
+        }
+    }
+
+    pub fn intersect_mask(&mut self, other: &[u8]) {
+        for (a, &b) in self.alpha.iter_mut().zip(other.iter()) {
+            *a = ((*a as u16 * b as u16 + 127) / 255) as u8;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    x0: f64,
+    y0: f64,
+    y1: f64,
+    dir: i32, // +1 downward, -1 upward
+    inv_slope: f64,
+}
+
+fn build_edges(path: &Path) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    for sp in &path.subpaths {
+        let n = sp.points.len();
+        if n < 2 {
+            continue;
+        }
+        // PDF implicitly closes open subpaths when filling.
+        for i in 0..n {
+            let (mut x0, mut y0) = sp.points[i];
+            let (mut x1, mut y1) = sp.points[(i + 1) % n];
+            if (y1 - y0).abs() < 1e-12 {
+                continue;
+            }
+            let dir = if y1 > y0 {
+                1
+            } else {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                -1
+            };
+            edges.push(Edge {
+                x0,
+                y0,
+                y1,
+                dir,
+                inv_slope: (x1 - x0) / (y1 - y0),
+            });
+        }
+    }
+    edges
+}
+
+/// 4× vertical supersampled analytic scanline rasterizer (smooth anti-aliased edges + exact coverage).
+fn rasterize_row_coverage(
+    edges: &[Edge],
+    y: usize,
+    x_min: usize,
+    x_max: usize,
+    rule: FillRule,
+    out_cov: &mut [f32],
+) {
+    const SAMPLES_Y: usize = 4;
+    let width = x_max - x_min;
+    let mut xings: Vec<(f64, i32)> = Vec::new();
+
+    for sy in 0..SAMPLES_Y {
+        let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES_Y as f64;
+        xings.clear();
+        for e in edges {
+            if fy >= e.y0 && fy < e.y1 {
+                let x = e.x0 + (fy - e.y0) * e.inv_slope;
+                xings.push((x, e.dir));
+            }
+        }
+        if xings.is_empty() {
+            continue;
+        }
+        xings.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut winding = 0i32;
+        let mut parity = 0i32;
+        let mut i = 0;
+        let x_min_f = x_min as f64;
+        let x_max_f = x_max as f64;
+
+        while i < xings.len() {
+            let x_start = xings[i].0;
+            let inside_before = match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => (parity & 1) != 0,
+            };
+            winding += xings[i].1;
+            parity ^= 1;
+            let inside_after = match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => (parity & 1) != 0,
+            };
+            let _ = inside_before;
+            if inside_after && i + 1 < xings.len() {
+                let x_end = xings[i + 1].0;
+                if x_end > x_start && x_end > x_min_f && x_start < x_max_f {
+                    let s = x_start.max(x_min_f);
+                    let e = x_end.min(x_max_f);
+                    let px_start = (s.floor() as usize).clamp(x_min, x_max - 1);
+                    let px_end = ((e.ceil() as usize).saturating_sub(1)).clamp(px_start, x_max - 1);
+                    let inv_sy = 1.0 / SAMPLES_Y as f32;
+                    if px_start == px_end {
+                        out_cov[px_start - x_min] += (e - s) as f32 * inv_sy;
+                    } else {
+                        out_cov[px_start - x_min] += ((px_start + 1) as f64 - s) as f32 * inv_sy;
+                        for px in (px_start + 1)..px_end {
+                            out_cov[px - x_min] += inv_sy;
+                        }
+                        out_cov[px_end - x_min] += (e - px_end as f64) as f32 * inv_sy;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    for c in out_cov.iter_mut() {
+        if *c > 1.0 {
+            *c = 1.0;
+        }
+    }
+    let _ = width;
+}

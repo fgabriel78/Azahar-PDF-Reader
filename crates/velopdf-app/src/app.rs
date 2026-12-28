@@ -1,0 +1,546 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, RichText, Stroke, TextureHandle, TextureOptions};
+use velopdf_engine::Document;
+use velopdf_i18n::{TextKey, Translator};
+use velopdf_sign::verify_pdf;
+
+use crate::bottom_bar::render_bottom_bar;
+use crate::document_tab::{CacheKey, DocTab};
+use crate::home::render_home;
+use crate::outline::extract_outline;
+use crate::recent::{paths_equal, RecentFiles};
+use crate::ribbon::{render_top_chrome, RibbonTab};
+use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
+use crate::sign_dialog::{render_sign_dialog, SignDialogState};
+use crate::theme::{apply_theme, composite_page_rgba};
+use crate::viewport::render_viewport;
+
+pub struct RenderRequest {
+    pub tab_id: u64,
+    pub doc: Arc<Document>,
+    pub key: CacheKey,
+    pub max_side: u32,
+}
+
+pub struct RenderResponse {
+    pub tab_id: u64,
+    pub key: CacheKey,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub elapsed_ms: f64,
+    pub error: Option<String>,
+}
+
+pub struct AzaharPdfApp {
+    pub tr: Translator,
+    pub dark_mode: bool,
+    pub ribbon_tab: RibbonTab,
+    pub ribbon_collapsed: bool,
+    pub show_sidebar: bool,
+    pub sidebar_tab: SidebarTab,
+    pub slideshow: bool,
+    pub sign_dialog: SignDialogState,
+    pub recent: RecentFiles,
+
+    pub tabs: Vec<DocTab>,
+    pub active_tab: Option<usize>,
+    next_tab_id: u64,
+
+    pub app_icon_tex: Option<TextureHandle>,
+    last_window_title: String,
+    toast: Option<(String, bool, Instant)>,
+
+    tx: Sender<RenderRequest>,
+    rx: Receiver<RenderResponse>,
+}
+
+impl AzaharPdfApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_pdf: Option<PathBuf>) -> Self {
+        let tr = Translator::from_system();
+        let app_icon_tex = eframe::icon_data::from_png_bytes(crate::APP_ICON_PNG)
+            .ok()
+            .map(|icon| {
+                cc.egui_ctx.load_texture(
+                    "azahar_app_icon",
+                    ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    ),
+                    TextureOptions::LINEAR,
+                )
+            });
+
+        let ctx = cc.egui_ctx.clone();
+        let (req_tx, req_rx) = mpsc::channel::<RenderRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<RenderResponse>();
+
+        thread::Builder::new()
+            .name("azahar-renderer".to_string())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let t0 = Instant::now();
+                    let result = if let Ok(info) = req.doc.page_info(req.key.page_idx) {
+                        let (wpt, hpt) = info.size_pt();
+                        let (eff_w, eff_h) =
+                            if req.key.extra_rot == 90 || req.key.extra_rot == 270 {
+                                (hpt, wpt)
+                            } else {
+                                (wpt, hpt)
+                            };
+                        let (wpx, hpx) =
+                            velopdf_engine::fit_dimensions(eff_w, eff_h, req.max_side);
+                        req.doc
+                            .render_page_size(req.key.page_idx, wpx, hpx, req.key.extra_rot)
+                    } else {
+                        Err(velopdf_engine::PdfError::InvalidPage(req.key.page_idx))
+                    };
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let resp = match result {
+                        Ok(pix) => {
+                            let rgba = composite_page_rgba(&pix.data, req.key.reading_mode);
+                            RenderResponse {
+                                tab_id: req.tab_id,
+                                key: req.key,
+                                width: pix.width,
+                                height: pix.height,
+                                rgba,
+                                elapsed_ms,
+                                error: None,
+                            }
+                        }
+                        Err(e) => RenderResponse {
+                            tab_id: req.tab_id,
+                            key: req.key,
+                            width: 0,
+                            height: 0,
+                            rgba: Vec::new(),
+                            elapsed_ms,
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    let _ = res_tx.send(resp);
+                    ctx.request_repaint();
+                }
+            })
+            .expect("failed to spawn render worker");
+
+        let mut app = Self {
+            tr,
+            dark_mode: false,
+            ribbon_tab: RibbonTab::Home,
+            ribbon_collapsed: false,
+            show_sidebar: true,
+            sidebar_tab: SidebarTab::Thumbnails,
+            slideshow: false,
+            sign_dialog: SignDialogState::default(),
+            recent: RecentFiles::load(),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
+            app_icon_tex,
+            last_window_title: "Azahar PDF Reader".to_string(),
+            toast: None,
+            tx: req_tx,
+            rx: res_rx,
+        };
+
+        if let Some(path) = initial_pdf {
+            app.open_file_path(path, false);
+        }
+        app
+    }
+
+    pub fn show_toast(&mut self, msg: String, ok: bool) {
+        self.toast = Some((msg, ok, Instant::now() + Duration::from_secs(4)));
+    }
+
+    pub fn prompt_open_file(&mut self, open_sign_after: bool) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf", "PDF"])
+            .pick_file()
+        {
+            self.open_file_path(path, open_sign_after);
+        }
+    }
+
+    pub fn open_file_path(&mut self, path: PathBuf, open_sign_after: bool) {
+        // Focus existing tab if already open
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref().is_some_and(|p| paths_equal(p, &path)))
+        {
+            self.active_tab = Some(existing_idx);
+            if open_sign_after {
+                let page = self.tabs[existing_idx].current_page;
+                self.sign_dialog.open_for_page(page);
+            }
+            return;
+        }
+
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
+                self.show_toast(msg, false);
+                return;
+            }
+        };
+
+        let doc = match Document::from_bytes(Arc::new(bytes.clone())) {
+            Ok(d) => Arc::new(d),
+            Err(e) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
+                self.show_toast(msg, false);
+                return;
+            }
+        };
+
+        let outline = extract_outline(&doc);
+        let verify_report = verify_pdf(&bytes).ok();
+        let file_size = bytes.len() as u64;
+        let page_count = doc.page_count();
+        let title = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PDF".to_string());
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+        self.tabs.push(tab);
+        self.active_tab = Some(self.tabs.len() - 1);
+        self.recent.record(&path, page_count, file_size);
+
+        if open_sign_after {
+            self.sign_dialog.open_for_page(0);
+        }
+    }
+
+    pub fn replace_active_tab_bytes(&mut self, bytes: Vec<u8>, path: PathBuf) {
+        let Some(idx) = self.active_tab else { return };
+        let Ok(doc) = Document::from_bytes(Arc::new(bytes.clone())) else {
+            return;
+        };
+        let doc = Arc::new(doc);
+        let outline = extract_outline(&doc);
+        let verify_report = verify_pdf(&bytes).ok();
+        let file_size = bytes.len() as u64;
+        let page_count = doc.page_count();
+        let title = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PDF".to_string());
+
+        if let Some(old_tab) = self.tabs.get_mut(idx) {
+            let keep_zoom = old_tab.zoom_pct;
+            let keep_rot = old_tab.extra_rot;
+            let keep_layout = old_tab.layout_mode;
+            let keep_reading = old_tab.reading_mode;
+            let keep_page = old_tab.current_page.min(page_count.saturating_sub(1));
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let mut new_tab =
+                DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+            new_tab.zoom_pct = keep_zoom;
+            new_tab.extra_rot = keep_rot;
+            new_tab.layout_mode = keep_layout;
+            new_tab.reading_mode = keep_reading;
+            new_tab.go_to_page(keep_page);
+            *old_tab = new_tab;
+            self.recent.record(&path, page_count, file_size);
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+            self.slideshow = false;
+        } else if let Some(active) = self.active_tab {
+            if active == idx {
+                self.active_tab = Some(idx.min(self.tabs.len() - 1));
+            } else if active > idx {
+                self.active_tab = Some(active - 1);
+            }
+        }
+    }
+
+    pub fn save_copy_active_tab(&mut self) {
+        let Some(idx) = self.active_tab else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let default_name = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}_copy.pdf", s.to_string_lossy()))
+            .unwrap_or_else(|| "document_copy.pdf".to_string());
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        {
+            match std::fs::write(&save_path, &tab.raw_bytes) {
+                Ok(()) => {
+                    let msg = self.tr.t(TextKey::SaveCopySuccess).to_string();
+                    self.show_toast(msg, true);
+                }
+                Err(e) => {
+                    let msg = self.tr.t_fmt(TextKey::ErrorSave, &[("msg", &e.to_string())]);
+                    self.show_toast(msg, false);
+                }
+            }
+        }
+    }
+
+    pub fn set_slideshow(&mut self, ctx: &egui::Context, enabled: bool) {
+        let next = enabled && self.active_tab.is_some();
+        if self.slideshow != next {
+            self.slideshow = next;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+        }
+    }
+
+    pub fn dispatch_render(&self, tab_id: u64, doc: Arc<Document>, key: CacheKey, max_side: u32) {
+        let _ = self.tx.send(RenderRequest {
+            tab_id,
+            doc,
+            key,
+            max_side: max_side.clamp(64, 4096),
+        });
+    }
+
+    fn drain_responses(&mut self, ctx: &egui::Context) {
+        let mut pending_error: Option<String> = None;
+        while let Ok(resp) = self.rx.try_recv() {
+            let Some(tab) = self.tabs.iter_mut().find(|t| t.id == resp.tab_id) else {
+                continue;
+            };
+            tab.pending_keys.remove(&resp.key);
+            if let Some(err) = resp.error {
+                if !resp.key.is_thumb {
+                    let p = (resp.key.page_idx + 1).to_string();
+                    pending_error = Some(
+                        self.tr
+                            .t_fmt(TextKey::ErrorRender, &[("page", &p), ("msg", &err)]),
+                    );
+                }
+                continue;
+            }
+            let image = ColorImage::from_rgba_unmultiplied(
+                [resp.width as usize, resp.height as usize],
+                &resp.rgba,
+            );
+            let tex = ctx.load_texture(
+                format!(
+                    "t{}_p{}_z{}_r{}_m{:?}_th{}",
+                    resp.tab_id,
+                    resp.key.page_idx,
+                    resp.key.zoom_pct,
+                    resp.key.extra_rot,
+                    resp.key.reading_mode,
+                    resp.key.is_thumb
+                ),
+                image,
+                TextureOptions::LINEAR,
+            );
+            tab.insert_texture(resp.key, tex);
+            if !resp.key.is_thumb {
+                tab.last_render_ms = Some(resp.elapsed_ms);
+            }
+        }
+        if let Some(msg) = pending_error {
+            self.show_toast(msg, false);
+        }
+    }
+
+    fn handle_shortcuts_and_drop(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| is_pdf_path(p))
+                .collect()
+        });
+        for p in dropped {
+            self.open_file_path(p, false);
+        }
+
+        if self.sign_dialog.open {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.sign_dialog.open = false;
+            }
+            return;
+        }
+
+        let (
+            ctrl_o,
+            ctrl_w,
+            ctrl_s,
+            ctrl_tab,
+            ctrl_shift_tab,
+            ctrl_plus,
+            ctrl_minus,
+            ctrl_0,
+            next,
+            prev,
+            home,
+            end,
+            f11,
+            esc,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd;
+            (
+                cmd && i.key_pressed(Key::O),
+                cmd && i.key_pressed(Key::W),
+                cmd && i.key_pressed(Key::S),
+                cmd && !i.modifiers.shift && i.key_pressed(Key::Tab),
+                cmd && i.modifiers.shift && i.key_pressed(Key::Tab),
+                cmd && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                cmd && i.key_pressed(Key::Minus),
+                cmd && i.key_pressed(Key::Num0),
+                i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+                i.key_pressed(Key::F11),
+                i.key_pressed(Key::Escape),
+            )
+        });
+
+        if ctrl_o {
+            self.prompt_open_file(false);
+        }
+        if ctrl_w {
+            if let Some(i) = self.active_tab {
+                self.close_tab(i);
+            }
+        }
+        if ctrl_s && self.active_tab.is_some() {
+            self.save_copy_active_tab();
+        }
+        if ctrl_tab && !self.tabs.is_empty() {
+            let next_i = match self.active_tab {
+                Some(i) => (i + 1) % self.tabs.len(),
+                None => 0,
+            };
+            self.active_tab = Some(next_i);
+        }
+        if ctrl_shift_tab && !self.tabs.is_empty() {
+            let prev_i = match self.active_tab {
+                Some(i) => (i + self.tabs.len() - 1) % self.tabs.len(),
+                None => self.tabs.len() - 1,
+            };
+            self.active_tab = Some(prev_i);
+        }
+        if f11 && self.active_tab.is_some() {
+            self.set_slideshow(ctx, !self.slideshow);
+        }
+        if esc && self.slideshow {
+            self.set_slideshow(ctx, false);
+        }
+
+        if let Some(idx) = self.active_tab {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                if ctrl_plus {
+                    tab.set_zoom(tab.zoom_pct.saturating_add(25));
+                }
+                if ctrl_minus {
+                    tab.set_zoom(tab.zoom_pct.saturating_sub(25));
+                }
+                if ctrl_0 {
+                    tab.set_zoom(100);
+                }
+                if next && tab.page_count > 0 {
+                    tab.go_to_page(tab.current_page.saturating_add(1));
+                }
+                if prev && tab.page_count > 0 {
+                    tab.go_to_page(tab.current_page.saturating_sub(1));
+                }
+                if home && tab.page_count > 0 {
+                    tab.go_to_page(0);
+                }
+                if end && tab.page_count > 0 {
+                    tab.go_to_page(tab.page_count - 1);
+                }
+            }
+        }
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context, palette: &crate::theme::AppPalette) {
+        let Some((msg, ok, until)) = self.toast.clone() else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let col = if ok {
+            palette.status_ok
+        } else {
+            palette.status_err
+        };
+        egui::Area::new(egui::Id::new("toast_area"))
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -52.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0_f32, col.linear_multiply(0.75)))
+                    .corner_radius(CornerRadius::same(18))
+                    .shadow(palette.card_shadow)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(12.0).strong().color(col));
+                    });
+            });
+    }
+}
+
+impl eframe::App for AzaharPdfApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let palette = apply_theme(ctx, self.dark_mode);
+
+        // Keep native window title in sync
+        let app_title = self.tr.t(TextKey::AppTitle);
+        let desired_title = match self.active_tab.and_then(|i| self.tabs.get(i)) {
+            Some(tab) if !tab.title.is_empty() => format!("{} — {app_title}", tab.title),
+            _ => app_title.to_string(),
+        };
+        if desired_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
+        }
+
+        self.drain_responses(ctx);
+        self.handle_shortcuts_and_drop(ctx);
+
+        render_top_chrome(self, ctx, &palette);
+        if self.active_tab.is_some() {
+            render_bottom_bar(self, ctx, &palette);
+            render_left_rail_and_sidebar(self, ctx, &palette);
+            render_viewport(self, ctx, &palette);
+        } else {
+            render_home(self, ctx, &palette);
+        }
+
+        render_sign_dialog(self, ctx, &palette);
+        self.render_toast(ctx, &palette);
+    }
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}

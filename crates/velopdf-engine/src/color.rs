@@ -1,0 +1,415 @@
+/// Color spaces and PDF blend modes (ISO 32000 §8.6 & §11.3.5).
+#[derive(Debug, Clone)]
+pub enum ColorSpace {
+    DeviceGray,
+    DeviceRGB,
+    DeviceCMYK,
+    Indexed {
+        base: Box<ColorSpace>,
+        hival: usize,
+        lookup: Vec<u8>,
+    },
+    Separation {
+        alternate: Box<ColorSpace>,
+        tint_transform: Option<crate::function::PdfFunction>,
+    },
+    DeviceN {
+        n_components: usize,
+        alternate: Box<ColorSpace>,
+        tint_transform: Option<crate::function::PdfFunction>,
+    },
+    CalGray {
+        gamma: f64,
+    },
+    CalRGB {
+        gamma: [f64; 3],
+    },
+    Lab {
+        range: [f64; 4],
+    },
+}
+
+impl ColorSpace {
+    pub fn n_components(&self) -> usize {
+        match self {
+            ColorSpace::DeviceGray | ColorSpace::CalGray { .. } | ColorSpace::Indexed { .. } => 1,
+            ColorSpace::Separation { .. } => 1,
+            ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } | ColorSpace::Lab { .. } => 3,
+            ColorSpace::DeviceCMYK => 4,
+            ColorSpace::DeviceN { n_components, .. } => *n_components,
+        }
+    }
+
+    /// Initial color value when a color space is selected via `cs`/`CS` without `sc`/`scn`
+    /// (ISO 32000 §8.6.3, Table 74).
+    pub fn default_color(&self) -> Vec<f64> {
+        match self {
+            ColorSpace::Separation { .. } => vec![1.0],
+            ColorSpace::DeviceN { n_components, .. } => vec![1.0; *n_components],
+            ColorSpace::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+            _ => vec![0.0; self.n_components()],
+        }
+    }
+
+    pub fn to_rgb(&self, components: &[f64]) -> [f32; 3] {
+        match self {
+            ColorSpace::DeviceGray => {
+                let g = components.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                [g, g, g]
+            }
+            ColorSpace::CalGray { gamma } => {
+                let g = components
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+                    .powf(*gamma) as f32;
+                [g, g, g]
+            }
+            ColorSpace::DeviceRGB => [
+                components.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                components.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                components.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+            ],
+            ColorSpace::CalRGB { gamma } => [
+                components
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+                    .powf(gamma[0]) as f32,
+                components
+                    .get(1)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+                    .powf(gamma[1]) as f32,
+                components
+                    .get(2)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+                    .powf(gamma[2]) as f32,
+            ],
+            ColorSpace::DeviceCMYK => {
+                let c = components.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let m = components.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let y = components.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let k = components.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                cmyk_to_rgb(c, m, y, k)
+            }
+            ColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let idx = (components.first().copied().unwrap_or(0.0).round() as isize)
+                    .clamp(0, *hival as isize) as usize;
+                let n = base.n_components();
+                let start = idx * n;
+                if start + n <= lookup.len() {
+                    let mut c = [0.0f64; 4];
+                    for i in 0..n.min(4) {
+                        c[i] = lookup[start + i] as f64 / 255.0;
+                    }
+                    base.to_rgb(&c[..n.min(4)])
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
+            ColorSpace::Separation {
+                alternate,
+                tint_transform,
+            } => {
+                let tint = components.first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                if let Some(func) = tint_transform {
+                    if let Ok(out) = func.eval(&[tint]) {
+                        return alternate.to_rgb(&out);
+                    }
+                }
+                let g = (1.0 - tint) as f32;
+                [g, g, g]
+            }
+            ColorSpace::DeviceN {
+                alternate,
+                tint_transform,
+                ..
+            } => {
+                if let Some(func) = tint_transform {
+                    if let Ok(out) = func.eval(components) {
+                        return alternate.to_rgb(&out);
+                    }
+                }
+                alternate.to_rgb(components)
+            }
+            ColorSpace::Lab { range } => {
+                let l = components.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
+                let a = components
+                    .get(1)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(range[0], range[1]);
+                let b = components
+                    .get(2)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(range[2], range[3]);
+                lab_to_rgb(l, a, b)
+            }
+        }
+    }
+}
+
+pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
+    let r = (1.0 - c) * (1.0 - k);
+    let g = (1.0 - m) * (1.0 - k);
+    let b = (1.0 - y) * (1.0 - k);
+    [
+        r.clamp(0.0, 1.0) as f32,
+        g.clamp(0.0, 1.0) as f32,
+        b.clamp(0.0, 1.0) as f32,
+    ]
+}
+
+fn lab_to_rgb(l: f64, a: f64, b: f64) -> [f32; 3] {
+    let m = (l + 16.0) / 116.0;
+    let l_val = m + a / 500.0;
+    let n = m - b / 200.0;
+    let g = |x: f64| {
+        if x >= 6.0 / 29.0 {
+            x * x * x
+        } else {
+            (108.0 / 841.0) * (x - 4.0 / 29.0)
+        }
+    };
+    let x = 0.95047 * g(l_val);
+    let y = 1.00000 * g(m);
+    let z = 1.08883 * g(n);
+    let r_lin = 3.2406 * x - 1.5372 * y - 0.4986 * z;
+    let g_lin = -0.9689 * x + 1.8758 * y + 0.0415 * z;
+    let b_lin = 0.0557 * x - 0.2040 * y + 1.0570 * z;
+    let srgb = |u: f64| {
+        let u = u.clamp(0.0, 1.0);
+        if u <= 0.0031308 {
+            12.92 * u
+        } else {
+            1.055 * u.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [srgb(r_lin) as f32, srgb(g_lin) as f32, srgb(b_lin) as f32]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Parse a PDF blend mode name. Returns `None` for unrecognized names so `/BM [...]`
+    /// arrays select the first recognized mode per ISO 32000 §11.6.3.
+    pub fn try_from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Normal" | "Compatible" => BlendMode::Normal,
+            "Multiply" => BlendMode::Multiply,
+            "Screen" => BlendMode::Screen,
+            "Overlay" => BlendMode::Overlay,
+            "Darken" => BlendMode::Darken,
+            "Lighten" => BlendMode::Lighten,
+            "ColorDodge" => BlendMode::ColorDodge,
+            "ColorBurn" => BlendMode::ColorBurn,
+            "HardLight" => BlendMode::HardLight,
+            "SoftLight" => BlendMode::SoftLight,
+            "Difference" => BlendMode::Difference,
+            "Exclusion" => BlendMode::Exclusion,
+            "Hue" => BlendMode::Hue,
+            "Saturation" => BlendMode::Saturation,
+            "Color" => BlendMode::Color,
+            "Luminosity" => BlendMode::Luminosity,
+            _ => return None,
+        })
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        Self::try_from_name(name).unwrap_or(BlendMode::Normal)
+    }
+
+    #[inline]
+    pub fn apply_rgb(self, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+        match self {
+            BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+            BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+            BlendMode::Color => set_lum(cs, lum(cb)),
+            BlendMode::Luminosity => set_lum(cb, lum(cs)),
+            _ => [
+                self.apply_channel(cb[0], cs[0]),
+                self.apply_channel(cb[1], cs[1]),
+                self.apply_channel(cb[2], cs[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn apply_channel(self, cb: f32, cs: f32) -> f32 {
+        match self {
+            BlendMode::Normal => cs,
+            BlendMode::Multiply => cb * cs,
+            BlendMode::Screen => cb + cs - cb * cs,
+            BlendMode::Overlay => hard_light(cs, cb),
+            BlendMode::Darken => cb.min(cs),
+            BlendMode::Lighten => cb.max(cs),
+            BlendMode::ColorDodge => {
+                if cb == 0.0 {
+                    0.0
+                } else if cs >= 1.0 {
+                    1.0
+                } else {
+                    (cb / (1.0 - cs)).min(1.0)
+                }
+            }
+            BlendMode::ColorBurn => {
+                if cb >= 1.0 {
+                    1.0
+                } else if cs == 0.0 {
+                    0.0
+                } else {
+                    1.0 - ((1.0 - cb) / cs).min(1.0)
+                }
+            }
+            BlendMode::HardLight => hard_light(cb, cs),
+            BlendMode::SoftLight => {
+                if cs <= 0.5 {
+                    cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                } else {
+                    let d = if cb <= 0.25 {
+                        ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                    } else {
+                        cb.sqrt()
+                    };
+                    cb + (2.0 * cs - 1.0) * (d - cb)
+                }
+            }
+            BlendMode::Difference => (cb - cs).abs(),
+            BlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
+            _ => cs,
+        }
+    }
+}
+
+#[inline]
+fn hard_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        cb * (2.0 * cs)
+    } else {
+        let s = 2.0 * cs - 1.0;
+        cb + s - cb * s
+    }
+}
+
+// Non-separable blend mode helpers (ISO 32000 §11.3.5.3).
+#[inline]
+pub fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+#[inline]
+fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 && (l - n).abs() > 1e-6 {
+        for ch in &mut c {
+            *ch = l + ((*ch - l) * l) / (l - n);
+        }
+    }
+    if x > 1.0 && (x - l).abs() > 1e-6 {
+        for ch in &mut c {
+            *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
+        }
+    }
+    c
+}
+
+#[inline]
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = [0.0f32; 3];
+    let c_min = c[idx[0]];
+    let c_mid = c[idx[1]];
+    let c_max = c[idx[2]];
+    if c_max > c_min {
+        out[idx[1]] = ((c_mid - c_min) * s) / (c_max - c_min);
+        out[idx[2]] = s;
+    }
+    out[idx[0]] = 0.0;
+    out
+}
+
+/// Composite straight RGBA source (`src_rgb`, `src_alpha`) over straight RGBA backdrop.
+#[inline]
+pub fn blend_pixel(
+    backdrop: [f32; 4],
+    src_rgb: [f32; 3],
+    src_alpha: f32,
+    mode: BlendMode,
+) -> [f32; 4] {
+    let sa = src_alpha.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return backdrop;
+    }
+    let ba = backdrop[3].clamp(0.0, 1.0);
+    let out_a = sa + ba * (1.0 - sa);
+    if out_a <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    if matches!(mode, BlendMode::Normal) || ba <= 0.0 {
+        let inv = 1.0 / out_a;
+        let k_s = sa * inv;
+        let k_b = ba * (1.0 - sa) * inv;
+        return [
+            (src_rgb[0] * k_s + backdrop[0] * k_b).clamp(0.0, 1.0),
+            (src_rgb[1] * k_s + backdrop[1] * k_b).clamp(0.0, 1.0),
+            (src_rgb[2] * k_s + backdrop[2] * k_b).clamp(0.0, 1.0),
+            out_a,
+        ];
+    }
+    let cb = [backdrop[0], backdrop[1], backdrop[2]];
+    let b_res = mode.apply_rgb(cb, src_rgb);
+    let inv = 1.0 / out_a;
+    [
+        (((1.0 - sa) * ba * cb[0] + (1.0 - ba) * sa * src_rgb[0] + sa * ba * b_res[0]) * inv)
+            .clamp(0.0, 1.0),
+        (((1.0 - sa) * ba * cb[1] + (1.0 - ba) * sa * src_rgb[1] + sa * ba * b_res[1]) * inv)
+            .clamp(0.0, 1.0),
+        (((1.0 - sa) * ba * cb[2] + (1.0 - ba) * sa * src_rgb[2] + sa * ba * b_res[2]) * inv)
+            .clamp(0.0, 1.0),
+        out_a,
+    ]
+}

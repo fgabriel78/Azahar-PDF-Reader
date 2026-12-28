@@ -1,0 +1,5 @@
+/target
+*.ppm
+/out
+.DS_Store
+Thumbs.db

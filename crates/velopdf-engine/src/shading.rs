@@ -1,0 +1,891 @@
+use rayon::prelude::*;
+
+use crate::color::{blend_pixel, BlendMode, ColorSpace};
+use crate::function::PdfFunction;
+use crate::limits::Limits;
+use crate::object::{mat_invert, mat_transform_point};
+use crate::raster::{ClipMask, Pixmap};
+
+#[derive(Debug, Clone)]
+pub struct MeshTriangle {
+    pub p: [(f64, f64); 3],
+    pub c: [[f32; 3]; 3],
+}
+
+#[derive(Debug, Clone)]
+pub enum Shading {
+    FunctionBased {
+        domain: [f64; 4], // x0, x1, y0, y1
+        matrix: [f64; 6],
+        color_space: ColorSpace,
+        function: PdfFunction,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
+    Axial {
+        coords: [f64; 4], // x0, y0, x1, y1
+        domain: [f64; 2],
+        extend: [bool; 2],
+        color_space: ColorSpace,
+        function: PdfFunction,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
+    Radial {
+        coords: [f64; 6], // x0, y0, r0, x1, y1, r1
+        domain: [f64; 2],
+        extend: [bool; 2],
+        color_space: ColorSpace,
+        function: PdfFunction,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
+    Mesh {
+        triangles: Vec<MeshTriangle>,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
+}
+
+impl Shading {
+    pub fn background_rgb(&self) -> Option<[f32; 3]> {
+        match self {
+            Shading::FunctionBased { background, .. }
+            | Shading::Axial { background, .. }
+            | Shading::Radial { background, .. }
+            | Shading::Mesh { background, .. } => *background,
+        }
+    }
+
+    pub fn render(
+        &self,
+        pixmap: &mut Pixmap,
+        ctm: [f64; 6],
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+        limits: &Limits,
+    ) {
+        if let Shading::Mesh {
+            triangles,
+            bbox,
+            background,
+        } = self
+        {
+            if let Some(bg) = *background {
+                fill_background(pixmap, bg, alpha, mode, clip);
+            }
+            render_mesh(pixmap, triangles, ctm, *bbox, alpha, mode, clip);
+            return;
+        }
+
+        let Some(inv_ctm) = mat_invert(ctm) else {
+            return;
+        };
+        let w = pixmap.width as usize;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+
+        let (bbox, background) = match self {
+            Shading::FunctionBased { bbox, background, .. }
+            | Shading::Axial { bbox, background, .. }
+            | Shading::Radial { bbox, background, .. } => (*bbox, *background),
+            Shading::Mesh { .. } => unreachable!(),
+        };
+
+        let inv_func_mat = match self {
+            Shading::FunctionBased { matrix, .. } => mat_invert(*matrix),
+            _ => None,
+        };
+
+        pixmap
+            .data
+            .par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let py = y as f64 + 0.5;
+                let row_off = y * w;
+                for x in 0..w {
+                    let ca = clip_slice
+                        .map(|cs| cs[row_off + x] as f32 / 255.0)
+                        .unwrap_or(1.0);
+                    if ca <= 0.0005 {
+                        continue;
+                    }
+                    let px = x as f64 + 0.5;
+                    let (ux, uy) = mat_transform_point(inv_ctm, px, py);
+                    let mut rgb = if let Some(bb) = bbox {
+                        if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                            None
+                        } else {
+                            self.eval_at(ux, uy, inv_func_mat, limits)
+                        }
+                    } else {
+                        self.eval_at(ux, uy, inv_func_mat, limits)
+                    };
+                    if rgb.is_none() {
+                        rgb = background;
+                    }
+                    let Some(rgb) = rgb else {
+                        continue;
+                    };
+                    let off = x * 4;
+                    let bd = [
+                        row[off] as f32 / 255.0,
+                        row[off + 1] as f32 / 255.0,
+                        row[off + 2] as f32 / 255.0,
+                        row[off + 3] as f32 / 255.0,
+                    ];
+                    let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                    row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+    }
+
+    fn eval_at(
+        &self,
+        ux: f64,
+        uy: f64,
+        inv_func_mat: Option<[f64; 6]>,
+        limits: &Limits,
+    ) -> Option<[f32; 3]> {
+        match self {
+            Shading::FunctionBased {
+                domain,
+                color_space,
+                function,
+                ..
+            } => {
+                let (dx, dy) = if let Some(im) = inv_func_mat {
+                    mat_transform_point(im, ux, uy)
+                } else {
+                    (ux, uy)
+                };
+                if dx < domain[0] || dx > domain[1] || dy < domain[2] || dy > domain[3] {
+                    return None;
+                }
+                let out = function.eval_with_limits(&[dx, dy], limits).ok()?;
+                Some(color_space.to_rgb(&out))
+            }
+            Shading::Axial {
+                coords,
+                domain,
+                extend,
+                color_space,
+                function,
+                ..
+            } => {
+                let dx = coords[2] - coords[0];
+                let dy = coords[3] - coords[1];
+                let denom = dx * dx + dy * dy;
+                if denom < 1e-18 {
+                    return None;
+                }
+                let mut t = ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
+                if t < 0.0 {
+                    if !extend[0] {
+                        return None;
+                    }
+                    t = 0.0;
+                } else if t > 1.0 {
+                    if !extend[1] {
+                        return None;
+                    }
+                    t = 1.0;
+                }
+                let u = domain[0] + t * (domain[1] - domain[0]);
+                let out = function.eval_with_limits(&[u], limits).ok()?;
+                Some(color_space.to_rgb(&out))
+            }
+            Shading::Radial {
+                coords,
+                domain,
+                extend,
+                color_space,
+                function,
+                ..
+            } => {
+                let [x0, y0, r0, x1, y1, r1] = *coords;
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let dr = r1 - r0;
+                let px = ux - x0;
+                let py = uy - y0;
+                let a = dx * dx + dy * dy - dr * dr;
+                let b = -2.0 * (px * dx + py * dy + r0 * dr);
+                let c = px * px + py * py - r0 * r0;
+                let t = if a.abs() < 1e-12 {
+                    if b.abs() < 1e-12 {
+                        return None;
+                    }
+                    -c / b
+                } else {
+                    let disc = b * b - 4.0 * a * c;
+                    if disc < 0.0 {
+                        return None;
+                    }
+                    let sqrt_d = disc.sqrt();
+                    let t1 = (-b + sqrt_d) / (2.0 * a);
+                    let t2 = (-b - sqrt_d) / (2.0 * a);
+                    let tmax = t1.max(t2);
+                    let tmin = t1.min(t2);
+                    if r0 + tmax * dr >= 0.0 && (0.0..=1.0).contains(&tmax) {
+                        tmax
+                    } else if r0 + tmin * dr >= 0.0 && (0.0..=1.0).contains(&tmin) {
+                        tmin
+                    } else if r0 + tmax * dr >= 0.0 {
+                        tmax
+                    } else if r0 + tmin * dr >= 0.0 {
+                        tmin
+                    } else {
+                        return None;
+                    }
+                };
+                let t_clamped = if t < 0.0 {
+                    if !extend[0] {
+                        return None;
+                    }
+                    0.0
+                } else if t > 1.0 {
+                    if !extend[1] {
+                        return None;
+                    }
+                    1.0
+                } else {
+                    t
+                };
+                let u = domain[0] + t_clamped * (domain[1] - domain[0]);
+                let out = function.eval_with_limits(&[u], limits).ok()?;
+                Some(color_space.to_rgb(&out))
+            }
+            Shading::Mesh { .. } => None,
+        }
+    }
+}
+
+fn fill_background(
+    pixmap: &mut Pixmap,
+    rgb: [f32; 3],
+    alpha: f32,
+    mode: BlendMode,
+    clip: Option<&ClipMask>,
+) {
+    let w = pixmap.width as usize;
+    let clip_slice = clip.map(|c| c.alpha.as_slice());
+    pixmap.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let row_off = y * w;
+        for x in 0..w {
+            let ca = clip_slice
+                .map(|cs| cs[row_off + x] as f32 / 255.0)
+                .unwrap_or(1.0);
+            if ca <= 0.0005 {
+                continue;
+            }
+            let off = x * 4;
+            let bd = [
+                row[off] as f32 / 255.0,
+                row[off + 1] as f32 / 255.0,
+                row[off + 2] as f32 / 255.0,
+                row[off + 3] as f32 / 255.0,
+            ];
+            let out = blend_pixel(bd, rgb, alpha * ca, mode);
+            row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
+fn render_mesh(
+    pixmap: &mut Pixmap,
+    triangles: &[MeshTriangle],
+    ctm: [f64; 6],
+    _bbox: Option<[f64; 4]>,
+    alpha: f32,
+    mode: BlendMode,
+    clip: Option<&ClipMask>,
+) {
+    let w = pixmap.width as usize;
+    let h = pixmap.height as usize;
+    let clip_slice = clip.map(|c| c.alpha.as_slice());
+
+    for tri in triangles {
+        let p0 = mat_transform_point(ctm, tri.p[0].0, tri.p[0].1);
+        let p1 = mat_transform_point(ctm, tri.p[1].0, tri.p[1].1);
+        let p2 = mat_transform_point(ctm, tri.p[2].0, tri.p[2].1);
+
+        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+
+        let x0 = (p0.0.min(p1.0).min(p2.0).floor() as isize).clamp(0, w as isize) as usize;
+        let x1 = (p0.0.max(p1.0).max(p2.0).ceil() as isize).clamp(0, w as isize) as usize;
+        let y0 = (p0.1.min(p1.1).min(p2.1).floor() as isize).clamp(0, h as isize) as usize;
+        let y1 = (p0.1.max(p1.1).max(p2.1).ceil() as isize).clamp(0, h as isize) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+
+        for y in y0..y1 {
+            let py = y as f64 + 0.5;
+            let row_off = y * w;
+            for x in x0..x1 {
+                let px = x as f64 + 0.5;
+                let w0 = ((p1.0 - px) * (p2.1 - py) - (p2.0 - px) * (p1.1 - py)) * inv_area;
+                let w1 = ((p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let ca = clip_slice
+                    .map(|cs| cs[row_off + x] as f32 / 255.0)
+                    .unwrap_or(1.0);
+                if ca <= 0.0005 {
+                    continue;
+                }
+                let rgb = [
+                    (w0 as f32 * tri.c[0][0] + w1 as f32 * tri.c[1][0] + w2 as f32 * tri.c[2][0])
+                        .clamp(0.0, 1.0),
+                    (w0 as f32 * tri.c[0][1] + w1 as f32 * tri.c[1][1] + w2 as f32 * tri.c[2][1])
+                        .clamp(0.0, 1.0),
+                    (w0 as f32 * tri.c[0][2] + w1 as f32 * tri.c[1][2] + w2 as f32 * tri.c[2][2])
+                        .clamp(0.0, 1.0),
+                ];
+                let off = (row_off + x) * 4;
+                let bd = [
+                    pixmap.data[off] as f32 / 255.0,
+                    pixmap.data[off + 1] as f32 / 255.0,
+                    pixmap.data[off + 2] as f32 / 255.0,
+                    pixmap.data[off + 3] as f32 / 255.0,
+                ];
+                let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                pixmap.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+struct MeshBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> MeshBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u64> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 64 || self.bit_pos + n > self.data.len() * 8 {
+            return None;
+        }
+        let mut val = 0u64;
+        for _ in 0..n {
+            let b = (self.data[self.bit_pos / 8] >> (7 - (self.bit_pos % 8))) & 1;
+            val = (val << 1) | b as u64;
+            self.bit_pos += 1;
+        }
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let r = self.bit_pos % 8;
+        if r != 0 {
+            self.bit_pos += 8 - r;
+        }
+    }
+}
+
+fn decode_val(raw: u64, bits: usize, lo: f64, hi: f64) -> f64 {
+    if bits == 0 {
+        return lo;
+    }
+    let max_v = if bits >= 64 {
+        u64::MAX as f64
+    } else {
+        ((1u64 << bits) - 1) as f64
+    };
+    lo + (raw as f64 / max_v) * (hi - lo)
+}
+
+#[derive(Clone)]
+struct Vertex {
+    p: (f64, f64),
+    c: [f32; 3],
+}
+
+fn read_vertex_color(
+    r: &mut MeshBitReader<'_>,
+    bpc: usize,
+    decode: &[(f64, f64)],
+    n_comp: usize,
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+) -> Option<[f32; 3]> {
+    let mut comps = Vec::with_capacity(n_comp);
+    for i in 0..n_comp {
+        let raw = r.read_bits(bpc)?;
+        let (d0, d1) = decode.get(2 + i).copied().unwrap_or((0.0, 1.0));
+        comps.push(decode_val(raw, bpc, d0, d1));
+    }
+    if let Some(f) = func {
+        let out = f.eval(&comps).ok()?;
+        Some(cs.to_rgb(&out))
+    } else {
+        Some(cs.to_rgb(&comps))
+    }
+}
+
+/// Parse ShadingType 4 (Free-form Gouraud-shaded triangle mesh).
+pub fn parse_type4_mesh(
+    data: &[u8],
+    bp_coord: usize,
+    bp_comp: usize,
+    bp_flag: usize,
+    decode: &[(f64, f64)],
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+    max_tris: usize,
+) -> Vec<MeshTriangle> {
+    if bp_coord == 0 || bp_flag == 0 || bp_coord > 32 || bp_comp > 32 || bp_flag > 8 {
+        return Vec::new();
+    }
+    let n_comp = if func.is_some() { 1 } else { cs.n_components() };
+    let (x0, x1) = decode.first().copied().unwrap_or((0.0, 1.0));
+    let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
+    let mut r = MeshBitReader::new(data);
+    let mut tris = Vec::new();
+    let mut prev: Vec<Vertex> = Vec::with_capacity(3);
+
+    while tris.len() < max_tris {
+        let Some(flag) = r.read_bits(bp_flag) else {
+            break;
+        };
+        let Some(rx) = r.read_bits(bp_coord) else {
+            break;
+        };
+        let Some(ry) = r.read_bits(bp_coord) else {
+            break;
+        };
+        let Some(c) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else {
+            break;
+        };
+        let v = Vertex {
+            p: (decode_val(rx, bp_coord, x0, x1), decode_val(ry, bp_coord, y0, y1)),
+            c,
+        };
+        match flag {
+            0 => {
+                // ISO 32000 §8.7.4.5.5: each of the 2 following vertices in a flag=0 triangle
+                // is ALSO preceded by its own flag byte (ignored).
+                let Some(_f2) = r.read_bits(bp_flag) else { break };
+                let Some(rx2) = r.read_bits(bp_coord) else { break };
+                let Some(ry2) = r.read_bits(bp_coord) else { break };
+                let Some(c2) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else { break };
+                let v2 = Vertex {
+                    p: (decode_val(rx2, bp_coord, x0, x1), decode_val(ry2, bp_coord, y0, y1)),
+                    c: c2,
+                };
+                let Some(_f3) = r.read_bits(bp_flag) else { break };
+                let Some(rx3) = r.read_bits(bp_coord) else { break };
+                let Some(ry3) = r.read_bits(bp_coord) else { break };
+                let Some(c3) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else { break };
+                let v3 = Vertex {
+                    p: (decode_val(rx3, bp_coord, x0, x1), decode_val(ry3, bp_coord, y0, y1)),
+                    c: c3,
+                };
+                tris.push(MeshTriangle {
+                    p: [v.p, v2.p, v3.p],
+                    c: [v.c, v2.c, v3.c],
+                });
+                prev.clear();
+                prev.push(v);
+                prev.push(v2);
+                prev.push(v3);
+            }
+            1 if prev.len() >= 3 => {
+                let va = prev[1].clone();
+                let vb = prev[2].clone();
+                tris.push(MeshTriangle {
+                    p: [va.p, vb.p, v.p],
+                    c: [va.c, vb.c, v.c],
+                });
+                prev[0] = va;
+                prev[1] = vb;
+                prev[2] = v;
+            }
+            2 if prev.len() >= 3 => {
+                let va = prev[0].clone();
+                let vb = prev[2].clone();
+                tris.push(MeshTriangle {
+                    p: [va.p, vb.p, v.p],
+                    c: [va.c, vb.c, v.c],
+                });
+                prev[0] = va;
+                prev[1] = vb;
+                prev[2] = v;
+            }
+            _ => break,
+        }
+    }
+    tris
+}
+
+/// Parse ShadingType 5 (Lattice-form Gouraud-shaded triangle mesh).
+pub fn parse_type5_mesh(
+    data: &[u8],
+    bp_coord: usize,
+    bp_comp: usize,
+    verts_per_row: usize,
+    decode: &[(f64, f64)],
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+    max_tris: usize,
+) -> Vec<MeshTriangle> {
+    if bp_coord == 0 || verts_per_row < 2 || verts_per_row > 100_000 || bp_coord > 32 || bp_comp > 32 {
+        return Vec::new();
+    }
+    let n_comp = if func.is_some() { 1 } else { cs.n_components() };
+    let (x0, x1) = decode.first().copied().unwrap_or((0.0, 1.0));
+    let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
+    let mut r = MeshBitReader::new(data);
+    let mut rows: Vec<Vec<Vertex>> = Vec::new();
+    let max_verts = max_tris.saturating_add(verts_per_row * 2);
+    let mut count = 0usize;
+
+    while count < max_verts {
+        let mut row = Vec::with_capacity(verts_per_row);
+        let mut complete = true;
+        for _ in 0..verts_per_row {
+            let (Some(rx), Some(ry)) = (r.read_bits(bp_coord), r.read_bits(bp_coord)) else {
+                complete = false;
+                break;
+            };
+            let Some(c) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else {
+                complete = false;
+                break;
+            };
+            row.push(Vertex {
+                p: (decode_val(rx, bp_coord, x0, x1), decode_val(ry, bp_coord, y0, y1)),
+                c,
+            });
+            count += 1;
+        }
+        if !complete {
+            break;
+        }
+        rows.push(row);
+    }
+
+    let mut tris = Vec::new();
+    for j in 0..rows.len().saturating_sub(1) {
+        for i in 0..verts_per_row - 1 {
+            if tris.len() >= max_tris {
+                return tris;
+            }
+            let a = &rows[j][i];
+            let b = &rows[j][i + 1];
+            let c = &rows[j + 1][i];
+            let d = &rows[j + 1][i + 1];
+            tris.push(MeshTriangle {
+                p: [a.p, b.p, c.p],
+                c: [a.c, b.c, c.c],
+            });
+            tris.push(MeshTriangle {
+                p: [b.p, d.p, c.p],
+                c: [b.c, d.c, c.c],
+            });
+        }
+    }
+    tris
+}
+
+/// Parse ShadingType 6 (Coons patch mesh) and ShadingType 7 (Tensor-product patch mesh)
+/// by subdividing each patch into a fine Gouraud grid.
+pub fn parse_patch_mesh(
+    data: &[u8],
+    is_tensor: bool,
+    bp_coord: usize,
+    bp_comp: usize,
+    bp_flag: usize,
+    decode: &[(f64, f64)],
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+    max_tris: usize,
+) -> Vec<MeshTriangle> {
+    if bp_coord == 0 || bp_flag == 0 || bp_coord > 32 || bp_comp > 32 || bp_flag > 8 {
+        return Vec::new();
+    }
+    let n_comp = if func.is_some() { 1 } else { cs.n_components() };
+    let (x0, x1) = decode.first().copied().unwrap_or((0.0, 1.0));
+    let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
+    let mut r = MeshBitReader::new(data);
+    let mut tris = Vec::new();
+    let mut last_pts: Option<[(f64, f64); 16]> = None;
+    let mut last_cols: Option<[[f32; 3]; 4]> = None;
+
+    let read_pt = |r: &mut MeshBitReader<'_>| -> Option<(f64, f64)> {
+        let rx = r.read_bits(bp_coord)?;
+        let ry = r.read_bits(bp_coord)?;
+        Some((decode_val(rx, bp_coord, x0, x1), decode_val(ry, bp_coord, y0, y1)))
+    };
+
+    while tris.len() < max_tris {
+        let Some(flag) = r.read_bits(bp_flag) else {
+            break;
+        };
+        let (pts, cols) = if flag == 0 {
+            let n_pts = if is_tensor { 16 } else { 12 };
+            let mut p = [(0.0, 0.0); 16];
+            let mut ok = true;
+            for slot in &mut p[..n_pts] {
+                if let Some(pt) = read_pt(&mut r) {
+                    *slot = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let mut c = [[0.0f32; 3]; 4];
+            for slot in &mut c {
+                if let Some(col) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) {
+                    *slot = col;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if !is_tensor {
+                // Convert Coons 12 control points to bilinear-blended 16 tensor points.
+                p = coons_to_tensor(&p);
+            } else {
+                // ISO 32000 §8.7.4.5.8: Type 7 stores the 12 boundary points in Coons order,
+                // followed by the 4 interior control points (p11, p12, p22, p21).
+                let raw = p;
+                p[0] = raw[0];
+                p[1] = raw[1];
+                p[2] = raw[2];
+                p[3] = raw[3];
+                p[7] = raw[4];
+                p[11] = raw[5];
+                p[15] = raw[6];
+                p[14] = raw[7];
+                p[13] = raw[8];
+                p[12] = raw[9];
+                p[8] = raw[10];
+                p[4] = raw[11];
+                p[5] = raw[12];
+                p[6] = raw[13];
+                p[10] = raw[14];
+                p[9] = raw[15];
+            }
+            (p, c)
+        } else if let (Some(lp), Some(lc)) = (last_pts, last_cols) {
+            // Read continuation edge points & 2 new colors.
+            let n_new_pts = if is_tensor { 12 } else { 8 };
+            let mut np = [(0.0, 0.0); 12];
+            let mut ok = true;
+            for slot in &mut np[..n_new_pts] {
+                if let Some(pt) = read_pt(&mut r) {
+                    *slot = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let (Some(c2), Some(c3)) = (
+                read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func),
+                read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func),
+            ) else {
+                break;
+            };
+            let mut p = [(0.0, 0.0); 16];
+            let mut c = [[0.0f32; 3]; 4];
+            // Simplified continuation sharing edge based on flag (1, 2, 3)
+            match flag {
+                1 => {
+                    p[0] = lp[3];
+                    p[1] = lp[7];
+                    p[2] = lp[11];
+                    p[3] = lp[15];
+                    c[0] = lc[1];
+                    c[1] = lc[2];
+                }
+                2 => {
+                    p[0] = lp[15];
+                    p[1] = lp[14];
+                    p[2] = lp[13];
+                    p[3] = lp[12];
+                    c[0] = lc[2];
+                    c[1] = lc[3];
+                }
+                _ => {
+                    p[0] = lp[12];
+                    p[1] = lp[8];
+                    p[2] = lp[4];
+                    p[3] = lp[0];
+                    c[0] = lc[3];
+                    c[1] = lc[0];
+                }
+            }
+            c[2] = c2;
+            c[3] = c3;
+            if is_tensor {
+                p[4..16].copy_from_slice(&np[..12]);
+            } else {
+                let mut raw12 = [(0.0, 0.0); 16];
+                raw12[0..4].copy_from_slice(&p[0..4]);
+                raw12[4..12].copy_from_slice(&np[..8]);
+                p = coons_to_tensor(&raw12);
+            }
+            (p, c)
+        } else {
+            break;
+        };
+
+        last_pts = Some(pts);
+        last_cols = Some(cols);
+        tessellate_bicubic(&pts, &cols, 6, &mut tris, max_tris);
+        r.align_byte();
+    }
+
+    tris
+}
+
+fn coons_to_tensor(c: &[(f64, f64); 16]) -> [(f64, f64); 16] {
+    // PDF Coons control point ordering:
+    // bottom: c[0], c[11], c[10], c[9]  | left: c[0], c[1], c[2], c[3]
+    // top:    c[3], c[4], c[5], c[6]    | right: c[9], c[8], c[7], c[6]
+    let mut p = [(0.0, 0.0); 16];
+    p[0] = c[0];
+    p[1] = c[1];
+    p[2] = c[2];
+    p[3] = c[3];
+    p[7] = c[4];
+    p[11] = c[5];
+    p[15] = c[6];
+    p[14] = c[7];
+    p[13] = c[8];
+    p[12] = c[9];
+    p[8] = c[10];
+    p[4] = c[11];
+    // Interior points via standard Coons bilinear formula (ISO 32000 §8.7.4.5.7)
+    let base = p;
+    let interp = |i: usize, j: usize| -> (f64, f64) {
+        let u = i as f64 / 3.0;
+        let v = j as f64 / 3.0;
+        let c00 = base[0];
+        let c03 = base[3];
+        let c30 = base[12];
+        let c33 = base[15];
+        let sx = (1.0 - v) * base[i * 4].0 + v * base[i * 4 + 3].0;
+        let sy = (1.0 - v) * base[i * 4].1 + v * base[i * 4 + 3].1;
+        let tx = (1.0 - u) * base[j].0 + u * base[12 + j].0;
+        let ty = (1.0 - u) * base[j].1 + u * base[12 + j].1;
+        let bx = (1.0 - u) * (1.0 - v) * c00.0
+            + (1.0 - u) * v * c03.0
+            + u * (1.0 - v) * c30.0
+            + u * v * c33.0;
+        let by = (1.0 - u) * (1.0 - v) * c00.1
+            + (1.0 - u) * v * c03.1
+            + u * (1.0 - v) * c30.1
+            + u * v * c33.1;
+        (sx + tx - bx, sy + ty - by)
+    };
+    p[5] = interp(1, 1);
+    p[6] = interp(1, 2);
+    p[9] = interp(2, 1);
+    p[10] = interp(2, 2);
+    p
+}
+
+fn bernstein3(t: f64) -> [f64; 4] {
+    let it = 1.0 - t;
+    [it * it * it, 3.0 * t * it * it, 3.0 * t * t * it, t * t * t]
+}
+
+fn eval_tensor_patch(pts: &[(f64, f64); 16], u: f64, v: f64) -> (f64, f64) {
+    let bu = bernstein3(u);
+    let bv = bernstein3(v);
+    let mut x = 0.0;
+    let mut y = 0.0;
+    for i in 0..4 {
+        for j in 0..4 {
+            let w = bu[i] * bv[j];
+            let pt = pts[i * 4 + j];
+            x += w * pt.0;
+            y += w * pt.1;
+        }
+    }
+    (x, y)
+}
+
+fn eval_patch_color(cols: &[[f32; 3]; 4], u: f64, v: f64) -> [f32; 3] {
+    // Corner colors: c0=(0,0), c1=(0,1), c2=(1,1), c3=(1,0)
+    let w0 = ((1.0 - u) * (1.0 - v)) as f32;
+    let w1 = ((1.0 - u) * v) as f32;
+    let w2 = (u * v) as f32;
+    let w3 = (u * (1.0 - v)) as f32;
+    [
+        w0 * cols[0][0] + w1 * cols[1][0] + w2 * cols[2][0] + w3 * cols[3][0],
+        w0 * cols[0][1] + w1 * cols[1][1] + w2 * cols[2][1] + w3 * cols[3][1],
+        w0 * cols[0][2] + w1 * cols[1][2] + w2 * cols[2][2] + w3 * cols[3][2],
+    ]
+}
+
+fn tessellate_bicubic(
+    pts: &[(f64, f64); 16],
+    cols: &[[f32; 3]; 4],
+    steps: usize,
+    out: &mut Vec<MeshTriangle>,
+    max_tris: usize,
+) {
+    let inv = 1.0 / steps as f64;
+    for i in 0..steps {
+        let u0 = i as f64 * inv;
+        let u1 = (i + 1) as f64 * inv;
+        for j in 0..steps {
+            if out.len() >= max_tris {
+                return;
+            }
+            let v0 = j as f64 * inv;
+            let v1 = (j + 1) as f64 * inv;
+            let p00 = eval_tensor_patch(pts, u0, v0);
+            let p10 = eval_tensor_patch(pts, u1, v0);
+            let p01 = eval_tensor_patch(pts, u0, v1);
+            let p11 = eval_tensor_patch(pts, u1, v1);
+            let c00 = eval_patch_color(cols, u0, v0);
+            let c10 = eval_patch_color(cols, u1, v0);
+            let c01 = eval_patch_color(cols, u0, v1);
+            let c11 = eval_patch_color(cols, u1, v1);
+            out.push(MeshTriangle {
+                p: [p00, p10, p01],
+                c: [c00, c10, c01],
+            });
+            out.push(MeshTriangle {
+                p: [p10, p11, p01],
+                c: [c10, c11, c01],
+            });
+        }
+    }
+}
