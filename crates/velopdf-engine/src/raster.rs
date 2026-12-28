@@ -132,12 +132,29 @@ impl Pixmap {
                         if ca == 255 {
                             dst_row[off..off + 4].copy_from_slice(&px_rgba);
                         } else {
-                            let a = ca as u32;
-                            let inv = 255 - a;
-                            dst_row[off] = ((sr as u32 * a + dst_row[off] as u32 * inv + 127) / 255) as u8;
-                            dst_row[off + 1] = ((sg as u32 * a + dst_row[off + 1] as u32 * inv + 127) / 255) as u8;
-                            dst_row[off + 2] = ((sb as u32 * a + dst_row[off + 2] as u32 * inv + 127) / 255) as u8;
-                            dst_row[off + 3] = ((255 * a + dst_row[off + 3] as u32 * inv + 127) / 255) as u8;
+                            let da = dst_row[off + 3] as u32;
+                            if da == 255 {
+                                let a = ca as u32;
+                                let inv = 255 - a;
+                                dst_row[off] = ((sr as u32 * a + dst_row[off] as u32 * inv + 127) / 255) as u8;
+                                dst_row[off + 1] = ((sg as u32 * a + dst_row[off + 1] as u32 * inv + 127) / 255) as u8;
+                                dst_row[off + 2] = ((sb as u32 * a + dst_row[off + 2] as u32 * inv + 127) / 255) as u8;
+                                dst_row[off + 3] = 255;
+                            } else if da == 0 {
+                                dst_row[off] = sr;
+                                dst_row[off + 1] = sg;
+                                dst_row[off + 2] = sb;
+                                dst_row[off + 3] = ca;
+                            } else {
+                                let a = ca as u32;
+                                let dw = (da * (255 - a) + 127) / 255;
+                                let out_a = (a + dw).max(1);
+                                let half = out_a / 2;
+                                dst_row[off] = ((sr as u32 * a + dst_row[off] as u32 * dw + half) / out_a).min(255) as u8;
+                                dst_row[off + 1] = ((sg as u32 * a + dst_row[off + 1] as u32 * dw + half) / out_a).min(255) as u8;
+                                dst_row[off + 2] = ((sb as u32 * a + dst_row[off + 2] as u32 * dw + half) / out_a).min(255) as u8;
+                                dst_row[off + 3] = out_a.min(255) as u8;
+                            }
                         }
                     }
                 } else {
@@ -626,7 +643,8 @@ impl Pixmap {
 }
 
 /// 8-bit alpha clipping mask intersected in-place with an incrementally maintained
-/// active bounding box `(bx0..bx1, by0..by1)` to handle long chains of clips cleanly (`cebolla`).
+/// active bounding box `(bx0..bx1, by0..by1)`, per-row active spans `(row_x0, row_x1)`,
+/// and a list of partial-alpha border pixels (`0 < alpha < 255`) for O(perimeter) clips & fills.
 #[derive(Debug, Clone)]
 pub struct ClipMask {
     pub width: u32,
@@ -636,11 +654,15 @@ pub struct ClipMask {
     pub by0: usize,
     pub bx1: usize,
     pub by1: usize,
+    pub row_x0: Vec<u16>,
+    pub row_x1: Vec<u16>,
+    pub partial_pixels: Vec<u32>,
 }
 
 impl ClipMask {
     pub fn full(width: u32, height: u32) -> Option<Self> {
         let len = (width as usize).checked_mul(height as usize)?;
+        let w16 = width.min(u16::MAX as u32) as u16;
         Some(Self {
             width,
             height,
@@ -649,10 +671,14 @@ impl ClipMask {
             by0: 0,
             bx1: width as usize,
             by1: height as usize,
+            row_x0: vec![0u16; height as usize],
+            row_x1: vec![w16; height as usize],
+            partial_pixels: Vec::new(),
         })
     }
 
     pub fn from_alpha(width: u32, height: u32, alpha: Vec<u8>) -> Self {
+        let w16 = width.min(u16::MAX as u32) as u16;
         let mut m = Self {
             width,
             height,
@@ -661,8 +687,11 @@ impl ClipMask {
             by0: 0,
             bx1: width as usize,
             by1: height as usize,
+            row_x0: vec![w16; height as usize],
+            row_x1: vec![0u16; height as usize],
+            partial_pixels: Vec::new(),
         };
-        m.recompute_bounds(0, 0, width as usize, height as usize);
+        m.recompute_bounds_and_partials(0, 0, width as usize, height as usize);
         m
     }
 
@@ -671,30 +700,133 @@ impl ClipMask {
         self.bx0 >= self.bx1 || self.by0 >= self.by1
     }
 
-    fn recompute_bounds(&mut self, rx0: usize, ry0: usize, rx1: usize, ry1: usize) {
+    /// Paint an opaque RGBA color immediately onto all partial-alpha border pixels (`0 < alpha < 255`),
+    /// compacting dead (zeroed) entries periodically. Paired with `flush_interior_fill` for
+    /// deferred full-clip opaque fills (`cebolla`).
+    pub fn paint_partial_pixels(&mut self, pixmap: &mut Pixmap, rgba: [u8; 4]) {
+        if self.partial_pixels.is_empty() {
+            return;
+        }
+        let sr = rgba[0] as u32;
+        let sg = rgba[1] as u32;
+        let sb = rgba[2] as u32;
+        let dst = &mut pixmap.data;
+        let mut dead = 0usize;
+        for &idx in &self.partial_pixels {
+            let ca = self.alpha[idx as usize];
+            if ca == 0 {
+                dead += 1;
+                continue;
+            }
+            if ca == 255 {
+                dead += 1;
+                continue;
+            }
+            let off = idx as usize * 4;
+            let da = dst[off + 3] as u32;
+            if da == 255 {
+                let a = ca as u32;
+                let inv = 255 - a;
+                dst[off] = ((sr * a + dst[off] as u32 * inv + 127) / 255) as u8;
+                dst[off + 1] = ((sg * a + dst[off + 1] as u32 * inv + 127) / 255) as u8;
+                dst[off + 2] = ((sb * a + dst[off + 2] as u32 * inv + 127) / 255) as u8;
+                dst[off + 3] = 255;
+            } else if da == 0 {
+                dst[off] = rgba[0];
+                dst[off + 1] = rgba[1];
+                dst[off + 2] = rgba[2];
+                dst[off + 3] = ca;
+            } else {
+                let a = ca as u32;
+                let dw = (da * (255 - a) + 127) / 255;
+                let out_a = (a + dw).max(1);
+                let half = out_a / 2;
+                dst[off] = ((sr * a + dst[off] as u32 * dw + half) / out_a).min(255) as u8;
+                dst[off + 1] = ((sg * a + dst[off + 1] as u32 * dw + half) / out_a).min(255) as u8;
+                dst[off + 2] = ((sb * a + dst[off + 2] as u32 * dw + half) / out_a).min(255) as u8;
+                dst[off + 3] = out_a.min(255) as u8;
+            }
+        }
+        if dead > 2048 || (dead > 0 && self.partial_pixels.len() > 16384) {
+            let alpha = &self.alpha;
+            self.partial_pixels.retain(|&idx| {
+                let a = alpha[idx as usize];
+                a > 0 && a < 255
+            });
+        }
+    }
+
+    /// Flush a deferred opaque fill onto all remaining interior (`alpha == 255`) pixels.
+    pub fn flush_interior_fill(&self, pixmap: &mut Pixmap, rgba: [u8; 4]) {
+        if self.is_empty() {
+            return;
+        }
         let w = self.width as usize;
+        let use_rows = self.width <= u16::MAX as u32;
+        for y in self.by0..self.by1 {
+            let (rx0, rx1) = if use_rows {
+                (self.row_x0[y] as usize, self.row_x1[y] as usize)
+            } else {
+                (self.bx0, self.bx1)
+            };
+            if rx0 >= rx1 {
+                continue;
+            }
+            let row_off = y * w;
+            let arow = &self.alpha[row_off..row_off + w];
+            let drow = &mut pixmap.data[row_off * 4..(row_off + w) * 4];
+            for x in rx0..rx1 {
+                if arow[x] == 255 {
+                    let off = x * 4;
+                    drow[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+    }
+
+    fn recompute_bounds_and_partials(&mut self, rx0: usize, ry0: usize, rx1: usize, ry1: usize) {
+        let w = self.width as usize;
+        let w16 = self.width.min(u16::MAX as u32) as u16;
+        self.partial_pixels.clear();
         let mut min_x = rx1;
         let mut max_x = rx0;
         let mut min_y = ry1;
         let mut max_y = ry0;
-        for y in ry0..ry1 {
-            let row = &self.alpha[y * w + rx0..y * w + rx1];
+        for y in 0..self.height as usize {
+            if y < ry0 || y >= ry1 {
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+                continue;
+            }
+            let row_off = y * w;
+            let row = &self.alpha[row_off + rx0..row_off + rx1];
             if let Some(first) = row.iter().position(|&a| a > 0) {
                 let last = row.iter().rposition(|&a| a > 0).unwrap_or(first);
+                let fx = rx0 + first;
+                let lx = rx0 + last + 1;
+                self.row_x0[y] = fx.min(u16::MAX as usize) as u16;
+                self.row_x1[y] = lx.min(u16::MAX as usize) as u16;
+                for x in fx..lx {
+                    let a = self.alpha[row_off + x];
+                    if a > 0 && a < 255 {
+                        self.partial_pixels.push((row_off + x) as u32);
+                    }
+                }
                 if y < min_y {
                     min_y = y;
                 }
                 if y + 1 > max_y {
                     max_y = y + 1;
                 }
-                let fx = rx0 + first;
-                let lx = rx0 + last + 1;
                 if fx < min_x {
                     min_x = fx;
                 }
                 if lx > max_x {
                     max_x = lx;
                 }
+            } else {
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
             }
         }
         if min_x < max_x && min_y < max_y {
@@ -710,26 +842,69 @@ impl ClipMask {
         }
     }
 
+    fn clear_all_with_flush(&mut self, mut pending: Option<(&mut Pixmap, [u8; 4])>) {
+        let w = self.width as usize;
+        let w16 = self.width.min(u16::MAX as u32) as u16;
+        let use_rows = self.width <= u16::MAX as u32;
+        for y in self.by0..self.by1 {
+            let (rx0, rx1) = if use_rows {
+                (self.row_x0[y] as usize, self.row_x1[y] as usize)
+            } else {
+                (self.bx0, self.bx1)
+            };
+            if rx0 < rx1 {
+                let row_off = y * w;
+                if let Some((ref mut pix, rgba)) = pending {
+                    let arow = &self.alpha[row_off..row_off + w];
+                    let drow = &mut pix.data[row_off * 4..(row_off + w) * 4];
+                    for x in rx0..rx1 {
+                        if arow[x] == 255 {
+                            let off = x * 4;
+                            drow[off..off + 4].copy_from_slice(&rgba);
+                        }
+                    }
+                }
+                self.alpha[row_off + rx0..row_off + rx1].fill(0);
+            }
+            self.row_x0[y] = w16;
+            self.row_x1[y] = 0;
+        }
+        self.partial_pixels.clear();
+        self.bx0 = 0;
+        self.by0 = 0;
+        self.bx1 = 0;
+        self.by1 = 0;
+    }
+
     /// Intersect this mask in place with the filled coverage of `path`.
     pub fn intersect_path(&mut self, path: &Path, rule: FillRule) {
+        self.intersect_path_with_flush(path, rule, None);
+    }
+
+    /// Intersect this mask in place with the filled coverage of `path`.
+    /// When `pending` is `Some((pixmap, rgba))`, any pixel whose mask alpha drops from `255`
+    /// to `< 255` receives `rgba` on `pixmap` immediately, while interior pixels that remain
+    /// at `255` (where `path` coverage is `1.0`) are untouched in O(perimeter) time.
+    pub fn intersect_path_with_flush(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        mut pending: Option<(&mut Pixmap, [u8; 4])>,
+    ) {
         if self.is_empty() {
             return;
         }
         let w = self.width as usize;
         let h = self.height as usize;
+        let w16 = self.width.min(u16::MAX as u32) as u16;
+        let use_rows = self.width <= u16::MAX as u32;
         let old_x0 = self.bx0;
         let old_y0 = self.by0;
         let old_x1 = self.bx1;
         let old_y1 = self.by1;
 
         let Some(bounds) = path.bounds() else {
-            for y in old_y0..old_y1 {
-                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
-            }
-            self.bx0 = 0;
-            self.by0 = 0;
-            self.bx1 = 0;
-            self.by1 = 0;
+            self.clear_all_with_flush(pending);
             return;
         };
         let py_min = (bounds[1].floor() as isize).clamp(0, h as isize) as usize;
@@ -742,69 +917,71 @@ impl ClipMask {
         let ix0 = old_x0.max(px_min);
         let ix1 = old_x1.min(px_max);
 
-        // Zero only the previously active rows outside the new intersection bounds.
+        if iy0 >= iy1 || ix0 >= ix1 {
+            self.clear_all_with_flush(pending);
+            return;
+        }
+
+        let mut edges = build_edges_clipped(path, iy0 as f64, iy1 as f64);
+        if edges.is_empty() {
+            self.clear_all_with_flush(pending);
+            return;
+        }
+
+        // Zero previously active rows outside [iy0..iy1].
         for y in old_y0..iy0.min(old_y1) {
-            self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+            let (rx0, rx1) = if use_rows {
+                (self.row_x0[y] as usize, self.row_x1[y] as usize)
+            } else {
+                (old_x0, old_x1)
+            };
+            if rx0 < rx1 {
+                zero_clip_span(&mut self.alpha, y, w, rx0..rx1, &mut pending);
+            }
+            self.row_x0[y] = w16;
+            self.row_x1[y] = 0;
         }
         for y in iy1.max(old_y0)..old_y1 {
-            self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
-        }
-
-        if iy0 >= iy1 || ix0 >= ix1 {
-            for y in iy0..iy1 {
-                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+            let (rx0, rx1) = if use_rows {
+                (self.row_x0[y] as usize, self.row_x1[y] as usize)
+            } else {
+                (old_x0, old_x1)
+            };
+            if rx0 < rx1 {
+                zero_clip_span(&mut self.alpha, y, w, rx0..rx1, &mut pending);
             }
-            self.bx0 = 0;
-            self.by0 = 0;
-            self.bx1 = 0;
-            self.by1 = 0;
-            return;
+            self.row_x0[y] = w16;
+            self.row_x1[y] = 0;
         }
 
-        let edges = build_edges_clipped(path, iy0 as f64, iy1 as f64);
-        if edges.is_empty() {
-            for y in iy0..iy1 {
-                self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
-            }
-            self.bx0 = 0;
-            self.by0 = 0;
-            self.bx1 = 0;
-            self.by1 = 0;
-            return;
-        }
-
-        // Exact Jordan-curve fast path: if no edge of `path` intersects the active box
-        // [ix0..ix1] x [iy0..iy1], the entire box is either 100% inside (no-op) or 100% outside (empty).
-        let rx0 = ix0 as f64;
-        let ry0 = iy0 as f64;
-        let rx1 = ix1 as f64;
-        let ry1 = iy1 as f64;
+        // Exact Jordan-curve fast path: if no edge of `path` intersects [ix0..ix1] x [iy0..iy1],
+        // the entire box is either 100% inside (no-op inside [ix0..ix1]) or 100% outside (empty).
+        let rx0_f = ix0 as f64;
+        let ry0_f = iy0 as f64;
+        let rx1_f = ix1 as f64;
+        let ry1_f = iy1 as f64;
         let mut any_edge_in_box = false;
         for e in &edges {
             let x_at_y0 = e.x0;
             let x_at_y1 = e.x0 + (e.y1 - e.y0) * e.inv_slope;
-            let ex_min = x_at_y0.min(x_at_y1);
-            let ex_max = x_at_y0.max(x_at_y1);
-            if ex_max <= rx0 || ex_min >= rx1 {
+            if x_at_y0.max(x_at_y1) <= rx0_f || x_at_y0.min(x_at_y1) >= rx1_f {
                 continue;
             }
-            // Refine segment y-interval clipped to [ry0, ry1]
-            let cy0 = e.y0.max(ry0);
-            let cy1 = e.y1.min(ry1);
+            let cy0 = e.y0.max(ry0_f);
+            let cy1 = e.y1.min(ry1_f);
             if cy1 <= cy0 {
                 continue;
             }
             let cx0 = e.x0 + (cy0 - e.y0) * e.inv_slope;
             let cx1 = e.x0 + (cy1 - e.y0) * e.inv_slope;
-            if cx0.max(cx1) > rx0 && cx0.min(cx1) < rx1 {
+            if cx0.max(cx1) > rx0_f && cx0.min(cx1) < rx1_f {
                 any_edge_in_box = true;
                 break;
             }
         }
         if !any_edge_in_box {
-            // Test center point of [ix0..ix1] x [iy0..iy1] by ray-casting to +x.
-            let tx = 0.5 * (rx0 + rx1);
-            let ty = 0.5 * (ry0 + ry1);
+            let tx = 0.5 * (rx0_f + rx1_f);
+            let ty = 0.5 * (ry0_f + ry1_f);
             let mut winding = 0i32;
             let mut parity = 0i32;
             for e in &edges {
@@ -821,21 +998,77 @@ impl ClipMask {
                 FillRule::EvenOdd => (parity & 1) != 0,
             };
             if inside {
-                // Zero only the strips outside [ix0..ix1] if the box shrank horizontally.
-                if ix0 > old_x0 || ix1 < old_x1 {
+                if ix0 > old_x0 || ix1 < old_x1 || iy0 > old_y0 || iy1 < old_y1 {
+                    let mut nbx0 = ix1;
+                    let mut nbx1 = ix0;
+                    let mut nby0 = iy1;
+                    let mut nby1 = iy0;
                     for y in iy0..iy1 {
-                        self.alpha[y * w + old_x0..y * w + ix0].fill(0);
-                        self.alpha[y * w + ix1..y * w + old_x1].fill(0);
+                        let (rx0, rx1) = if use_rows {
+                            (self.row_x0[y] as usize, self.row_x1[y] as usize)
+                        } else {
+                            (old_x0, old_x1)
+                        };
+                        if rx0 >= rx1 {
+                            continue;
+                        }
+                        let zl = rx0..ix0.min(rx1);
+                        if zl.start < zl.end {
+                            zero_clip_span(&mut self.alpha, y, w, zl, &mut pending);
+                        }
+                        let zr = ix1.max(rx0)..rx1;
+                        if zr.start < zr.end {
+                            zero_clip_span(&mut self.alpha, y, w, zr, &mut pending);
+                        }
+                        let mut nl = rx0.max(ix0);
+                        let mut nr = rx1.min(ix1);
+                        let row_off = y * w;
+                        while nl < nr && self.alpha[row_off + nl] == 0 {
+                            nl += 1;
+                        }
+                        while nr > nl && self.alpha[row_off + nr - 1] == 0 {
+                            nr -= 1;
+                        }
+                        if nl < nr {
+                            self.row_x0[y] = nl.min(u16::MAX as usize) as u16;
+                            self.row_x1[y] = nr.min(u16::MAX as usize) as u16;
+                            nbx0 = nbx0.min(nl);
+                            nbx1 = nbx1.max(nr);
+                            nby0 = nby0.min(y);
+                            nby1 = nby1.max(y + 1);
+                        } else {
+                            self.row_x0[y] = w16;
+                            self.row_x1[y] = 0;
+                        }
                     }
-                    self.recompute_bounds(ix0, iy0, ix1, iy1);
-                } else if iy0 > old_y0 || iy1 < old_y1 {
-                    self.recompute_bounds(ix0, iy0, ix1, iy1);
+                    if nbx0 < nbx1 && nby0 < nby1 {
+                        self.bx0 = nbx0;
+                        self.by0 = nby0;
+                        self.bx1 = nbx1;
+                        self.by1 = nby1;
+                    } else {
+                        self.bx0 = 0;
+                        self.by0 = 0;
+                        self.bx1 = 0;
+                        self.by1 = 0;
+                        self.partial_pixels.clear();
+                    }
                 }
                 return;
             } else {
                 for y in iy0..iy1 {
-                    self.alpha[y * w + old_x0..y * w + old_x1].fill(0);
+                    let (rx0, rx1) = if use_rows {
+                        (self.row_x0[y] as usize, self.row_x1[y] as usize)
+                    } else {
+                        (old_x0, old_x1)
+                    };
+                    if rx0 < rx1 {
+                        zero_clip_span(&mut self.alpha, y, w, rx0..rx1, &mut pending);
+                    }
+                    self.row_x0[y] = w16;
+                    self.row_x1[y] = 0;
                 }
+                self.partial_pixels.clear();
                 self.bx0 = 0;
                 self.by0 = 0;
                 self.bx1 = 0;
@@ -844,43 +1077,215 @@ impl ClipMask {
             }
         }
 
-        let slice = &mut self.alpha[iy0 * w..iy1 * w];
-        let parallel = (iy1 - iy0) >= 64 && edges.len() >= 128;
-        if parallel {
-            slice.par_chunks_mut(w).enumerate().for_each(|(dy, row)| {
-                let y = iy0 + dy;
-                row[old_x0..ix0].fill(0);
-                row[ix1..old_x1].fill(0);
-                let mut cov = vec![0.0f32; ix1 - ix0];
-                let mut xings = Vec::with_capacity(32);
-                rasterize_row_coverage_buf(&edges, y, ix0, ix1, rule, &mut cov, &mut xings);
-                for (dx, &c) in cov.iter().enumerate() {
-                    let x = ix0 + dx;
-                    let prev = row[x];
-                    if prev > 0 {
-                        row[x] = (prev as f32 * c + 0.5).clamp(0.0, 255.0) as u8;
+        // Border-only active-edge scanline sweep: skips all interior pixels where coverage == 1.0
+        // (O(perimeter) pixel work per clip instead of O(area)).
+        edges.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
+        let mut active_edges: Vec<Edge> = Vec::with_capacity(edges.len().min(64));
+        let mut edge_cursor = 0usize;
+        let mut xings: Vec<(f64, i32)> = Vec::with_capacity(32);
+        let mut spans: Vec<(f64, f64)> = Vec::with_capacity(32);
+        let mut events: Vec<(f64, i8)> = Vec::with_capacity(64);
+
+        let mut new_bx0 = ix1;
+        let mut new_bx1 = ix0;
+        let mut new_by0 = iy1;
+        let mut new_by1 = iy0;
+
+        for y in iy0..iy1 {
+            let y_f = y as f64;
+            let y_next = (y + 1) as f64;
+            while edge_cursor < edges.len() && edges[edge_cursor].y0 < y_next {
+                if edges[edge_cursor].y1 > y_f {
+                    active_edges.push(edges[edge_cursor]);
+                }
+                edge_cursor += 1;
+            }
+            active_edges.retain(|e| e.y1 > y_f);
+
+            let (rx0, rx1) = if use_rows {
+                (self.row_x0[y] as usize, self.row_x1[y] as usize)
+            } else {
+                (old_x0, old_x1)
+            };
+            if rx0 >= rx1 {
+                continue;
+            }
+
+            let zl = rx0..ix0.min(rx1);
+            if zl.start < zl.end {
+                zero_clip_span(&mut self.alpha, y, w, zl, &mut pending);
+            }
+            let zr = ix1.max(rx0)..rx1;
+            if zr.start < zr.end {
+                zero_clip_span(&mut self.alpha, y, w, zr, &mut pending);
+            }
+
+            let ax0 = rx0.max(ix0);
+            let ax1 = rx1.min(ix1);
+            if ax0 >= ax1 || active_edges.is_empty() {
+                if ax0 < ax1 {
+                    zero_clip_span(&mut self.alpha, y, w, ax0..ax1, &mut pending);
+                }
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+                continue;
+            }
+
+            let ax0_f = ax0 as f64;
+            let ax1_f = ax1 as f64;
+            spans.clear();
+            for sy in 0..4 {
+                let fy = y_f + (sy as f64 + 0.5) * 0.25;
+                xings.clear();
+                for e in &active_edges {
+                    if fy >= e.y0 && fy < e.y1 {
+                        let x = e.x0 + (fy - e.y0) * e.inv_slope;
+                        xings.push((x, e.dir));
                     }
                 }
-            });
-        } else {
-            let mut cov = vec![0.0f32; ix1 - ix0];
-            let mut xings = Vec::with_capacity(32);
-            for (dy, row) in slice.chunks_mut(w).enumerate() {
-                let y = iy0 + dy;
-                row[old_x0..ix0].fill(0);
-                row[ix1..old_x1].fill(0);
-                cov.fill(0.0);
-                rasterize_row_coverage_buf(&edges, y, ix0, ix1, rule, &mut cov, &mut xings);
-                for (dx, &c) in cov.iter().enumerate() {
-                    let x = ix0 + dx;
-                    let prev = row[x];
-                    if prev > 0 {
-                        row[x] = (prev as f32 * c + 0.5).clamp(0.0, 255.0) as u8;
+                if xings.is_empty() {
+                    continue;
+                }
+                xings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut winding = 0i32;
+                let mut parity = 0i32;
+                for i in 0..xings.len() {
+                    let x_start = xings[i].0;
+                    winding += xings[i].1;
+                    parity ^= 1;
+                    let inside_after = match rule {
+                        FillRule::NonZero => winding != 0,
+                        FillRule::EvenOdd => (parity & 1) != 0,
+                    };
+                    if inside_after && i + 1 < xings.len() {
+                        let x_end = xings[i + 1].0;
+                        if x_end > x_start && x_end > ax0_f && x_start < ax1_f {
+                            let s = x_start.max(ax0_f);
+                            let e = x_end.min(ax1_f);
+                            if e > s {
+                                spans.push((s, e));
+                            }
+                        }
                     }
                 }
             }
+
+            if spans.is_empty() {
+                zero_clip_span(&mut self.alpha, y, w, ax0..ax1, &mut pending);
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+                continue;
+            }
+
+            events.clear();
+            for &(s, e) in &spans {
+                events.push((s, 1));
+                events.push((e, -1));
+            }
+            events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut prev_x = ax0_f;
+            let mut active_sub = 0i32;
+            let mut cur_px = ax0;
+            let mut ei = 0usize;
+            while ei < events.len() {
+                let x = events[ei].0;
+                if x > prev_x {
+                    if active_sub == 0 {
+                        let z_start = cur_px.max(prev_x.ceil() as usize).min(ax1);
+                        let z_end = (x.floor() as usize).min(ax1);
+                        if z_start < z_end {
+                            if cur_px < z_start {
+                                apply_clip_border(
+                                    &mut self.alpha,
+                                    y,
+                                    w,
+                                    cur_px..z_start,
+                                    &spans,
+                                    &mut pending,
+                                    &mut self.partial_pixels,
+                                );
+                            }
+                            zero_clip_span(&mut self.alpha, y, w, z_start..z_end, &mut pending);
+                            cur_px = z_end;
+                        }
+                    } else if active_sub >= 4 {
+                        let full_start = cur_px.max(prev_x.ceil() as usize).min(ax1);
+                        let full_end = (x.floor() as usize).min(ax1);
+                        if full_start < full_end {
+                            if cur_px < full_start {
+                                apply_clip_border(
+                                    &mut self.alpha,
+                                    y,
+                                    w,
+                                    cur_px..full_start,
+                                    &spans,
+                                    &mut pending,
+                                    &mut self.partial_pixels,
+                                );
+                            }
+                            // Interior pixels [full_start..full_end) have exact coverage 1.0: skip!
+                            cur_px = full_end;
+                        }
+                    }
+                }
+                while ei < events.len() && events[ei].0 == x {
+                    active_sub += events[ei].1 as i32;
+                    ei += 1;
+                }
+                prev_x = x;
+            }
+            let z_start = cur_px.max(prev_x.ceil() as usize).min(ax1);
+            if cur_px < z_start {
+                apply_clip_border(
+                    &mut self.alpha,
+                    y,
+                    w,
+                    cur_px..z_start,
+                    &spans,
+                    &mut pending,
+                    &mut self.partial_pixels,
+                );
+            }
+            if z_start < ax1 {
+                zero_clip_span(&mut self.alpha, y, w, z_start..ax1, &mut pending);
+            }
+
+            // Tighten row bounds from the new span extremes.
+            let mut nl = (events[0].0.floor() as usize).clamp(ax0, ax1);
+            let mut nr = (events[events.len() - 1].0.ceil() as usize).clamp(nl, ax1);
+            let row_off = y * w;
+            while nl < nr && self.alpha[row_off + nl] == 0 {
+                nl += 1;
+            }
+            while nr > nl && self.alpha[row_off + nr - 1] == 0 {
+                nr -= 1;
+            }
+            if nl < nr {
+                self.row_x0[y] = nl.min(u16::MAX as usize) as u16;
+                self.row_x1[y] = nr.min(u16::MAX as usize) as u16;
+                new_bx0 = new_bx0.min(nl);
+                new_bx1 = new_bx1.max(nr);
+                new_by0 = new_by0.min(y);
+                new_by1 = new_by1.max(y + 1);
+            } else {
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+            }
         }
-        self.recompute_bounds(ix0, iy0, ix1, iy1);
+
+        if new_bx0 < new_bx1 && new_by0 < new_by1 {
+            self.bx0 = new_bx0;
+            self.by0 = new_by0;
+            self.bx1 = new_bx1;
+            self.by1 = new_by1;
+        } else {
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            self.partial_pixels.clear();
+        }
     }
 
     pub fn intersect_mask(&mut self, other: &[u8]) {
@@ -900,7 +1305,7 @@ impl ClipMask {
                 }
             }
         }
-        self.recompute_bounds(self.bx0, self.by0, self.bx1, self.by1);
+        self.recompute_bounds_and_partials(self.bx0, self.by0, self.bx1, self.by1);
     }
 
     /// Tight bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of pixels with `alpha > 0`.
@@ -919,6 +1324,73 @@ impl ClipMask {
     }
 }
 
+#[inline]
+fn zero_clip_span(
+    alpha: &mut [u8],
+    y: usize,
+    w: usize,
+    range: std::ops::Range<usize>,
+    pending: &mut Option<(&mut Pixmap, [u8; 4])>,
+) {
+    let row_off = y * w;
+    if let Some((ref mut pix, ref rgba)) = pending {
+        let drow = &mut pix.data[row_off * 4..(row_off + w) * 4];
+        for x in range.clone() {
+            if alpha[row_off + x] == 255 {
+                let off = x * 4;
+                drow[off..off + 4].copy_from_slice(rgba);
+            }
+        }
+    }
+    alpha[row_off + range.start..row_off + range.end].fill(0);
+}
+
+#[inline]
+fn apply_clip_border(
+    alpha: &mut [u8],
+    y: usize,
+    w: usize,
+    range: std::ops::Range<usize>,
+    spans: &[(f64, f64)],
+    pending: &mut Option<(&mut Pixmap, [u8; 4])>,
+    partial_pixels: &mut Vec<u32>,
+) {
+    let row_off = y * w;
+    for x in range {
+        let prev = alpha[row_off + x];
+        if prev == 0 {
+            continue;
+        }
+        let px0 = x as f64;
+        let px1 = (x + 1) as f64;
+        let mut cov = 0.0f64;
+        for &(s, e) in spans {
+            let ol = e.min(px1) - s.max(px0);
+            if ol > 0.0 {
+                cov += ol * 0.25;
+            }
+        }
+        if cov >= 1.0 - 1e-6 {
+            continue;
+        }
+        let cov_u8 = (cov.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let new_a = prev.min(cov_u8);
+        if new_a == prev {
+            continue;
+        }
+        if prev == 255 {
+            if let Some((ref mut pix, ref rgba)) = pending {
+                let off = (row_off + x) * 4;
+                pix.data[off..off + 4].copy_from_slice(rgba);
+            }
+            if new_a > 0 && new_a < 255 {
+                partial_pixels.push((row_off + x) as u32);
+            }
+        }
+        alpha[row_off + x] = new_a;
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     x0: f64,
@@ -928,7 +1400,7 @@ struct Edge {
     inv_slope: f64,
 }
 
-fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
     if path.subpaths.len() != 1 {
         return false;
     }

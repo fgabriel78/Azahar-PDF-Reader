@@ -26,7 +26,7 @@ impl Default for Limits {
             max_gstate_depth: 256,
             max_stream_decode_bytes: 512 * 1024 * 1024, // 512 MiB
             max_image_pixels: 256_000_000,
-            max_ps_ops: 200_000,
+            max_ps_ops: 5_000_000,
             max_ps_stack: 1024,
             max_objects: 5_000_000,
             max_pages: 2_000_000,
@@ -34,7 +34,7 @@ impl Default for Limits {
             max_string_len: 64 * 1024 * 1024,
             max_dash_segments: 50_000,
             max_path_points: 5_000_000,
-            max_content_ops: 2_500_000,
+            max_content_ops: 10_000_000,
             max_xref_chain: 1024,
         }
     }

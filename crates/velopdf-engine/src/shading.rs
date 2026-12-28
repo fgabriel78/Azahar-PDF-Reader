@@ -106,6 +106,95 @@ impl Shading {
             _ => None,
         };
 
+        // Fast batched path for ShadingType 1 (FunctionBased) shadings: evaluates 64 pixels at a time
+        // per row in parallel (enables SIMD vectorization for Type 4 loops and integer recurrences,
+        // and zero-alloc VM reuse for branching Type 4 programs).
+        if let Shading::FunctionBased {
+            domain,
+            color_space,
+            function,
+            ..
+        } = self
+        {
+            if let Some(inv_m) = inv_func_mat {
+                let row_cap = (rx1 - rx0).max(1);
+                pixmap.data[ry0 * w * 4..ry1 * w * 4]
+                    .par_chunks_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(dy, row)| {
+                        let y = ry0 + dy;
+                        let py = y as f64 + 0.5;
+                        let row_off = y * w;
+                        let mut bx = Vec::with_capacity(row_cap);
+                        let mut bca = Vec::with_capacity(row_cap);
+                        let mut bu = Vec::with_capacity(row_cap);
+                        let mut bv = Vec::with_capacity(row_cap);
+
+                        for x in rx0..rx1 {
+                            let ca = clip_slice
+                                .map(|cs| cs[row_off + x] as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            if ca <= 0.0005 {
+                                continue;
+                            }
+                            let px = x as f64 + 0.5;
+                            let (ux, uy) = mat_transform_point(inv_ctm, px, py);
+                            let in_bbox = bbox
+                                .map(|bb| ux >= bb[0] && ux <= bb[2] && uy >= bb[1] && uy <= bb[3])
+                                .unwrap_or(true);
+                            let (fx, fy) = mat_transform_point(inv_m, ux, uy);
+                            let in_dom = in_bbox
+                                && fx >= domain[0]
+                                && fx <= domain[1]
+                                && fy >= domain[2]
+                                && fy <= domain[3];
+                            if in_dom {
+                                bx.push(x);
+                                bca.push(ca);
+                                bu.push(fx);
+                                bv.push(fy);
+                            } else if let Some(rgb) = background {
+                                let off = x * 4;
+                                let bd = [
+                                    row[off] as f32 / 255.0,
+                                    row[off + 1] as f32 / 255.0,
+                                    row[off + 2] as f32 / 255.0,
+                                    row[off + 3] as f32 / 255.0,
+                                ];
+                                let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                                row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        if !bx.is_empty() {
+                            let mut bout = vec![[0.0f64; 4]; bx.len()];
+                            if let Ok(n_out) =
+                                function.eval_batch_2d(&bu, &bv, &mut bout, limits)
+                            {
+                                for k in 0..bx.len() {
+                                    let rgb = color_space.to_rgb(&bout[k][..n_out]);
+                                    let off = bx[k] * 4;
+                                    let bd = [
+                                        row[off] as f32 / 255.0,
+                                        row[off + 1] as f32 / 255.0,
+                                        row[off + 2] as f32 / 255.0,
+                                        row[off + 3] as f32 / 255.0,
+                                    ];
+                                    let out = blend_pixel(bd, rgb, alpha * bca[k], mode);
+                                    row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    });
+                return;
+            }
+        }
+
         pixmap.data[ry0 * w * 4..ry1 * w * 4]
             .par_chunks_mut(w * 4)
             .enumerate()

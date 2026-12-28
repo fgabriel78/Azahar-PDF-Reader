@@ -134,6 +134,7 @@ pub fn render_page_internal(
             gstate_stack: Vec::new(),
             current_path: Path::new(),
             pending_clip: None,
+            pending_clip_fill: None,
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache: &mut font_cache,
@@ -144,6 +145,7 @@ pub fn render_page_internal(
             smask_img_cache: &mut smask_img_cache,
             limits: &doc.limits,
             op_count: 0,
+            form_op_count: 0,
             form_calls: 0,
             smask_calls: 0,
             glyph_draws: 0,
@@ -387,6 +389,7 @@ fn render_annotations(
                         gstate_stack: Vec::new(),
                         current_path: Path::new(),
                         pending_clip: None,
+            pending_clip_fill: None,
                         text_matrix: IDENTITY_MAT,
                         text_line_matrix: IDENTITY_MAT,
                         font_cache,
@@ -397,6 +400,7 @@ fn render_annotations(
                         smask_img_cache,
                         limits: &doc.limits,
                         op_count: 0,
+                        form_op_count: 0,
                         form_calls: 0,
                         smask_calls: 0,
                         glyph_draws: 0,
@@ -442,6 +446,7 @@ fn render_annotations(
             gstate_stack: Vec::new(),
             current_path: Path::new(),
             pending_clip: None,
+            pending_clip_fill: None,
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache,
@@ -452,6 +457,7 @@ fn render_annotations(
             smask_img_cache,
             limits: &doc.limits,
             op_count: 0,
+            form_op_count: 0,
             form_calls: 0,
             smask_calls: 0,
             glyph_draws: 0,
@@ -482,6 +488,7 @@ struct Interpreter<'a> {
     gstate_stack: Vec<GraphicsState>,
     current_path: Path,
     pending_clip: Option<FillRule>,
+    pending_clip_fill: Option<[u8; 4]>,
     text_matrix: [f64; 6],
     text_line_matrix: [f64; 6],
     font_cache: &'a mut HashMap<ObjRef, Arc<LoadedFont>>,
@@ -492,6 +499,7 @@ struct Interpreter<'a> {
     smask_img_cache: &'a mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
     limits: &'a Limits,
     op_count: usize,
+    form_op_count: usize,
     form_calls: usize,
     smask_calls: usize,
     glyph_draws: usize,
@@ -544,10 +552,19 @@ impl<'a> Interpreter<'a> {
             match tok {
                 Token::Keyword(op) => {
                     self.op_count += 1;
+                    if self.depth > 0 {
+                        self.form_op_count += 1;
+                        if self.form_op_count > 2_000_000 {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded("form content stream operator count"));
+                        }
+                    }
                     if self.op_count > self.limits.max_content_ops {
+                        self.flush_pending_clip_fill();
                         return Err(PdfError::LimitExceeded("content stream operator count"));
                     }
                     if op == "BI" {
+                        self.flush_pending_clip_fill();
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
                         continue;
@@ -565,7 +582,17 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        self.flush_pending_clip_fill();
         Ok(())
+    }
+
+    #[inline]
+    fn flush_pending_clip_fill(&mut self) {
+        if let Some(rgba) = self.pending_clip_fill.take() {
+            if let Some(ref clip) = self.gstate.clip {
+                clip.flush_interior_fill(self.pixmap, rgba);
+            }
+        }
     }
 
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
@@ -609,12 +636,14 @@ impl<'a> Interpreter<'a> {
 
             // Graphics state
             "q" => {
+                self.flush_pending_clip_fill();
                 if self.gstate_stack.len() >= self.limits.max_gstate_depth {
                     return Err(PdfError::LimitExceeded("graphics state stack depth"));
                 }
                 self.gstate_stack.push(self.gstate.clone());
             }
             "Q" => {
+                self.flush_pending_clip_fill();
                 if let Some(prev) = self.gstate_stack.pop() {
                     self.gstate = prev;
                 }
@@ -893,6 +922,7 @@ impl<'a> Interpreter<'a> {
 
             // Text state & positioning
             "BT" => {
+                self.flush_pending_clip_fill();
                 self.text_matrix = IDENTITY_MAT;
                 self.text_line_matrix = IDENTITY_MAT;
                 self.text_clip_path.clear();
@@ -1037,6 +1067,7 @@ impl<'a> Interpreter<'a> {
 
             // Shading
             "sh" => {
+                self.flush_pending_clip_fill();
                 if !self.is_hidden() {
                     if let Some(name) = args.last().and_then(|o| o.as_name()) {
                         self.draw_shading(name, resources);
@@ -1046,6 +1077,7 @@ impl<'a> Interpreter<'a> {
 
             // XObjects (Form / Image)
             "Do" => {
+                self.flush_pending_clip_fill();
                 if let Some(name) = args.last().and_then(|o| o.as_name()) {
                     self.draw_xobject(name, resources)?;
                 }
@@ -1084,6 +1116,51 @@ impl<'a> Interpreter<'a> {
                 do_fill && (self.gstate.fill_pattern.is_some() || !self.gstate.fill_cs.is_none());
             let do_stroke = do_stroke
                 && (self.gstate.stroke_pattern.is_some() || !self.gstate.stroke_cs.is_none());
+
+            // Deferred opaque full-clip fill fast path: when an opaque solid rectangle covers
+            // the entire active ClipMask bounding box, paint only the anti-aliased border pixels
+            // (`0 < alpha < 255`) immediately and defer the interior (`alpha == 255`) fill until
+            // pixels leave the clip or another draw/gstate op requires flushing (`cebolla`).
+            if do_fill
+                && !do_stroke
+                && self.pending_clip.is_none()
+                && self.gstate.fill_pattern.is_none()
+                && self.gstate.smask.is_none()
+                && !self.knockout
+                && self.gstate.blend_mode == BlendMode::Normal
+                && self.gstate.fill_alpha >= 0.999
+            {
+                if let Some(ref mut clip_arc) = self.gstate.clip {
+                    if clip_arc.is_empty() {
+                        self.pending_clip_fill = None;
+                        self.current_path.clear();
+                        return Ok(());
+                    }
+                    if crate::raster::path_covers_rect(
+                        &dev_path,
+                        clip_arc.bx0 as f64,
+                        clip_arc.by0 as f64,
+                        clip_arc.bx1 as f64,
+                        clip_arc.by1 as f64,
+                    ) {
+                        let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+                        let rgba = [
+                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            255u8,
+                        ];
+                        Arc::make_mut(clip_arc).paint_partial_pixels(self.pixmap, rgba);
+                        self.pending_clip_fill = Some(rgba);
+                        self.current_path.clear();
+                        return Ok(());
+                    }
+                }
+            }
+
+            if do_fill || do_stroke {
+                self.flush_pending_clip_fill();
+            }
             let eff_clip = self.effective_clip();
             // Fill + stroke (`B`/`B*`/`b`/`b*`) with alpha < 1 or non-Normal blend mode is
             // rendered as a single knockout object per ISO 32000 §11.7.4.4 (`relleno_trazo`).
@@ -1205,7 +1282,15 @@ impl<'a> Interpreter<'a> {
 
     fn apply_clip_path(&mut self, dev_path: &Path, rule: FillRule) {
         if let Some(ref mut mask) = self.gstate.clip {
-            Arc::make_mut(mask).intersect_path(dev_path, rule);
+            if let Some(rgba) = self.pending_clip_fill {
+                let m = Arc::make_mut(mask);
+                m.intersect_path_with_flush(dev_path, rule, Some((self.pixmap, rgba)));
+                if m.is_empty() {
+                    self.pending_clip_fill = None;
+                }
+            } else {
+                Arc::make_mut(mask).intersect_path(dev_path, rule);
+            }
         } else if let Some(mut mask) = ClipMask::full(self.pixmap.width, self.pixmap.height) {
             mask.intersect_path(dev_path, rule);
             self.gstate.clip = Some(Arc::new(mask));
@@ -1401,6 +1486,7 @@ impl<'a> Interpreter<'a> {
             gstate_stack: Vec::new(),
             current_path: Path::new(),
             pending_clip: None,
+            pending_clip_fill: None,
             text_matrix: IDENTITY_MAT,
             text_line_matrix: IDENTITY_MAT,
             font_cache: self.font_cache,
@@ -1411,6 +1497,7 @@ impl<'a> Interpreter<'a> {
             smask_img_cache: self.smask_img_cache,
             limits: self.limits,
             op_count: self.op_count,
+            form_op_count: self.form_op_count,
             form_calls: self.form_calls,
             smask_calls: self.smask_calls,
             glyph_draws: self.glyph_draws,
@@ -1431,6 +1518,7 @@ impl<'a> Interpreter<'a> {
         };
         let _ = sub.execute_stream(&g_data, &g_res);
         self.op_count = sub.op_count;
+        self.form_op_count = sub.form_op_count;
         self.form_calls = sub.form_calls;
         self.smask_calls = sub.smask_calls;
         self.glyph_draws = sub.glyph_draws;
@@ -1680,6 +1768,7 @@ impl<'a> Interpreter<'a> {
                                         gstate_stack: Vec::new(),
                                         current_path: Path::new(),
                                         pending_clip: None,
+            pending_clip_fill: None,
                                         text_matrix: IDENTITY_MAT,
                                         text_line_matrix: IDENTITY_MAT,
                                         font_cache: self.font_cache,
@@ -1690,6 +1779,7 @@ impl<'a> Interpreter<'a> {
                                         smask_img_cache: self.smask_img_cache,
                                         limits: self.limits,
                                         op_count: self.op_count,
+                                        form_op_count: self.form_op_count,
                                         form_calls: self.form_calls,
                                         smask_calls: self.smask_calls,
                                         glyph_draws: self.glyph_draws,
@@ -1710,6 +1800,7 @@ impl<'a> Interpreter<'a> {
                                     };
                                     let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                     self.op_count = sub.op_count;
+                                    self.form_op_count = sub.form_op_count;
                                     self.form_calls = sub.form_calls;
                                     self.smask_calls = sub.smask_calls;
                                     self.glyph_draws = sub.glyph_draws;
@@ -1816,6 +1907,7 @@ impl<'a> Interpreter<'a> {
                                         gstate_stack: Vec::new(),
                                         current_path: Path::new(),
                                         pending_clip: None,
+            pending_clip_fill: None,
                                         text_matrix: IDENTITY_MAT,
                                         text_line_matrix: IDENTITY_MAT,
                                         font_cache: self.font_cache,
@@ -1826,6 +1918,7 @@ impl<'a> Interpreter<'a> {
                                         smask_img_cache: self.smask_img_cache,
                                         limits: self.limits,
                                         op_count: self.op_count,
+                                        form_op_count: self.form_op_count,
                                         form_calls: self.form_calls,
                                         smask_calls: self.smask_calls,
                                         glyph_draws: self.glyph_draws,
@@ -1846,6 +1939,7 @@ impl<'a> Interpreter<'a> {
                                     };
                                     let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                     self.op_count = sub.op_count;
+                                    self.form_op_count = sub.form_op_count;
                                     self.form_calls = sub.form_calls;
                                     self.smask_calls = sub.smask_calls;
                                     self.glyph_draws = sub.glyph_draws;
@@ -2943,6 +3037,7 @@ impl<'a> Interpreter<'a> {
                                     gstate_stack: Vec::new(),
                                     current_path: Path::new(),
                                     pending_clip: None,
+            pending_clip_fill: None,
                                     text_matrix: IDENTITY_MAT,
                                     text_line_matrix: IDENTITY_MAT,
                                     font_cache: self.font_cache,
@@ -2953,6 +3048,7 @@ impl<'a> Interpreter<'a> {
                                     smask_img_cache: self.smask_img_cache,
                                     limits: self.limits,
                                     op_count: self.op_count,
+                                    form_op_count: self.form_op_count,
                                     form_calls: self.form_calls,
                                     smask_calls: self.smask_calls,
                                     glyph_draws: self.glyph_draws,
@@ -2974,6 +3070,7 @@ impl<'a> Interpreter<'a> {
                                 let _ = sub.execute_stream(&data, &font_res);
                                 proc_wx = sub.type3_wx;
                                 self.op_count = sub.op_count;
+                                self.form_op_count = sub.form_op_count;
                                 self.form_calls = sub.form_calls;
                                 self.smask_calls = sub.smask_calls;
                                 self.glyph_draws = sub.glyph_draws;
@@ -3410,6 +3507,7 @@ impl<'a> Interpreter<'a> {
                         gstate_stack: Vec::new(),
                         current_path: Path::new(),
                         pending_clip: None,
+            pending_clip_fill: None,
                         text_matrix: IDENTITY_MAT,
                         text_line_matrix: IDENTITY_MAT,
                         font_cache: self.font_cache,
@@ -3420,6 +3518,7 @@ impl<'a> Interpreter<'a> {
                         smask_img_cache: self.smask_img_cache,
                         limits: self.limits,
                         op_count: self.op_count,
+                        form_op_count: self.form_op_count,
                         form_calls: self.form_calls,
                         smask_calls: self.smask_calls,
                         glyph_draws: self.glyph_draws,
@@ -3440,6 +3539,7 @@ impl<'a> Interpreter<'a> {
                     };
                     let _ = group_interp.execute_stream(&data, form_res);
                     self.op_count = group_interp.op_count;
+                    self.form_op_count = group_interp.form_op_count;
                     self.form_calls = group_interp.form_calls;
                     self.smask_calls = group_interp.smask_calls;
                     self.glyph_draws = group_interp.glyph_draws;
