@@ -13,7 +13,7 @@ velopdf-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 Emite una línea JSON por paso con `flush()` inmediato a `stdout`:
 
 ```json
-{"paso":"motor","nombre":"VeloPDF","version":"0.1.0"}
+{"paso":"motor","nombre":"VeloPDF","version":"0.2.0"}
 {"paso":"abrir","s":0.002140,"paginas":1}
 {"paso":"pagina","n":1,"s":0.008420,"pt":[612.000,792.000],"px":[773,1000]}
 ```
@@ -29,7 +29,7 @@ cargo build --release -p velopdf-arena
 En `medir/arena.py` puedes añadir el paso de compilación instalando desde tu etiqueta/commit fijado:
 
 ```sh
-cargo install --git https://github.com/<tu-usuario>/velopdf --tag v0.1.0 --bin velopdf-arena --locked
+cargo install --git https://github.com/<tu-usuario>/velopdf --tag v0.2.0 --bin velopdf-arena --locked
 ```
 
 ## Probar localmente contra la suite de PDF-Arena
