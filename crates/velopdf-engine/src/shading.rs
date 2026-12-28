@@ -45,6 +45,20 @@ pub enum Shading {
         bbox: Option<[f64; 4]>,
         background: Option<[f32; 3]>,
     },
+    /// Streaming Type 5 lattice-form Gouraud mesh: renders arbitrarily large grids (e.g.
+    /// 3000×3000 = 18M triangles) row-by-row in O(row) RAM with exact painter's order and
+    /// single-pass group compositing (ISO 32000 §8.7.4.5.6).
+    LatticeMesh {
+        data: Vec<u8>,
+        bp_coord: usize,
+        bp_comp: usize,
+        verts_per_row: usize,
+        decode: Vec<(f64, f64)>,
+        color_space: ColorSpace,
+        function: Option<PdfFunction>,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
 }
 
 impl Shading {
@@ -53,7 +67,8 @@ impl Shading {
             Shading::FunctionBased { background, .. }
             | Shading::Axial { background, .. }
             | Shading::Radial { background, .. }
-            | Shading::Mesh { background, .. } => *background,
+            | Shading::Mesh { background, .. }
+            | Shading::LatticeMesh { background, .. } => *background,
         }
     }
 
@@ -78,6 +93,38 @@ impl Shading {
             render_mesh(pixmap, triangles, ctm, *bbox, alpha, mode, clip);
             return;
         }
+        if let Shading::LatticeMesh {
+            data,
+            bp_coord,
+            bp_comp,
+            verts_per_row,
+            decode,
+            color_space,
+            function,
+            bbox,
+            background,
+        } = self
+        {
+            if let Some(bg) = *background {
+                fill_background(pixmap, bg, alpha, mode, clip);
+            }
+            render_lattice_mesh(
+                pixmap,
+                data,
+                *bp_coord,
+                *bp_comp,
+                *verts_per_row,
+                decode,
+                color_space,
+                function.as_ref(),
+                ctm,
+                *bbox,
+                alpha,
+                mode,
+                clip,
+            );
+            return;
+        }
 
         let Some(inv_ctm) = mat_invert(ctm) else {
             return;
@@ -98,7 +145,7 @@ impl Shading {
             Shading::FunctionBased { bbox, background, .. }
             | Shading::Axial { bbox, background, .. }
             | Shading::Radial { bbox, background, .. } => (*bbox, *background),
-            Shading::Mesh { .. } => unreachable!(),
+            Shading::Mesh { .. } | Shading::LatticeMesh { .. } => unreachable!(),
         };
 
         let inv_func_mat = match self {
@@ -357,7 +404,7 @@ impl Shading {
                 let out = function.eval_with_limits(&[u], limits).ok()?;
                 Some(color_space.to_rgb(&out))
             }
-            Shading::Mesh { .. } => None,
+            Shading::Mesh { .. } | Shading::LatticeMesh { .. } => None,
         }
     }
 }
@@ -394,6 +441,209 @@ fn fill_background(
             row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     });
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_gouraud_tri_opaque(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+    bb: Option<[f64; 4]>,
+    inv_ctm: Option<[f64; 6]>,
+) {
+    let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+
+    let min_x = p0.0.min(p1.0).min(p2.0);
+    let max_x = p0.0.max(p1.0).max(p2.0);
+    let min_y = p0.1.min(p1.1).min(p2.1);
+    let max_y = p0.1.max(p1.1).max(p2.1);
+    if max_x <= 0.0 || min_x >= w as f64 || max_y <= 0.0 || min_y >= h as f64 {
+        return;
+    }
+    let x0 = (min_x.floor() as isize).clamp(0, w as isize) as usize;
+    let x1 = (max_x.ceil() as isize).clamp(0, w as isize) as usize;
+    let y0 = (min_y.floor() as isize).clamp(0, h as isize) as usize;
+    let y1 = (max_y.ceil() as isize).clamp(0, h as isize) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    for y in y0..y1 {
+        let py = y as f64 + 0.5;
+        let row_off = y * w;
+        for x in x0..x1 {
+            let px = x as f64 + 0.5;
+            let w0 = ((p1.0 - px) * (p2.1 - py) - (p2.0 - px) * (p1.1 - py)) * inv_area;
+            let w1 = ((p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py)) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                continue;
+            }
+            if let (Some(bb), Some(inv)) = (bb, inv_ctm) {
+                let (ux, uy) = mat_transform_point(inv, px, py);
+                if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                    continue;
+                }
+            }
+            let r = ((w0 as f32 * c0[0] + w1 as f32 * c1[0] + w2 as f32 * c2[0]) * 255.0 + 0.5)
+                .clamp(0.0, 255.0) as u8;
+            let g = ((w0 as f32 * c0[1] + w1 as f32 * c1[1] + w2 as f32 * c2[1]) * 255.0 + 0.5)
+                .clamp(0.0, 255.0) as u8;
+            let b = ((w0 as f32 * c0[2] + w1 as f32 * c1[2] + w2 as f32 * c2[2]) * 255.0 + 0.5)
+                .clamp(0.0, 255.0) as u8;
+            let off = (row_off + x) * 4;
+            buf[off] = r;
+            buf[off + 1] = g;
+            buf[off + 2] = b;
+            buf[off + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lattice_mesh(
+    pixmap: &mut Pixmap,
+    data: &[u8],
+    bp_coord: usize,
+    bp_comp: usize,
+    verts_per_row: usize,
+    decode: &[(f64, f64)],
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+    ctm: [f64; 6],
+    bbox: Option<[f64; 4]>,
+    alpha: f32,
+    mode: BlendMode,
+    clip: Option<&ClipMask>,
+) {
+    if bp_coord == 0
+        || verts_per_row < 2
+        || verts_per_row > 100_000
+        || bp_coord > 32
+        || bp_comp > 32
+    {
+        return;
+    }
+    let w = pixmap.width as usize;
+    let h = pixmap.height as usize;
+    let Some(mut mesh_pix) = Pixmap::new_transparent(pixmap.width, pixmap.height) else {
+        return;
+    };
+    let bb = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
+    let inv_ctm = if bb.is_some() {
+        match mat_invert(ctm) {
+            Some(inv) => Some(inv),
+            None => return,
+        }
+    } else {
+        None
+    };
+
+    let n_comp = if func.is_some() { 1 } else { cs.n_components() };
+    let (x0, x1) = decode.first().copied().unwrap_or((0.0, 1.0));
+    let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
+    const MAX_LATTICE_VERTS: usize = 20_000_000;
+
+    let mut prev_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
+    let mut cur_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
+    let mut total_verts = 0usize;
+
+    let fast_u16_rgb8 = bp_coord == 16
+        && bp_comp == 8
+        && matches!(cs, ColorSpace::DeviceRGB)
+        && func.is_none();
+
+    if fast_u16_rgb8 {
+        let sx = (x1 - x0) / 65535.0;
+        let sy = (y1 - y0) / 65535.0;
+        let (r0, r1) = decode.get(2).copied().unwrap_or((0.0, 1.0));
+        let (g0, g1) = decode.get(3).copied().unwrap_or((0.0, 1.0));
+        let (b0, b1) = decode.get(4).copied().unwrap_or((0.0, 1.0));
+        let sr = ((r1 - r0) / 255.0) as f32;
+        let sg = ((g1 - g0) / 255.0) as f32;
+        let sb = ((b1 - b0) / 255.0) as f32;
+        let r0f = r0 as f32;
+        let g0f = g0 as f32;
+        let b0f = b0 as f32;
+        let row_bytes = verts_per_row * 7;
+        let mut pos = 0usize;
+
+        while pos + row_bytes <= data.len() && total_verts < MAX_LATTICE_VERTS {
+            cur_row.clear();
+            let row_slice = &data[pos..pos + row_bytes];
+            for ch in row_slice.chunks_exact(7) {
+                let ux = x0 + u16::from_be_bytes([ch[0], ch[1]]) as f64 * sx;
+                let uy = y0 + u16::from_be_bytes([ch[2], ch[3]]) as f64 * sy;
+                let p = mat_transform_point(ctm, ux, uy);
+                let col = [
+                    r0f + ch[4] as f32 * sr,
+                    g0f + ch[5] as f32 * sg,
+                    b0f + ch[6] as f32 * sb,
+                ];
+                cur_row.push((p, col));
+            }
+            pos += row_bytes;
+            total_verts += verts_per_row;
+            if !prev_row.is_empty() {
+                for i in 0..verts_per_row - 1 {
+                    let (pa, ca) = prev_row[i];
+                    let (pb, cb) = prev_row[i + 1];
+                    let (pc, cc) = cur_row[i];
+                    let (pd, cd) = cur_row[i + 1];
+                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pa, pb, pc, ca, cb, cc, bb, inv_ctm);
+                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pb, pd, pc, cb, cd, cc, bb, inv_ctm);
+                }
+            }
+            std::mem::swap(&mut prev_row, &mut cur_row);
+        }
+    } else {
+        let mut r = MeshBitReader::new(data);
+        while total_verts < MAX_LATTICE_VERTS {
+            cur_row.clear();
+            let mut complete = true;
+            for _ in 0..verts_per_row {
+                let (Some(rx), Some(ry)) = (r.read_bits(bp_coord), r.read_bits(bp_coord)) else {
+                    complete = false;
+                    break;
+                };
+                let Some(c) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else {
+                    complete = false;
+                    break;
+                };
+                let ux = decode_val(rx, bp_coord, x0, x1);
+                let uy = decode_val(ry, bp_coord, y0, y1);
+                cur_row.push((mat_transform_point(ctm, ux, uy), c));
+            }
+            if !complete {
+                break;
+            }
+            total_verts += verts_per_row;
+            if !prev_row.is_empty() {
+                for i in 0..verts_per_row - 1 {
+                    let (pa, ca) = prev_row[i];
+                    let (pb, cb) = prev_row[i + 1];
+                    let (pc, cc) = cur_row[i];
+                    let (pd, cd) = cur_row[i + 1];
+                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pa, pb, pc, ca, cb, cc, bb, inv_ctm);
+                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pb, pd, pc, cb, cd, cc, bb, inv_ctm);
+                }
+            }
+            std::mem::swap(&mut prev_row, &mut cur_row);
+        }
+    }
+
+    pixmap.composite_over(&mesh_pix, alpha, mode, clip);
 }
 
 fn render_mesh(

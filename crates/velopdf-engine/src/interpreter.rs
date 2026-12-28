@@ -18,7 +18,7 @@ use crate::object::{
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
 use crate::raster::{ClipMask, Pixmap};
-use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type5_mesh, Shading};
+use crate::shading::{parse_patch_mesh, parse_type4_mesh, Shading};
 
 const MAX_FORM_CALLS: usize = 50_000;
 const MAX_FORM_DEPTH: usize = 16;
@@ -4149,16 +4149,26 @@ impl<'a> Interpreter<'a> {
                 })
                 .unwrap_or_default();
             let func = dict.get("Function").and_then(|o| self.load_function(o));
+            if stype == 5 {
+                let vpr = dict
+                    .get("VerticesPerRow")
+                    .and_then(|o| o.as_int())
+                    .unwrap_or(2) as usize;
+                return Some(Shading::LatticeMesh {
+                    data,
+                    bp_coord,
+                    bp_comp,
+                    verts_per_row: vpr,
+                    decode,
+                    color_space: cs,
+                    function: func,
+                    bbox,
+                    background,
+                });
+            }
             let max_tris = 100_000;
             let triangles = match stype {
                 4 => parse_type4_mesh(&data, bp_coord, bp_comp, bp_flag, &decode, &cs, func.as_ref(), max_tris),
-                5 => {
-                    let vpr = dict
-                        .get("VerticesPerRow")
-                        .and_then(|o| o.as_int())
-                        .unwrap_or(2) as usize;
-                    parse_type5_mesh(&data, bp_coord, bp_comp, vpr, &decode, &cs, func.as_ref(), max_tris)
-                }
                 6 => parse_patch_mesh(&data, false, bp_coord, bp_comp, bp_flag, &decode, &cs, func.as_ref(), max_tris),
                 7 => parse_patch_mesh(&data, true, bp_coord, bp_comp, bp_flag, &decode, &cs, func.as_ref(), max_tris),
                 _ => Vec::new(),
