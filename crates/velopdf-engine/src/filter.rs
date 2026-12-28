@@ -344,14 +344,38 @@ pub fn decode_flate(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result
     if out.len() > cap {
         return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
     }
-    if res.is_err() && out.is_empty() {
-        // Fallback: try raw deflate (some PDFs omit zlib header).
-        let mut raw_dec = flate2::read::DeflateDecoder::new(raw).take((cap as u64).saturating_add(1));
-        raw_dec
-            .read_to_end(&mut out)
-            .map_err(|e| PdfError::FilterError(format!("FlateDecode: {e}")))?;
-        if out.len() > cap {
-            return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
+    if res.is_err() {
+        // Fallback 1: if the stream has a valid zlib header but failed on a corrupt trailing
+        // Adler-32 checksum (or truncated buffer), decode the inner deflate payload directly
+        // so the final block is not discarded.
+        if raw.len() > 2
+            && (raw[0] & 0x0F) == 8
+            && ((u16::from(raw[0]) * 256 + u16::from(raw[1])) % 31) == 0
+        {
+            let hdr = if (raw[1] & 0x20) != 0 { 6 } else { 2 };
+            if hdr < raw.len() {
+                let mut alt = Vec::new();
+                let mut dec = flate2::read::DeflateDecoder::new(&raw[hdr..])
+                    .take((cap as u64).saturating_add(1));
+                let _ = dec.read_to_end(&mut alt);
+                if alt.len() > cap {
+                    return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
+                }
+                if alt.len() > out.len() {
+                    out = alt;
+                }
+            }
+        }
+        // Fallback 2: try raw deflate from byte 0 (some PDFs omit the zlib header).
+        if out.is_empty() {
+            let mut raw_dec =
+                flate2::read::DeflateDecoder::new(raw).take((cap as u64).saturating_add(1));
+            raw_dec
+                .read_to_end(&mut out)
+                .map_err(|e| PdfError::FilterError(format!("FlateDecode: {e}")))?;
+            if out.len() > cap {
+                return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
+            }
         }
     }
     apply_predictor(out, parms)

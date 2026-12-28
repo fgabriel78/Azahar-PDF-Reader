@@ -3244,6 +3244,8 @@ impl<'a> Interpreter<'a> {
 
         let saved = self.gstate.clone();
         let saved_stack_len = self.gstate_stack.len();
+        let saved_path = std::mem::take(&mut self.current_path);
+        let saved_pending_clip = self.pending_clip.take();
         let saved_initial_ctm = self.initial_ctm;
         let saved_scope = self.res_scope;
         let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope) = if let Some(r) = obj_ref {
@@ -3451,6 +3453,8 @@ impl<'a> Interpreter<'a> {
         }
         self.gstate = saved;
         self.gstate_stack.truncate(saved_stack_len);
+        self.current_path = saved_path;
+        self.pending_clip = saved_pending_clip;
         self.initial_ctm = saved_initial_ctm;
         self.res_scope = saved_scope;
         Ok(())
@@ -3718,15 +3722,45 @@ impl<'a> Interpreter<'a> {
                         (0, 0, pw, ph)
                     };
                     let mut mask_buf = vec![0u8; pw * ph];
+                    let iw = w as usize;
+                    let ih = h as usize;
+                    let src_dx = (inv_ctm[0].abs() + inv_ctm[2].abs()) * iw as f64;
+                    let src_dy = (inv_ctm[1].abs() + inv_ctm[3].abs()) * ih as f64;
+                    let downscale = (src_dx > 1.15 || src_dy > 1.15) && iw > 1 && ih > 1;
+                    let half_du = 0.5 * (inv_ctm[0].abs() + inv_ctm[2].abs());
+                    let half_dv = 0.5 * (inv_ctm[1].abs() + inv_ctm[3].abs());
                     for y in ry0..ry1 {
                         let py = y as f64 + 0.5;
                         for x in rx0..rx1 {
                             let px = x as f64 + 0.5;
                             let (u, v) = mat_transform_point(inv_ctm, px, py);
                             if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
-                                let ix = ((u * w as f64) as usize).min(w as usize - 1);
-                                let iy = (((1.0 - v) * h as f64) as usize).min(h as usize - 1);
-                                let ma = rgba[(iy * w as usize + ix) * 4 + 3];
+                                let ma = if downscale {
+                                    let u0 = ((u - half_du).max(0.0) * iw as f64).floor() as usize;
+                                    let u1 = (((u + half_du).min(1.0) * iw as f64).ceil() as usize).clamp(u0 + 1, iw);
+                                    let v0 = (((1.0 - (v + half_dv).min(1.0)) * ih as f64).floor() as usize).min(ih - 1);
+                                    let v1 = (((1.0 - (v - half_dv).max(0.0)) * ih as f64).ceil() as usize).clamp(v0 + 1, ih);
+                                    let step_x = ((u1 - u0) / 4).max(1);
+                                    let step_y = ((v1 - v0) / 4).max(1);
+                                    let mut sum = 0u32;
+                                    let mut cnt = 0u32;
+                                    let mut sy = v0;
+                                    while sy < v1 {
+                                        let row_base = sy * iw;
+                                        let mut sx = u0;
+                                        while sx < u1 {
+                                            sum += rgba[(row_base + sx) * 4 + 3] as u32;
+                                            cnt += 1;
+                                            sx += step_x;
+                                        }
+                                        sy += step_y;
+                                    }
+                                    if cnt > 0 { (sum / cnt) as u8 } else { 0 }
+                                } else {
+                                    let ix = ((u * iw as f64) as usize).min(iw - 1);
+                                    let iy = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
+                                    rgba[(iy * iw + ix) * 4 + 3]
+                                };
                                 if ma > 0 {
                                     let ca = eff_clip
                                         .as_ref()

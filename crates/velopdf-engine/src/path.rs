@@ -293,11 +293,22 @@ pub fn stroke_to_path(
     style: &StrokeStyle,
     limits: &Limits,
 ) -> Result<(Path, f32)> {
-    // Average scale factor for minimum 1-device-pixel hairline & subpixel dash detection.
+    // Average scale factor for minimum 1-device-pixel hairline & subpixel stroke/dash handling.
     let sx = ctm[0].hypot(ctm[1]);
     let sy = ctm[2].hypot(ctm[3]);
     let scale = (sx * sy).sqrt().max(1e-12);
-    let user_width = style.width.max(1.0 / scale).min(2000.0 / scale);
+    // ISO 32000 §8.4.3.2: explicit 0-width strokes render as 1-device-pixel hairlines at full alpha;
+    // positive subpixel widths render at their real width down to 0.5px (with proportional alpha below 0.5px).
+    let (user_width, subpx_alpha) = if style.width <= 0.0 {
+        (1.0 / scale, 1.0f32)
+    } else {
+        let dev_w = style.width * scale;
+        if dev_w < 0.5 {
+            (0.5 / scale, (dev_w / 0.5).clamp(0.1, 1.0) as f32)
+        } else {
+            (style.width.min(2000.0 / scale), 1.0f32)
+        }
+    };
     let half_w = user_width * 0.5;
 
     // Conservative viewport AABB in user space for clipping off-screen dash segments.
@@ -325,7 +336,7 @@ pub fn stroke_to_path(
     });
 
     // Handle dash patterns in user space (including cap-aware subpixel dash duty cycle).
-    let mut alpha_scale = 1.0f32;
+    let mut alpha_scale = subpx_alpha;
     let dashed_path = if !style.dash_array.is_empty() && style.dash_array.iter().any(|&d| d > 0.0) {
         let mut pattern: Vec<f64> = style.dash_array.iter().map(|&d| d.max(0.0)).collect();
         if pattern.len() % 2 == 1 {

@@ -354,6 +354,14 @@ impl Pixmap {
         let ih = img_h as usize;
         let clip_slice = clip.map(|c| c.alpha.as_slice());
 
+        // Compute source pixel footprint per device pixel to enable box area-averaging
+        // when downscaling (prevents aliasing/moiré on downscaled 1-bit masks and bitmaps).
+        let src_dx = (inv[0].abs() + inv[2].abs()) * iw as f64;
+        let src_dy = (inv[1].abs() + inv[3].abs()) * ih as f64;
+        let downscale = (src_dx > 1.15 || src_dy > 1.15) && iw > 1 && ih > 1;
+        let half_du = 0.5 * (inv[0].abs() + inv[2].abs());
+        let half_dv = 0.5 * (inv[1].abs() + inv[3].abs());
+
         let start_byte = y0 * w * 4;
         let end_byte = y1 * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
@@ -370,13 +378,74 @@ impl Pixmap {
                     if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
                         continue;
                     }
-                    // PDF image coordinates: u=0..1 left-to-right, v=1..0 top-to-bottom.
-                    let sx = ((u * iw as f64) as usize).min(iw - 1);
-                    let sy = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
-                    let ioff = (sy * iw + sx) * 4;
-                    if ioff + 3 >= img_rgba.len() {
-                        continue;
-                    }
+                    let (sr, sg, sb, sa_img) = if downscale {
+                        let u_lo = (u - half_du).max(0.0) * iw as f64;
+                        let u_hi = (u + half_du).min(1.0) * iw as f64;
+                        let v_lo = (1.0 - (v + half_dv).min(1.0)) * ih as f64;
+                        let v_hi = (1.0 - (v - half_dv).max(0.0)) * ih as f64;
+                        let u0 = (u_lo.floor() as usize).min(iw - 1);
+                        let u1 = (u_hi.ceil() as usize).clamp(u0 + 1, iw);
+                        let v0 = (v_lo.floor() as usize).min(ih - 1);
+                        let v1 = (v_hi.ceil() as usize).clamp(v0 + 1, ih);
+                        let step_x = ((u1 - u0) / 5).max(1);
+                        let step_y = ((v1 - v0) / 5).max(1);
+                        let mut acc_r = 0.0f32;
+                        let mut acc_g = 0.0f32;
+                        let mut acc_b = 0.0f32;
+                        let mut acc_a = 0.0f32;
+                        let mut total_w = 0.0f32;
+                        let mut sy = v0;
+                        while sy < v1 {
+                            let wy = if step_y == 1 {
+                                ((sy + 1) as f64).min(v_hi) - (sy as f64).max(v_lo)
+                            } else {
+                                1.0
+                            }
+                            .max(0.0) as f32;
+                            let row_base = sy * iw;
+                            let mut sx = u0;
+                            while sx < u1 {
+                                let wx = if step_x == 1 {
+                                    ((sx + 1) as f64).min(u_hi) - (sx as f64).max(u_lo)
+                                } else {
+                                    1.0
+                                }
+                                .max(0.0) as f32;
+                                let wt = wx * wy;
+                                let ioff = (row_base + sx) * 4;
+                                if wt > 0.0 && ioff + 3 < img_rgba.len() {
+                                    let a_s = img_rgba[ioff + 3] as f32 / 255.0;
+                                    let wa = wt * a_s;
+                                    acc_r += (img_rgba[ioff] as f32 / 255.0) * wa;
+                                    acc_g += (img_rgba[ioff + 1] as f32 / 255.0) * wa;
+                                    acc_b += (img_rgba[ioff + 2] as f32 / 255.0) * wa;
+                                    acc_a += wa;
+                                    total_w += wt;
+                                }
+                                sx += step_x;
+                            }
+                            sy += step_y;
+                        }
+                        if total_w <= 0.0 || acc_a <= 0.0005 {
+                            continue;
+                        }
+                        let avg_a = acc_a / total_w;
+                        (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
+                    } else {
+                        // PDF image coordinates: u=0..1 left-to-right, v=1..0 top-to-bottom.
+                        let sx = ((u * iw as f64) as usize).min(iw - 1);
+                        let sy = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
+                        let ioff = (sy * iw + sx) * 4;
+                        if ioff + 3 >= img_rgba.len() {
+                            continue;
+                        }
+                        (
+                            img_rgba[ioff] as f32 / 255.0,
+                            img_rgba[ioff + 1] as f32 / 255.0,
+                            img_rgba[ioff + 2] as f32 / 255.0,
+                            img_rgba[ioff + 3] as f32 / 255.0,
+                        )
+                    };
                     let ca = clip_slice
                         .map(|cs| cs[row_off + x] as f32 / 255.0)
                         .unwrap_or(1.0);
@@ -388,7 +457,7 @@ impl Pixmap {
                         }
                         None => 1.0,
                     };
-                    let eff_a = (img_rgba[ioff + 3] as f32 / 255.0) * mask_a * alpha * ca;
+                    let eff_a = sa_img * mask_a * alpha * ca;
                     if eff_a <= 0.0005 {
                         continue;
                     }
@@ -399,11 +468,7 @@ impl Pixmap {
                         row_data[off + 2] as f32 / 255.0,
                         row_data[off + 3] as f32 / 255.0,
                     ];
-                    let srgb = [
-                        img_rgba[ioff] as f32 / 255.0,
-                        img_rgba[ioff + 1] as f32 / 255.0,
-                        img_rgba[ioff + 2] as f32 / 255.0,
-                    ];
+                    let srgb = [sr, sg, sb];
                     let out = blend_pixel(bd, srgb, eff_a, mode);
                     row_data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     row_data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;

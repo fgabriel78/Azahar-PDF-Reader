@@ -850,9 +850,9 @@ impl<'a> CharStringRunner<'a> {
                     i += 1 + (self.n_stems + 7) / 8;
                 }
                 4 => {
-                    // vmoveto
-                    let start = self.strip_opt_width(false);
-                    if let Some(&dy) = self.stack.get(start) {
+                    // vmoveto: optional width at stack[0], dy is always at stack top.
+                    let _ = self.strip_opt_width(false);
+                    if let Some(&dy) = self.stack.last() {
                         self.rmove(0.0, dy);
                     }
                     self.stack.clear();
@@ -972,18 +972,19 @@ impl<'a> CharStringRunner<'a> {
                     return Some(());
                 }
                 21 => {
-                    // rmoveto
-                    let start = self.strip_opt_width(true);
-                    if self.stack.len() >= start + 2 {
-                        self.rmove(self.stack[start], self.stack[start + 1]);
+                    // rmoveto: optional width at stack[0], (dx, dy) are always at stack top.
+                    let _ = self.strip_opt_width(true);
+                    let n = self.stack.len();
+                    if n >= 2 {
+                        self.rmove(self.stack[n - 2], self.stack[n - 1]);
                     }
                     self.stack.clear();
                     i += 1;
                 }
                 22 => {
-                    // hmoveto
-                    let start = self.strip_opt_width(false);
-                    if let Some(&dx) = self.stack.get(start) {
+                    // hmoveto: optional width at stack[0], dx is always at stack top.
+                    let _ = self.strip_opt_width(false);
+                    if let Some(&dx) = self.stack.last() {
                         self.rmove(dx, 0.0);
                     }
                     self.stack.clear();
