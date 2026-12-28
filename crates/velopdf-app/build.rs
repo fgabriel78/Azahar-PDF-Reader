@@ -74,7 +74,7 @@ fn pad_to_4(buf: &mut Vec<u8>) {
 fn build_manifest_xml() -> &'static [u8] {
     br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="*" name="Azahar.PDFReader" type="win32"/>
+  <assemblyIdentity version="0.2.0.0" processorArchitecture="*" name="Azahar.PDFReader" type="win32"/>
   <description>Azahar PDF Reader</description>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
