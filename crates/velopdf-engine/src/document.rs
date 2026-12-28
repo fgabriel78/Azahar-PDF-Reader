@@ -113,6 +113,18 @@ struct LazyPages {
     checkpoints: Mutex<Vec<(usize, ObjRef, InheritedPageAttrs)>>,
 }
 
+struct CachedObjStm {
+    raw: Vec<u8>,
+    first: usize,
+    offsets: Vec<usize>,
+}
+
+#[derive(Default)]
+struct ObjStmCache {
+    map: HashMap<u32, Arc<CachedObjStm>>,
+    total_bytes: usize,
+}
+
 /// Loaded PDF document backed by an immutable byte buffer.
 pub struct Document {
     data: Arc<Vec<u8>>,
@@ -122,7 +134,7 @@ pub struct Document {
     pages: Vec<Arc<PageEntry>>,
     lazy_pages: Option<LazyPages>,
     ocg_states: HashMap<ObjRef, bool>,
-    objstm_cache: Mutex<HashMap<u32, Vec<(u32, PdfObject)>>>,
+    objstm_cache: Mutex<ObjStmCache>,
     render_cache: Mutex<SessionRenderCache>,
 }
 
@@ -203,7 +215,7 @@ impl Document {
             pages: Vec::new(),
             lazy_pages: None,
             ocg_states: HashMap::new(),
-            objstm_cache: Mutex::new(HashMap::new()),
+            objstm_cache: Mutex::new(ObjStmCache::default()),
             render_cache: Mutex::new(SessionRenderCache::default()),
         };
 
@@ -218,7 +230,11 @@ impl Document {
                 }
                 doc.pages.clear();
                 doc.lazy_pages = None;
-                doc.objstm_cache.lock().unwrap().clear();
+                {
+                    let mut c = doc.objstm_cache.lock().unwrap();
+                    c.map.clear();
+                    c.total_bytes = 0;
+                }
                 if doc.init_pages().is_err() || doc.page_count() == 0 {
                     if let Some(root) = scanned.trailer.get("Root").cloned() {
                         doc.xref.trailer.insert("Root".to_string(), root);
@@ -388,19 +404,16 @@ impl Document {
         lex.parse_object(0)
     }
 
-    fn get_compressed_object(&self, stm_num: u32, index: usize) -> Result<PdfObject> {
+    fn get_cached_objstm(&self, stm_num: u32) -> Result<Option<Arc<CachedObjStm>>> {
         {
             let cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(objs) = cache.get(&stm_num) {
-                return Ok(objs
-                    .get(index)
-                    .map(|(_, o)| o.clone())
-                    .unwrap_or(PdfObject::Null));
+            if let Some(entry) = cache.map.get(&stm_num) {
+                return Ok(Some(Arc::clone(entry)));
             }
         }
         let stm_obj = self.get_object(ObjRef::new(stm_num, 0))?;
         let Some(stm) = stm_obj.as_stream() else {
-            return Ok(PdfObject::Null);
+            return Ok(None);
         };
         let n = stm.dict.get("N").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
         let first = stm
@@ -410,36 +423,74 @@ impl Document {
             .unwrap_or(0)
             .max(0) as usize;
         let raw = self.decode_stream(stm, Some(ObjRef::new(stm_num, 0)))?;
-        let mut lex = Lexer::new(&raw, 0, &self.limits);
-        let mut pairs = Vec::with_capacity(n.min(4096));
+        // Fast scan of the N (obj_num, offset) integer pairs in the ObjStm header.
+        let mut offsets = Vec::with_capacity(n.min(4096));
+        let mut p = 0usize;
+        let hdr_end = first.min(raw.len());
         for _ in 0..n {
-            let num = match lex.read_token()? {
-                Some(Token::Int(v)) if v >= 0 => v as u32,
-                _ => break,
-            };
-            let off = match lex.read_token()? {
-                Some(Token::Int(v)) if v >= 0 => v as usize,
-                _ => break,
-            };
-            pairs.push((num, off));
+            // Skip obj_num
+            while p < hdr_end && !raw[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p >= hdr_end {
+                break;
+            }
+            while p < hdr_end && raw[p].is_ascii_digit() {
+                p += 1;
+            }
+            // Read byte offset
+            while p < hdr_end && !raw[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p >= hdr_end {
+                break;
+            }
+            let mut off = 0usize;
+            while p < hdr_end && raw[p].is_ascii_digit() {
+                off = off.saturating_mul(10).saturating_add((raw[p] - b'0') as usize);
+                p += 1;
+            }
+            offsets.push(off);
         }
-        let mut parsed = Vec::with_capacity(pairs.len());
-        for (num, off) in pairs {
-            let abs = first.saturating_add(off).min(raw.len());
-            let mut olex = Lexer::new(&raw, abs, &self.limits);
-            let obj = olex.parse_object(0).unwrap_or(PdfObject::Null);
-            parsed.push((num, obj));
-        }
-        let result = parsed
-            .get(index)
-            .map(|(_, o)| o.clone())
-            .unwrap_or(PdfObject::Null);
+        let raw_len = raw.len();
+        let entry = Arc::new(CachedObjStm { raw, first, offsets });
         let mut cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() > 64 {
-            cache.clear();
+        if cache.total_bytes.saturating_add(raw_len) > 512 * 1024 * 1024 {
+            cache.map.clear();
+            cache.total_bytes = 0;
         }
-        cache.insert(stm_num, parsed);
-        Ok(result)
+        cache.total_bytes = cache.total_bytes.saturating_add(raw_len);
+        cache.map.insert(stm_num, Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    fn get_compressed_object(&self, stm_num: u32, index: usize) -> Result<PdfObject> {
+        let Some(entry) = self.get_cached_objstm(stm_num)? else {
+            return Ok(PdfObject::Null);
+        };
+        let Some(&off) = entry.offsets.get(index) else {
+            return Ok(PdfObject::Null);
+        };
+        let abs = entry.first.saturating_add(off).min(entry.raw.len());
+        let mut olex = Lexer::new(&entry.raw, abs, &self.limits);
+        Ok(olex.parse_object(0).unwrap_or(PdfObject::Null))
+    }
+
+    /// Borrow raw stream bytes without copying when the stream is stored directly in the file
+    /// and no encryption handler is active (enables zero-copy streaming FlateDecode).
+    pub fn raw_stream_slice<'a>(&'a self, stm: &'a PdfStream) -> Option<&'a [u8]> {
+        if self.security.is_some() {
+            return None;
+        }
+        if let Some(ref inline) = stm.inline_data {
+            return Some(inline.as_slice());
+        }
+        let end = stm
+            .data_offset
+            .saturating_add(stm.data_len)
+            .min(self.data.len());
+        let start = stm.data_offset.min(end);
+        Some(&self.data[start..end])
     }
 
     /// Retrieve raw (possibly decrypted) bytes of a stream before filter decoding.
@@ -719,9 +770,81 @@ impl Document {
                 resources,
             };
 
+            let parent_count = dict
+                .get("Count")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| o.as_int())
+                .filter(|&c| c > 0)
+                .map(|c| c as usize);
+
             if let Some(kids_obj) = dict.get("Kids") {
                 if let Ok(kids_res) = self.resolve(kids_obj) {
                     if let Some(kids) = kids_res.as_array() {
+                        // Fast O(1)-per-level skip for deep right-leaning degenerate `/Pages` chains
+                        // (e.g. `Kids [leaf_page next_pages]`): check `kids[1]` first and advance
+                        // directly through consecutive plain `/Pages` nodes without resolving `kids[0]`
+                        // or allocating `HashMap`s when no inherited attributes are overridden.
+                        if kids.len() == 2 && cur_idx < target_idx {
+                            if let (Some(p_cnt), Some(k1_ref)) = (parent_count, kids[1].as_ref()) {
+                                if let Some((mut cur_ref, mut cur_cnt)) =
+                                    self.fast_peek_plain_pages_child(k1_ref)
+                                {
+                                    if cur_cnt < p_cnt && cur_idx + (p_cnt - cur_cnt) <= target_idx
+                                    {
+                                        cur_idx += p_cnt - cur_cnt;
+                                        visited.insert(cur_ref);
+                                        // Tight zero-alloc loop along consecutive plain `/Pages` links.
+                                        while cur_idx < target_idx && steps < max_steps {
+                                            steps += 1;
+                                            if cur_idx >= last_cp_idx + 512 {
+                                                last_cp_idx = cur_idx;
+                                                let mut cps = lazy
+                                                    .checkpoints
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let pos = cps
+                                                    .partition_point(|(idx, _, _)| *idx < cur_idx);
+                                                if cps
+                                                    .get(pos)
+                                                    .map_or(true, |(idx, _, _)| *idx != cur_idx)
+                                                    && cps.len() < 4096
+                                                {
+                                                    cps.insert(
+                                                        pos,
+                                                        (cur_idx, cur_ref, next_attrs.clone()),
+                                                    );
+                                                }
+                                            }
+                                            let Some((next_k1, next_cnt)) =
+                                                self.fast_advance_plain_pages(cur_ref)
+                                            else {
+                                                break;
+                                            };
+                                            if next_cnt >= cur_cnt {
+                                                break;
+                                            }
+                                            let skip = cur_cnt - next_cnt;
+                                            if cur_idx + skip > target_idx {
+                                                break;
+                                            }
+                                            if !visited.insert(next_k1) {
+                                                break;
+                                            }
+                                            cur_idx += skip;
+                                            cur_ref = next_k1;
+                                            cur_cnt = next_cnt;
+                                        }
+                                        if let Ok(obj) = self.get_object(cur_ref) {
+                                            if let Some(d) = obj.as_dict().cloned() {
+                                                stack.push((Some(cur_ref), d, next_attrs));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Scan kids left-to-right, skipping entire subtrees whose /Count <= target - cur_idx.
                         let mut to_visit: Vec<(Option<ObjRef>, Dict)> = Vec::new();
                         for kid in kids {
@@ -770,6 +893,54 @@ impl Document {
         }
 
         Err(PdfError::InvalidPage(target_idx))
+    }
+
+    /// Zero-alloc peek into an object (compressed or direct) to check whether it is a plain
+    /// `/Type /Pages` node with NO inherited attribute overrides (`/MediaBox`, `/CropBox`,
+    /// `/Rotate`, `/Resources`) and return `(obj_ref, count)`.
+    fn fast_peek_plain_pages_child(&self, r: ObjRef) -> Option<(ObjRef, usize)> {
+        let (_, cnt, _) = self.fast_scan_plain_pages_dict(r)?;
+        Some((r, cnt))
+    }
+
+    /// Given a plain `/Pages` node `r` with `/Kids [k0 k1]` and no inherited attribute overrides,
+    /// peek `k1` and return `(k1, k1_count)` if `k1` is also a plain `/Pages` node.
+    fn fast_advance_plain_pages(&self, r: ObjRef) -> Option<(ObjRef, usize)> {
+        let (k1_opt, _, _) = self.fast_scan_plain_pages_dict(r)?;
+        let k1 = k1_opt?;
+        let (_, k1_cnt, _) = self.fast_scan_plain_pages_dict(k1)?;
+        Some((k1, k1_cnt))
+    }
+
+    /// Scan a raw `/Pages` dictionary slice without allocating a `HashMap`.
+    /// Returns `Some((second_kid_ref, count, has_two_kids))` ONLY when the object is a direct
+    /// `/Type /Pages` dictionary containing NO `/MediaBox`, `/CropBox`, `/Rotate`, or `/Resources`.
+    fn fast_scan_plain_pages_dict(&self, r: ObjRef) -> Option<(Option<ObjRef>, usize, bool)> {
+        let entry = *self.xref.entries.get(&r.num)?;
+        match entry {
+            XrefEntry::Compressed { obj_stm, index } => {
+                let stm = self.get_cached_objstm(obj_stm).ok()??;
+                let &off = stm.offsets.get(index)?;
+                let start = stm.first.saturating_add(off).min(stm.raw.len());
+                let end = stm
+                    .offsets
+                    .get(index + 1)
+                    .map(|&no| stm.first.saturating_add(no).min(stm.raw.len()))
+                    .unwrap_or(stm.raw.len());
+                parse_plain_pages_slice(&stm.raw[start..end])
+            }
+            XrefEntry::InUse { offset, .. } => {
+                let start = offset as usize;
+                if start >= self.data.len() {
+                    return None;
+                }
+                let end = (start + 512).min(self.data.len());
+                let slice = &self.data[start..end];
+                let dpos = slice.windows(2).position(|w| w == b"<<")?;
+                parse_plain_pages_slice(&slice[dpos..])
+            }
+            XrefEntry::Free => None,
+        }
     }
 
     /// Iterative traversal of the `/Pages` tree (safe against cycles and extreme depth).
@@ -951,6 +1122,12 @@ impl Document {
             return true;
         }
         if oc_type == "OCMD" {
+            // ISO 32000 §8.11.2.2.2: /VE (Visibility Expression) takes precedence over /P and /OCGs.
+            if let Some(ve_obj) = dict.get("VE") {
+                let mut memo = HashMap::new();
+                let mut steps = 0usize;
+                return self.eval_oc_ve(ve_obj, &mut memo, &mut steps, depth + 1);
+            }
             let policy = dict.get("P").and_then(|o| o.as_name()).unwrap_or("AnyOn");
             let Some(ocgs_obj) = dict.get("OCGs") else {
                 return true;
@@ -978,6 +1155,66 @@ impl Document {
             };
         }
         true
+    }
+
+    fn eval_oc_ve(
+        &self,
+        obj: &PdfObject,
+        memo: &mut HashMap<ObjRef, bool>,
+        steps: &mut usize,
+        depth: usize,
+    ) -> bool {
+        *steps += 1;
+        if *steps > 10_000 || depth > self.limits.max_recursion_depth {
+            return true;
+        }
+        let obj_ref = obj.as_ref();
+        if let Some(r) = obj_ref {
+            if let Some(&cached) = memo.get(&r) {
+                return cached;
+            }
+            // Insert temporary sentinel to break cycles safely.
+            memo.insert(r, true);
+        }
+        let Ok(resolved) = self.resolve(obj) else {
+            return true;
+        };
+        let res = match resolved {
+            PdfObject::Array(arr) => {
+                if arr.is_empty() {
+                    true
+                } else {
+                    match arr[0].as_name().unwrap_or("") {
+                        "Not" => arr
+                            .get(1)
+                            .map(|a| !self.eval_oc_ve(a, memo, steps, depth + 1))
+                            .unwrap_or(true),
+                        "And" => arr[1..]
+                            .iter()
+                            .all(|a| self.eval_oc_ve(a, memo, steps, depth + 1)),
+                        "Or" => arr[1..]
+                            .iter()
+                            .any(|a| self.eval_oc_ve(a, memo, steps, depth + 1)),
+                        _ => true,
+                    }
+                }
+            }
+            PdfObject::Dict(ref d) => {
+                let oc_type = d.get("Type").and_then(|o| o.as_name()).unwrap_or("");
+                if oc_type == "OCG" || obj_ref.map_or(false, |r| self.ocg_states.contains_key(&r)) {
+                    obj_ref
+                        .and_then(|r| self.ocg_states.get(&r).copied())
+                        .unwrap_or(true)
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if let Some(r) = obj_ref {
+            memo.insert(r, res);
+        }
+        res
     }
 
     fn load_ocg_states(&mut self) {
@@ -1084,5 +1321,179 @@ fn merge_resources(base: &mut Dict, child: &Dict) {
         } else {
             base.insert(k.clone(), v.clone());
         }
+    }
+}
+
+/// Zero-alloc scanner for a plain `/Type /Pages` dictionary byte slice.
+/// Returns `Some((second_kid_ref_if_two_kids, count, has_two_kids))` ONLY when the dictionary
+/// has `/Type /Pages`, an integer `/Count`, direct `/Kids [r0 r1]`, and NO inherited attribute
+/// keys (`/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`). Returns `None` on anything unusual
+/// so callers fall back to full `Lexer::parse_object`.
+fn parse_plain_pages_slice(bytes: &[u8]) -> Option<(Option<ObjRef>, usize, bool)> {
+    let mut p = 0usize;
+    let len = bytes.len();
+    while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
+        p += 1;
+    }
+    if p + 1 >= len || bytes[p] != b'<' || bytes[p + 1] != b'<' {
+        return None;
+    }
+    p += 2;
+
+    let mut is_pages = false;
+    let mut count: Option<usize> = None;
+    let mut second_kid: Option<ObjRef> = None;
+    let mut two_kids = false;
+
+    let skip_ws = |b: &[u8], i: &mut usize| {
+        while *i < b.len() {
+            match b[*i] {
+                b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00 => *i += 1,
+                b'%' => {
+                    while *i < b.len() && b[*i] != b'\n' && b[*i] != b'\r' {
+                        *i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+    fn read_name<'a>(b: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+        if *i >= b.len() || b[*i] != b'/' {
+            return None;
+        }
+        *i += 1;
+        let s = *i;
+        while *i < b.len()
+            && !matches!(
+                b[*i],
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | 0x0C
+                    | 0x00
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+            )
+        {
+            if b[*i] == b'#' {
+                return None; // Hex-escaped name: fall back to full lexer.
+            }
+            *i += 1;
+        }
+        Some(&b[s..*i])
+    }
+    let read_uint = |b: &[u8], i: &mut usize| -> Option<u64> {
+        skip_ws(b, i);
+        let s = *i;
+        let mut v = 0u64;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            v = v.checked_mul(10)?.checked_add((b[*i] - b'0') as u64)?;
+            *i += 1;
+        }
+        if *i == s { None } else { Some(v) }
+    };
+
+    while p < len {
+        skip_ws(bytes, &mut p);
+        if p + 1 < len && bytes[p] == b'>' && bytes[p + 1] == b'>' {
+            break;
+        }
+        let key = read_name(bytes, &mut p)?;
+        skip_ws(bytes, &mut p);
+        match key {
+            b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources" => {
+                // Inherited attribute present: bail out to full dict parser.
+                return None;
+            }
+            b"Type" => {
+                let v = read_name(bytes, &mut p)?;
+                if v != b"Pages" {
+                    return None;
+                }
+                is_pages = true;
+            }
+            b"Count" => {
+                let c = read_uint(bytes, &mut p)?;
+                // Make sure it's not an indirect ref (`12 0 R`).
+                let save = p;
+                skip_ws(bytes, &mut p);
+                if p < len && bytes[p].is_ascii_digit() {
+                    return None;
+                }
+                p = save;
+                count = Some(c as usize);
+            }
+            b"Kids" => {
+                if p >= len || bytes[p] != b'[' {
+                    return None;
+                }
+                p += 1;
+                let mut refs: [Option<ObjRef>; 3] = [None, None, None];
+                let mut n_refs = 0usize;
+                loop {
+                    skip_ws(bytes, &mut p);
+                    if p >= len {
+                        return None;
+                    }
+                    if bytes[p] == b']' {
+                        p += 1;
+                        break;
+                    }
+                    if n_refs >= 2 {
+                        // More than 2 kids: skip to end of array.
+                        while p < len && bytes[p] != b']' {
+                            p += 1;
+                        }
+                        if p < len {
+                            p += 1;
+                        }
+                        n_refs = 3;
+                        break;
+                    }
+                    let num = read_uint(bytes, &mut p)?;
+                    let gen = read_uint(bytes, &mut p)?;
+                    skip_ws(bytes, &mut p);
+                    if p >= len || bytes[p] != b'R' {
+                        return None;
+                    }
+                    p += 1;
+                    refs[n_refs] = Some(ObjRef::new(num as u32, gen as u16));
+                    n_refs += 1;
+                }
+                if n_refs == 2 {
+                    second_kid = refs[1];
+                    two_kids = true;
+                }
+            }
+            b"Parent" => {
+                // Skip indirect ref `N G R`
+                let _ = read_uint(bytes, &mut p)?;
+                let _ = read_uint(bytes, &mut p)?;
+                skip_ws(bytes, &mut p);
+                if p >= len || bytes[p] != b'R' {
+                    return None;
+                }
+                p += 1;
+            }
+            _ => {
+                // Unknown extra key: fall back to full parser to stay 100% safe.
+                return None;
+            }
+        }
+    }
+
+    if is_pages {
+        Some((second_kid, count?, two_kids))
+    } else {
+        None
     }
 }

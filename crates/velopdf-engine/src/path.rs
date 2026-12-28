@@ -59,6 +59,7 @@ pub struct Path {
     pub subpaths: Vec<Subpath>,
     current: Option<(f64, f64)>,
     total_points: usize,
+    spare_pts: Vec<(f64, f64)>,
 }
 
 impl Path {
@@ -71,7 +72,12 @@ impl Path {
     }
 
     pub fn clear(&mut self) {
-        self.subpaths.clear();
+        if let Some(mut first) = self.subpaths.drain(..).next() {
+            first.points.clear();
+            if first.points.capacity() <= 1024 && first.points.capacity() > self.spare_pts.capacity() {
+                self.spare_pts = first.points;
+            }
+        }
         self.current = None;
         self.total_points = 0;
     }
@@ -84,8 +90,16 @@ impl Path {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
+        let mut pts = if self.subpaths.is_empty() && self.spare_pts.capacity() > 0 {
+            let mut v = std::mem::take(&mut self.spare_pts);
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(4)
+        };
+        pts.push((x, y));
         self.subpaths.push(Subpath {
-            points: vec![(x, y)],
+            points: pts,
             closed: false,
         });
         self.current = Some((x, y));

@@ -593,18 +593,20 @@ pub fn parse_type4_mesh(
         let Some(c) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else {
             break;
         };
+        r.align_byte();
         let v = Vertex {
             p: (decode_val(rx, bp_coord, x0, x1), decode_val(ry, bp_coord, y0, y1)),
             c,
         };
         match flag {
             0 => {
-                // ISO 32000 §8.7.4.5.5: each of the 2 following vertices in a flag=0 triangle
-                // is ALSO preceded by its own flag byte (ignored).
+                // ISO 32000 §8.7.4.5.5: each vertex in a Type 4 mesh starts on a byte boundary
+                // and each of the 2 following vertices in a flag=0 triangle has its own flag bits.
                 let Some(_f2) = r.read_bits(bp_flag) else { break };
                 let Some(rx2) = r.read_bits(bp_coord) else { break };
                 let Some(ry2) = r.read_bits(bp_coord) else { break };
                 let Some(c2) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else { break };
+                r.align_byte();
                 let v2 = Vertex {
                     p: (decode_val(rx2, bp_coord, x0, x1), decode_val(ry2, bp_coord, y0, y1)),
                     c: c2,
@@ -613,6 +615,7 @@ pub fn parse_type4_mesh(
                 let Some(rx3) = r.read_bits(bp_coord) else { break };
                 let Some(ry3) = r.read_bits(bp_coord) else { break };
                 let Some(c3) = read_vertex_color(&mut r, bp_comp, decode, n_comp, cs, func) else { break };
+                r.align_byte();
                 let v3 = Vertex {
                     p: (decode_val(rx3, bp_coord, x0, x1), decode_val(ry3, bp_coord, y0, y1)),
                     c: c3,

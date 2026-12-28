@@ -62,6 +62,447 @@ impl Pixmap {
         ]
     }
 
+    /// Zero-allocation exact 4×4 subpixel disk rasterizer for zero-length round-cap strokes
+    /// (`x y m h S` / `x y m x y l S`, ISO 32000 §8.5.3.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn splat_round_dot(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+    ) {
+        if r <= 0.0 || alpha <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut x0 = (cx - r).floor().max(0.0) as isize;
+        let mut x1 = (cx + r).ceil().min(w as f64) as isize;
+        let mut y0 = (cy - r).floor().max(0.0) as isize;
+        let mut y1 = (cy + r).ceil().min(h as f64) as isize;
+        if let Some(c) = clip {
+            x0 = x0.max(c.bx0 as isize);
+            x1 = x1.min(c.bx1 as isize);
+            y0 = y0.max(c.by0 as isize);
+            y1 = y1.min(c.by1 as isize);
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let r2 = r * r;
+        let r_in = (r - 0.7072).max(0.0);
+        let r_in2 = r_in * r_in;
+        let r_out = r + 0.7072;
+        let r_out2 = r_out * r_out;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let fast_opaque = blend_mode == BlendMode::Normal && alpha >= 0.999;
+        let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+
+        for y in y0 as usize..y1 as usize {
+            let row_off = y * w;
+            let py_c = y as f64 + 0.5 - cy;
+            let py_c2 = py_c * py_c;
+            for x in x0 as usize..x1 as usize {
+                let ca_u8 = match clip_slice {
+                    Some(cs) => cs[row_off + x],
+                    None => 255,
+                };
+                if ca_u8 == 0 {
+                    continue;
+                }
+                let off = (row_off + x) * 4;
+                // Mathematical identity: Normal blend of [sr,sg,sb,a] over opaque [sr,sg,sb,255] is a no-op.
+                if blend_mode == BlendMode::Normal
+                    && self.data[off + 3] == 255
+                    && self.data[off] == sr
+                    && self.data[off + 1] == sg
+                    && self.data[off + 2] == sb
+                {
+                    continue;
+                }
+                let px_c = x as f64 + 0.5 - cx;
+                let d2 = px_c * px_c + py_c2;
+                if d2 >= r_out2 {
+                    continue;
+                }
+                let cov = if r_in > 0.0 && d2 <= r_in2 {
+                    1.0f32
+                } else {
+                    let mut hits = 0u32;
+                    let base_y = y as f64 - cy;
+                    let base_x = x as f64 - cx;
+                    for sy in 0..4 {
+                        let dy = base_y + (sy as f64 + 0.5) * 0.25;
+                        let dy2 = dy * dy;
+                        for sx in 0..4 {
+                            let dx = base_x + (sx as f64 + 0.5) * 0.25;
+                            if dx * dx + dy2 <= r2 {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    if hits == 0 {
+                        continue;
+                    }
+                    hits as f32 * (1.0 / 16.0)
+                };
+
+                if fast_opaque && cov >= 0.999 && ca_u8 == 255 {
+                    self.data[off] = sr;
+                    self.data[off + 1] = sg;
+                    self.data[off + 2] = sb;
+                    self.data[off + 3] = 255;
+                    continue;
+                }
+                let eff_a = cov * alpha * (ca_u8 as f32 / 255.0);
+                if eff_a <= 0.0005 {
+                    continue;
+                }
+                if blend_mode == BlendMode::Normal {
+                    let da = self.data[off + 3];
+                    if da == 255 {
+                        let a = eff_a;
+                        let inv = 1.0 - a;
+                        self.data[off] = (color_rgb[0] * 255.0 * a + self.data[off] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        self.data[off + 1] = (color_rgb[1] * 255.0 * a + self.data[off + 1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        self.data[off + 2] = (color_rgb[2] * 255.0 * a + self.data[off + 2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        continue;
+                    }
+                }
+                let bd = [
+                    self.data[off] as f32 / 255.0,
+                    self.data[off + 1] as f32 / 255.0,
+                    self.data[off + 2] as f32 / 255.0,
+                    self.data[off + 3] as f32 / 255.0,
+                ];
+                let out = blend_pixel(bd, color_rgb, eff_a, blend_mode);
+                self.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// Zero-allocation exact analytical box-coverage rasterizer for small axis-aligned filled
+    /// rectangles (e.g. AutoCAD hatch squares in `helipuerto` or 1M buildings in `abismo`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn splat_rect(
+        &mut self,
+        rx0: f64,
+        ry0: f64,
+        rx1: f64,
+        ry1: f64,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+    ) {
+        if alpha <= 0.0 || rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut x0 = (rx0.floor() as isize).max(0);
+        let mut x1 = (rx1.ceil() as isize).min(w as isize);
+        let mut y0 = (ry0.floor() as isize).max(0);
+        let mut y1 = (ry1.ceil() as isize).min(h as isize);
+        if let Some(c) = clip {
+            x0 = x0.max(c.bx0 as isize);
+            x1 = x1.min(c.bx1 as isize);
+            y0 = y0.max(c.by0 as isize);
+            y1 = y1.min(c.by1 as isize);
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let fast_opaque = blend_mode == BlendMode::Normal && alpha >= 0.999;
+        let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+
+        for y in y0 as usize..y1 as usize {
+            let cy0 = (y as f64).max(ry0);
+            let cy1 = (y as f64 + 1.0).min(ry1);
+            let cov_y = (cy1 - cy0) as f32;
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let row_off = y * w;
+            for x in x0 as usize..x1 as usize {
+                let ca_u8 = match clip_slice {
+                    Some(cs) => cs[row_off + x],
+                    None => 255,
+                };
+                if ca_u8 == 0 {
+                    continue;
+                }
+                let off = (row_off + x) * 4;
+                if blend_mode == BlendMode::Normal
+                    && self.data[off + 3] == 255
+                    && self.data[off] == sr
+                    && self.data[off + 1] == sg
+                    && self.data[off + 2] == sb
+                {
+                    continue;
+                }
+                let cx0 = (x as f64).max(rx0);
+                let cx1 = (x as f64 + 1.0).min(rx1);
+                let cov = (cx1 - cx0) as f32 * cov_y;
+                if cov <= 0.0 {
+                    continue;
+                }
+                if fast_opaque && cov >= 0.999 && ca_u8 == 255 {
+                    self.data[off] = sr;
+                    self.data[off + 1] = sg;
+                    self.data[off + 2] = sb;
+                    self.data[off + 3] = 255;
+                    continue;
+                }
+                let eff_a = cov * alpha * (ca_u8 as f32 / 255.0);
+                if eff_a <= 0.0005 {
+                    continue;
+                }
+                if blend_mode == BlendMode::Normal && self.data[off + 3] == 255 {
+                    let inv = 1.0 - eff_a;
+                    self.data[off] = (color_rgb[0] * 255.0 * eff_a + self.data[off] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    self.data[off + 1] = (color_rgb[1] * 255.0 * eff_a + self.data[off + 1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    self.data[off + 2] = (color_rgb[2] * 255.0 * eff_a + self.data[off + 2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    continue;
+                }
+                let bd = [
+                    self.data[off] as f32 / 255.0,
+                    self.data[off + 1] as f32 / 255.0,
+                    self.data[off + 2] as f32 / 255.0,
+                    self.data[off + 3] as f32 / 255.0,
+                ];
+                let out = blend_pixel(bd, color_rgb, eff_a, blend_mode);
+                self.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                self.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// Direct zero-`Subpath`-allocation stroke rasterizer for massive thin vector paths
+    /// (e.g. `abismo` quadtree with > 1M stroked rectangles): expands segments straight into a
+    /// flat `Vec<Edge>` in device space and runs the parallel `O(E + W)` 4×4 prefix-sum rasterizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_thin_path_direct(
+        &mut self,
+        user_path: &Path,
+        ctm: [f64; 6],
+        half_w: f64,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+    ) {
+        if alpha <= 0.0 || user_path.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (x_min, y_min, x_max, y_max) = if let Some(c) = clip {
+            (c.bx0, c.by0, c.bx1, c.by1)
+        } else {
+            (0, 0, w, h)
+        };
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        let x0_f = x_min as f64;
+        let x1_f = x_max as f64;
+        let y0_f = y_min as f64;
+        let y1_f = y_max as f64;
+
+        let mut edges: Vec<Edge> = Vec::with_capacity(user_path.subpaths.len().saturating_mul(8).min(8_000_000));
+        let push_edge = |edges: &mut Vec<Edge>, mut ax: f64, mut ay: f64, mut bx: f64, mut by: f64| {
+            if (by - ay).abs() < 1e-12 {
+                return;
+            }
+            let dir = if by > ay {
+                1
+            } else {
+                std::mem::swap(&mut ax, &mut bx);
+                std::mem::swap(&mut ay, &mut by);
+                -1
+            };
+            if by <= y0_f || ay >= y1_f {
+                return;
+            }
+            edges.push(Edge {
+                x0: ax,
+                y0: ay,
+                y1: by,
+                dir,
+                inv_slope: (bx - ax) / (by - ay),
+            });
+        };
+
+        for sp in &user_path.subpaths {
+            let n = sp.points.len();
+            if n < 2 {
+                continue;
+            }
+            let seg_count = if sp.closed { n } else { n - 1 };
+            for i in 0..seg_count {
+                let p0 = sp.points[i];
+                let p1 = sp.points[(i + 1) % n];
+                let dx = p1.0 - p0.0;
+                let dy = p1.1 - p0.1;
+                let len = dx.hypot(dy);
+                if len < 1e-9 {
+                    continue;
+                }
+                let nx = -dy * (half_w / len);
+                let ny = dx * (half_w / len);
+                let q0 = mat_transform_point(ctm, p0.0 + nx, p0.1 + ny);
+                let q1 = mat_transform_point(ctm, p1.0 + nx, p1.1 + ny);
+                let q2 = mat_transform_point(ctm, p1.0 - nx, p1.1 - ny);
+                let q3 = mat_transform_point(ctm, p0.0 - nx, p0.1 - ny);
+                let min_x = q0.0.min(q1.0).min(q2.0).min(q3.0);
+                let max_x = q0.0.max(q1.0).max(q2.0).max(q3.0);
+                let min_y = q0.1.min(q1.1).min(q2.1).min(q3.1);
+                let max_y = q0.1.max(q1.1).max(q2.1).max(q3.1);
+                if max_x <= x0_f || min_x >= x1_f || max_y <= y0_f || min_y >= y1_f {
+                    continue;
+                }
+                // Enforce consistent positive orientation in device space for NonZero union.
+                let area2 = (q1.0 - q0.0) * (q2.1 - q0.1) - (q1.1 - q0.1) * (q2.0 - q0.0);
+                if area2 >= 0.0 {
+                    push_edge(&mut edges, q0.0, q0.1, q1.0, q1.1);
+                    push_edge(&mut edges, q1.0, q1.1, q2.0, q2.1);
+                    push_edge(&mut edges, q2.0, q2.1, q3.0, q3.1);
+                    push_edge(&mut edges, q3.0, q3.1, q0.0, q0.1);
+                } else {
+                    push_edge(&mut edges, q0.0, q0.1, q3.0, q3.1);
+                    push_edge(&mut edges, q3.0, q3.1, q2.0, q2.1);
+                    push_edge(&mut edges, q2.0, q2.1, q1.0, q1.1);
+                    push_edge(&mut edges, q1.0, q1.1, q0.0, q0.1);
+                }
+            }
+        }
+        if edges.is_empty() {
+            return;
+        }
+
+        const STRIP_H: usize = 8;
+        const SUB_X: usize = 4;
+        const SUB_Y: usize = 4;
+        let sw = x_max - x_min;
+        let stride = sw * SUB_X + 1;
+        let start_byte = y_min * w * 4;
+        let end_byte = y_max * w * 4;
+        let slice = &mut self.data[start_byte..end_byte];
+        let x_min_f = x_min as f64;
+        let max_sx_f = (sw * SUB_X) as f64;
+        let clip_slice = clip.map(|c| c.alpha.as_slice());
+
+        // Bucket edges by strip first so each worker thread only touches edges overlapping its 8-row strip!
+        let n_strips = ((y_max - y_min) + STRIP_H - 1) / STRIP_H;
+        let mut strip_edges: Vec<Vec<u32>> = vec![Vec::new(); n_strips];
+        for (ei, e) in edges.iter().enumerate() {
+            let s0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / STRIP_H;
+            let s1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / STRIP_H)
+                .min(n_strips - 1);
+            for slot in &mut strip_edges[s0.min(n_strips - 1)..=s1] {
+                slot.push(ei as u32);
+            }
+        }
+
+        slice
+            .par_chunks_mut(w * 4 * STRIP_H)
+            .enumerate()
+            .for_each(|(si, strip_data)| {
+                let idxs = &strip_edges[si];
+                if idxs.is_empty() {
+                    return;
+                }
+                let sy0 = y_min + si * STRIP_H;
+                let sh = strip_data.len() / (w * 4);
+                let sy0_f = sy0 as f64;
+                let sy1_f = (sy0 + sh) as f64;
+                let total_sub_y = sh * SUB_Y;
+                let mut wind = vec![0i32; total_sub_y * stride];
+                let mut cov = vec![0.0f32; sw];
+
+                for &ei in idxs {
+                    let e = &edges[ei as usize];
+                    if e.y1 <= sy0_f || e.y0 >= sy1_f {
+                        continue;
+                    }
+                    let e_sy0 = ((e.y0 - sy0_f) * 4.0 - 0.5).ceil().max(0.0) as usize;
+                    let e_sy1 = ((e.y1 - sy0_f) * 4.0 - 0.5)
+                        .ceil()
+                        .clamp(0.0, total_sub_y as f64)
+                        as usize;
+                    if e_sy0 >= e_sy1 {
+                        continue;
+                    }
+                    let fy0 = sy0_f + (e_sy0 as f64 + 0.5) * 0.25;
+                    let mut x = e.x0 + (fy0 - e.y0) * e.inv_slope;
+                    let dx = e.inv_slope * 0.25;
+                    let dir = e.dir;
+                    for s in e_sy0..e_sy1 {
+                        let rel = (x - x_min_f) * 4.0 + 0.5;
+                        if rel < max_sx_f {
+                            let sx = if rel <= 0.0 { 0 } else { rel as usize };
+                            wind[s * stride + sx] += dir;
+                        }
+                        x += dx;
+                    }
+                }
+                for dy in 0..sh {
+                    cov.fill(0.0);
+                    for sub_y in 0..SUB_Y {
+                        let srow = &wind[(dy * SUB_Y + sub_y) * stride
+                            ..(dy * SUB_Y + sub_y + 1) * stride];
+                        let mut w_acc = 0i32;
+                        for px in 0..sw {
+                            let base = px * SUB_X;
+                            w_acc += srow[base];
+                            let mut hits = (w_acc != 0) as u32;
+                            w_acc += srow[base + 1];
+                            hits += (w_acc != 0) as u32;
+                            w_acc += srow[base + 2];
+                            hits += (w_acc != 0) as u32;
+                            w_acc += srow[base + 3];
+                            hits += (w_acc != 0) as u32;
+                            if hits > 0 {
+                                cov[px] += hits as f32 * (1.0 / 16.0);
+                            }
+                        }
+                    }
+                    let row_data = &mut strip_data[dy * w * 4..(dy + 1) * w * 4];
+                    composite_row_cov(
+                        sy0 + dy,
+                        w,
+                        x_min,
+                        &cov,
+                        row_data,
+                        clip_slice,
+                        color_rgb,
+                        alpha,
+                        blend_mode,
+                        knockout,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            });
+    }
+
     /// Fill a device-space path with analytic scanline supersampled coverage.
     pub fn fill_path(
         &mut self,
@@ -75,6 +516,58 @@ impl Pixmap {
         self.fill_path_knockout(path, rule, color_rgb, alpha, blend_mode, clip, false);
     }
 
+    /// Extract a sub-rectangle `[x0..x0+w] x [y0..y0+h]` into a new `Pixmap`.
+    pub fn crop(&self, x0: u32, y0: u32, w: u32, h: u32) -> Option<Pixmap> {
+        let mut out = Pixmap::new_transparent(w, h)?;
+        if x0 >= self.width || y0 >= self.height {
+            return Some(out);
+        }
+        let copy_w = w.min(self.width - x0) as usize;
+        let copy_h = h.min(self.height - y0) as usize;
+        let sw = self.width as usize;
+        let dw = w as usize;
+        for row in 0..copy_h {
+            let src_off = ((y0 as usize + row) * sw + x0 as usize) * 4;
+            let dst_off = row * dw * 4;
+            out.data[dst_off..dst_off + copy_w * 4]
+                .copy_from_slice(&self.data[src_off..src_off + copy_w * 4]);
+        }
+        Some(out)
+    }
+
+    /// ISO 32000 §11.4.5: remove a non-isolated transparency group's initial backdrop `backdrop`
+    /// using the accumulated group-only alpha `group_alpha` so the resulting `(C_g, alpha_g)`
+    /// composites cleanly over the parent backdrop without double-counting it.
+    pub fn remove_non_isolated_backdrop(&mut self, backdrop: &Pixmap, group_alpha: &[u8]) {
+        let n = (self.width as usize) * (self.height as usize);
+        if group_alpha.len() < n || backdrop.data.len() < n * 4 {
+            return;
+        }
+        for i in 0..n {
+            let off = i * 4;
+            let ga_u8 = group_alpha[i];
+            if ga_u8 == 0 {
+                self.data[off] = 0;
+                self.data[off + 1] = 0;
+                self.data[off + 2] = 0;
+                self.data[off + 3] = 0;
+                continue;
+            }
+            let ag = ga_u8 as f32 / 255.0;
+            let a0 = backdrop.data[off + 3] as f32 / 255.0;
+            if a0 > 0.0005 {
+                let k = a0 / ag - a0;
+                for ch in 0..3 {
+                    let cn = self.data[off + ch] as f32 / 255.0;
+                    let c0 = backdrop.data[off + ch] as f32 / 255.0;
+                    let cg = (cn + (cn - c0) * k).clamp(0.0, 1.0);
+                    self.data[off + ch] = (cg * 255.0 + 0.5) as u8;
+                }
+            }
+            self.data[off + 3] = ga_u8;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fill_path_knockout(
         &mut self,
@@ -86,7 +579,35 @@ impl Pixmap {
         clip: Option<&ClipMask>,
         knockout: bool,
     ) {
-        if path.is_empty() || alpha <= 0.0 {
+        self.fill_path_ex(
+            path,
+            rule,
+            color_rgb,
+            alpha,
+            blend_mode,
+            clip,
+            knockout,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_path_ex(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+        backdrop: Option<&Pixmap>,
+        mut group_alpha: Option<&mut [u8]>,
+        mut group_shape: Option<&mut [u8]>,
+    ) {
+        if path.is_empty() || (!knockout && alpha <= 0.0 && group_shape.is_none()) {
             return;
         }
         let w = self.width as usize;
@@ -108,8 +629,11 @@ impl Pixmap {
             return;
         }
 
+        let track_group = group_alpha.is_some() || group_shape.is_some();
+
         // Fast path: axis-aligned opaque rectangle covering [x_min..x_max] x [y_min..y_max].
         if !knockout
+            && !track_group
             && blend_mode == BlendMode::Normal
             && alpha >= 0.999
             && path_covers_rect(path, x_min as f64, y_min as f64, x_max as f64, y_max as f64)
@@ -177,7 +701,7 @@ impl Pixmap {
 
         // Fast O(E + W) 4x4 subpixel prefix-sum rasterizer for massive paths (e.g. `ovillo` with
         // 1M edges): avoids O(E log E) crossing sorting completely while running strips in parallel.
-        if edges.len() >= 2048 && row_count >= 8 {
+        if !track_group && edges.len() >= 2048 && row_count >= 8 {
             const STRIP_H: usize = 8;
             const SUB_X: usize = 4;
             const SUB_Y: usize = 4;
@@ -261,6 +785,9 @@ impl Pixmap {
                                     alpha,
                                     blend_mode,
                                     knockout,
+                                    backdrop,
+                                    None,
+                                    None,
                                 );
                             }
                         }
@@ -324,6 +851,9 @@ impl Pixmap {
                                     alpha,
                                     blend_mode,
                                     knockout,
+                                    backdrop,
+                                    None,
+                                    None,
                                 );
                             }
                         }
@@ -351,31 +881,11 @@ impl Pixmap {
             Vec::new()
         };
 
-        let paint_row = |y: usize, row_data: &mut [u8], cov: &mut [f32], xings: &mut Vec<(f64, i32)>, band_edges: Option<&[usize]>| {
-            cov.fill(0.0);
-            match band_edges {
-                Some(idxs) => rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, cov, xings),
-                None => rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, cov, xings),
-            }
-            composite_row_cov(
-                y,
-                w,
-                x_min,
-                cov,
-                row_data,
-                clip_slice,
-                color_rgb,
-                alpha,
-                blend_mode,
-                knockout,
-            );
-        };
-
         let start_byte = y_min * w * 4;
         let end_byte = y_max * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
-        let parallel = row_count >= 64 && edges.len() >= 128;
-        if use_buckets {
+        let parallel = !track_group && row_count >= 64 && edges.len() >= 128;
+        if use_buckets && !track_group {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
                 .enumerate()
@@ -387,7 +897,24 @@ impl Pixmap {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
                     for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
-                        paint_row(y_min + bi * BAND_H + dy, row_data, &mut cov, &mut xings, Some(idxs));
+                        let y = y_min + bi * BAND_H + dy;
+                        cov.fill(0.0);
+                        rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
+                        composite_row_cov(
+                            y,
+                            w,
+                            x_min,
+                            &cov,
+                            row_data,
+                            clip_slice,
+                            color_rgb,
+                            alpha,
+                            blend_mode,
+                            knockout,
+                            backdrop,
+                            None,
+                            None,
+                        );
                     }
                 });
         } else if parallel {
@@ -398,14 +925,62 @@ impl Pixmap {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
                     for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
-                        paint_row(y_min + bi * BAND_H + dy, row_data, &mut cov, &mut xings, None);
+                        let y = y_min + bi * BAND_H + dy;
+                        cov.fill(0.0);
+                        rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
+                        composite_row_cov(
+                            y,
+                            w,
+                            x_min,
+                            &cov,
+                            row_data,
+                            clip_slice,
+                            color_rgb,
+                            alpha,
+                            blend_mode,
+                            knockout,
+                            backdrop,
+                            None,
+                            None,
+                        );
                     }
                 });
         } else {
             let mut cov = vec![0.0f32; x_max - x_min];
             let mut xings = Vec::with_capacity(32);
             for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
-                paint_row(y_min + dy, row_data, &mut cov, &mut xings, None);
+                let y = y_min + dy;
+                let row_off = y * w;
+                cov.fill(0.0);
+                if use_buckets {
+                    let idxs = &band_buckets[dy / BAND_H];
+                    if !idxs.is_empty() {
+                        rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
+                    }
+                } else {
+                    rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
+                }
+                let ga_row = group_alpha
+                    .as_deref_mut()
+                    .and_then(|s| s.get_mut(row_off..row_off + w));
+                let gs_row = group_shape
+                    .as_deref_mut()
+                    .and_then(|s| s.get_mut(row_off..row_off + w));
+                composite_row_cov(
+                    y,
+                    w,
+                    x_min,
+                    &cov,
+                    row_data,
+                    clip_slice,
+                    color_rgb,
+                    alpha,
+                    blend_mode,
+                    knockout,
+                    backdrop,
+                    ga_row,
+                    gs_row,
+                );
             }
         }
     }
@@ -429,7 +1004,25 @@ impl Pixmap {
         mode: BlendMode,
         clip: Option<&ClipMask>,
     ) {
-        if dst_x >= self.width || dst_y >= self.height || alpha <= 0.0 {
+        self.composite_over_at_ex(src, dst_x, dst_y, alpha, mode, clip, false, None, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_over_at_ex(
+        &mut self,
+        src: &Pixmap,
+        dst_x: u32,
+        dst_y: u32,
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+        backdrop: Option<&Pixmap>,
+        src_shape: Option<&[u8]>,
+        mut dst_group_alpha: Option<&mut [u8]>,
+        mut dst_group_shape: Option<&mut [u8]>,
+    ) {
+        if dst_x >= self.width || dst_y >= self.height || (!knockout && alpha <= 0.0 && dst_group_shape.is_none()) {
             return;
         }
         let copy_w = src.width.min(self.width - dst_x) as usize;
@@ -444,35 +1037,120 @@ impl Pixmap {
             let src_row_off = sy * sw;
             for sx in 0..copy_w {
                 let soff = (src_row_off + sx) * 4;
-                let sa = (src.data[soff + 3] as f32 / 255.0) * alpha;
-                if sa <= 0.0005 {
-                    continue;
-                }
                 let dx = dst_x as usize + sx;
                 let ca = clip_slice
                     .map(|cs| cs[dst_row_off + dx] as f32 / 255.0)
                     .unwrap_or(1.0);
-                let eff_a = sa * ca;
-                if eff_a <= 0.0005 {
+                if ca <= 0.0005 {
                     continue;
                 }
+                let shape_s = src_shape
+                    .map(|s| s[src_row_off + sx] as f32 / 255.0)
+                    .unwrap_or_else(|| src.data[soff + 3] as f32 / 255.0);
+                let m = (shape_s * ca).clamp(0.0, 1.0);
+                let sa = ((src.data[soff + 3] as f32 / 255.0) * alpha).clamp(0.0, 1.0);
+                let eff_a = sa * ca;
+
+                if m > 0.0005 {
+                    if let Some(ref mut dgs) = dst_group_shape {
+                        let idx = dst_row_off + dx;
+                        let old_f = dgs[idx] as f32 / 255.0;
+                        let new_f = old_f + m - old_f * m;
+                        dgs[idx] = (new_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+                if eff_a > 0.0005 {
+                    if let Some(ref mut dga) = dst_group_alpha {
+                        let idx = dst_row_off + dx;
+                        let old_a = dga[idx] as f32 / 255.0;
+                        let new_a = old_a + eff_a - old_a * eff_a;
+                        dga[idx] = (new_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+
                 let doff = (dst_row_off + dx) * 4;
-                let bd = [
-                    self.data[doff] as f32 / 255.0,
-                    self.data[doff + 1] as f32 / 255.0,
-                    self.data[doff + 2] as f32 / 255.0,
-                    self.data[doff + 3] as f32 / 255.0,
-                ];
                 let srgb = [
                     src.data[soff] as f32 / 255.0,
                     src.data[soff + 1] as f32 / 255.0,
                     src.data[soff + 2] as f32 / 255.0,
                 ];
-                let out = blend_pixel(bd, srgb, eff_a, mode);
-                self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                if knockout {
+                    if m <= 0.0005 {
+                        continue;
+                    }
+                    let c_eff = if mode != BlendMode::Normal {
+                        if let Some(bd) = backdrop {
+                            if doff + 3 < bd.data.len() {
+                                let ba = bd.data[doff + 3] as f32 / 255.0;
+                                if ba > 0.0005 {
+                                    let brgb = [
+                                        bd.data[doff] as f32 / 255.0,
+                                        bd.data[doff + 1] as f32 / 255.0,
+                                        bd.data[doff + 2] as f32 / 255.0,
+                                    ];
+                                    let bl = mode.apply_rgb(brgb, srgb);
+                                    let inv_ba = 1.0 - ba;
+                                    [
+                                        inv_ba * srgb[0] + ba * bl[0],
+                                        inv_ba * srgb[1] + ba * bl[1],
+                                        inv_ba * srgb[2] + ba * bl[2],
+                                    ]
+                                } else {
+                                    srgb
+                                }
+                            } else {
+                                srgb
+                            }
+                        } else {
+                            srgb
+                        }
+                    } else {
+                        srgb
+                    };
+                    let dst_a = self.data[doff + 3] as f32 / 255.0;
+                    let inv = 1.0 - m;
+                    let out_a = inv * dst_a + eff_a;
+                    if out_a <= 1e-6 {
+                        self.data[doff] = 0;
+                        self.data[doff + 1] = 0;
+                        self.data[doff + 2] = 0;
+                        self.data[doff + 3] = 0;
+                    } else {
+                        let w_src = eff_a / out_a;
+                        let w_dst = (inv * dst_a) / out_a;
+                        self.data[doff] = ((c_eff[0] * w_src
+                            + (self.data[doff] as f32 / 255.0) * w_dst)
+                            * 255.0
+                            + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        self.data[doff + 1] = ((c_eff[1] * w_src
+                            + (self.data[doff + 1] as f32 / 255.0) * w_dst)
+                            * 255.0
+                            + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        self.data[doff + 2] = ((c_eff[2] * w_src
+                            + (self.data[doff + 2] as f32 / 255.0) * w_dst)
+                            * 255.0
+                            + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        self.data[doff + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                } else {
+                    if eff_a <= 0.0005 {
+                        continue;
+                    }
+                    let bd = [
+                        self.data[doff] as f32 / 255.0,
+                        self.data[doff + 1] as f32 / 255.0,
+                        self.data[doff + 2] as f32 / 255.0,
+                        self.data[doff + 3] as f32 / 255.0,
+                    ];
+                    let out = blend_pixel(bd, srgb, eff_a, mode);
+                    self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -1954,8 +2632,12 @@ fn composite_row_cov(
     alpha: f32,
     blend_mode: BlendMode,
     knockout: bool,
+    backdrop: Option<&Pixmap>,
+    mut group_alpha_row: Option<&mut [u8]>,
+    mut group_shape_row: Option<&mut [u8]>,
 ) {
     let row_off = y * w;
+    let src_a = alpha.clamp(0.0, 1.0);
     for (dx, &c) in cov.iter().enumerate() {
         if c <= 0.0 {
             continue;
@@ -1965,24 +2647,86 @@ fn composite_row_cov(
             Some(cs) => cs[row_off + x] as f32 / 255.0,
             None => 1.0,
         };
-        let eff_a = c * alpha * clip_a;
-        if eff_a <= 0.0005 {
+        let m = (c * clip_a).clamp(0.0, 1.0);
+        if m <= 0.0005 {
             continue;
+        }
+        if let Some(ref mut gs) = group_shape_row {
+            let old_f = gs[x] as f32 / 255.0;
+            let new_f = old_f + m - old_f * m;
+            gs[x] = (new_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        let eff_a = m * src_a;
+        if eff_a > 0.0005 {
+            if let Some(ref mut ga) = group_alpha_row {
+                let old_a = ga[x] as f32 / 255.0;
+                let new_a = old_a + eff_a - old_a * eff_a;
+                ga[x] = (new_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
         }
         let off = x * 4;
         if knockout {
-            let m = (c * clip_a).clamp(0.0, 1.0);
+            let c_eff = if blend_mode != BlendMode::Normal {
+                if let Some(bd) = backdrop {
+                    let boff = (row_off + x) * 4;
+                    if boff + 3 < bd.data.len() {
+                        let ba = bd.data[boff + 3] as f32 / 255.0;
+                        if ba > 0.0005 {
+                            let brgb = [
+                                bd.data[boff] as f32 / 255.0,
+                                bd.data[boff + 1] as f32 / 255.0,
+                                bd.data[boff + 2] as f32 / 255.0,
+                            ];
+                            let bl = blend_mode.apply_rgb(brgb, color_rgb);
+                            let inv_ba = 1.0 - ba;
+                            [
+                                inv_ba * color_rgb[0] + ba * bl[0],
+                                inv_ba * color_rgb[1] + ba * bl[1],
+                                inv_ba * color_rgb[2] + ba * bl[2],
+                            ]
+                        } else {
+                            color_rgb
+                        }
+                    } else {
+                        color_rgb
+                    }
+                } else {
+                    color_rgb
+                }
+            } else {
+                color_rgb
+            };
+            let dst_a = row_data[off + 3] as f32 / 255.0;
             let inv = 1.0 - m;
-            let src_a = alpha.clamp(0.0, 1.0);
-            row_data[off] =
-                ((color_rgb[0] * 255.0 * m + row_data[off] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
-            row_data[off + 1] =
-                ((color_rgb[1] * 255.0 * m + row_data[off + 1] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
-            row_data[off + 2] =
-                ((color_rgb[2] * 255.0 * m + row_data[off + 2] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
-            row_data[off + 3] =
-                ((src_a * 255.0 * m + row_data[off + 3] as f32 * inv) + 0.5).clamp(0.0, 255.0) as u8;
+            let out_a = inv * dst_a + eff_a;
+            if out_a <= 1e-6 {
+                row_data[off] = 0;
+                row_data[off + 1] = 0;
+                row_data[off + 2] = 0;
+                row_data[off + 3] = 0;
+            } else {
+                let w_src = eff_a / out_a;
+                let w_dst = (inv * dst_a) / out_a;
+                row_data[off] = ((c_eff[0] * w_src + (row_data[off] as f32 / 255.0) * w_dst)
+                    * 255.0
+                    + 0.5)
+                    .clamp(0.0, 255.0) as u8;
+                row_data[off + 1] = ((c_eff[1] * w_src
+                    + (row_data[off + 1] as f32 / 255.0) * w_dst)
+                    * 255.0
+                    + 0.5)
+                    .clamp(0.0, 255.0) as u8;
+                row_data[off + 2] = ((c_eff[2] * w_src
+                    + (row_data[off + 2] as f32 / 255.0) * w_dst)
+                    * 255.0
+                    + 0.5)
+                    .clamp(0.0, 255.0) as u8;
+                row_data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
         } else {
+            if eff_a <= 0.0005 {
+                continue;
+            }
             let bd = [
                 row_data[off] as f32 / 255.0,
                 row_data[off + 1] as f32 / 255.0,

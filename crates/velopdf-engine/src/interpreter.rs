@@ -43,12 +43,19 @@ pub(crate) struct RenderCache {
     pattern_tile: HashMap<(ObjRef, u32, u32, u64), Arc<Pixmap>>,
 }
 
+pub(crate) struct DecodedSMask {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) alpha: Vec<u8>,
+    pub(crate) matte: Option<Vec<f64>>,
+}
+
 /// Cross-page persistent render caches owned by `Document` so multi-page scroll/jump
 /// (`pergamino`, `infinito`) reuses decoded fonts, Form XObjects, and soft masks.
 pub(crate) struct SessionRenderCache {
     pub(crate) font_cache: HashMap<ObjRef, Arc<LoadedFont>>,
     pub(crate) form_cache: RenderCache,
-    pub(crate) smask_img_cache: HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
+    pub(crate) smask_img_cache: HashMap<ObjRef, Arc<DecodedSMask>>,
     pub(crate) next_scope: u64,
 }
 
@@ -153,7 +160,7 @@ pub(crate) fn render_page_internal(
     let total_rot = ((page.rotate + extra_rotate_deg) % 360 + 360) % 360;
     let base_ctm = build_page_ctm(vb, vw, vh, width as f64, height as f64, total_rot);
 
-    let contents_bytes = collect_page_contents(doc, &page.dict)?;
+    let contents_sources = collect_page_content_streams(doc, &page.dict)?;
     // Keep resource-name-to-font mapping page-local so identical resource names (e.g. `/F1`)
     // on different pages never collide, while `session.font_cache` (keyed by ObjRef) persists.
     let mut named_font_cache: HashMap<u64, HashMap<String, ActiveFont>> = HashMap::new();
@@ -162,7 +169,7 @@ pub(crate) fn render_page_internal(
     let form_cache = &mut session.form_cache;
     let smask_img_cache = &mut session.smask_img_cache;
 
-    if !contents_bytes.is_empty() {
+    if !contents_sources.is_empty() {
         let mut interp = Interpreter {
             doc,
             pixmap: &mut pixmap,
@@ -201,11 +208,14 @@ pub(crate) fn render_page_internal(
             type3_saw_d0: false,
             type3_wx: None,
             knockout: false,
+            group_backdrop: None,
+            group_alpha: None,
+            group_shape: None,
             active_forms: Vec::new(),
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
         };
-        let _ = interp.execute_stream(&contents_bytes, &page.resources);
+        let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
 
     render_annotations(
@@ -236,34 +246,25 @@ fn build_page_ctm(vb: [f64; 4], vw: f64, vh: f64, pw: f64, ph: f64, rot: i32) ->
     mat_mul(mat_mul(t_origin, r_mat), scale_flip)
 }
 
-fn collect_page_contents(doc: &Document, page_dict: &Dict) -> Result<Vec<u8>> {
+fn collect_page_content_streams(
+    doc: &Document,
+    page_dict: &Dict,
+) -> Result<Vec<(PdfStream, Option<ObjRef>)>> {
     let Some(contents) = page_dict.get("Contents") else {
         return Ok(Vec::new());
     };
     let resolved = doc.resolve(contents)?;
     match resolved {
-        PdfObject::Stream(stm) => match doc.decode_stream(&stm, contents.as_ref()) {
-            Ok(bytes) => Ok(bytes),
-            Err(PdfError::FilterError(_)) => Ok(Vec::new()),
-            Err(e) => Err(e),
-        },
+        PdfObject::Stream(stm) => Ok(vec![(stm, contents.as_ref())]),
         PdfObject::Array(arr) => {
-            let mut combined = Vec::new();
+            let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let r = item.as_ref();
                 if let Ok(PdfObject::Stream(stm)) = doc.resolve(&item) {
-                    if let Ok(decoded) = doc.decode_stream(&stm, r) {
-                        if combined.len().saturating_add(decoded.len())
-                            > doc.limits.max_stream_decode_bytes
-                        {
-                            return Err(PdfError::LimitExceeded("combined page contents"));
-                        }
-                        combined.extend_from_slice(&decoded);
-                        combined.push(b'\n');
-                    }
+                    out.push((stm, r));
                 }
             }
-            Ok(combined)
+            Ok(out)
         }
         _ => Ok(Vec::new()),
     }
@@ -279,7 +280,7 @@ fn render_annotations(
     named_font_cache: &mut HashMap<u64, HashMap<String, ActiveFont>>,
     next_scope: &mut u64,
     form_cache: &mut RenderCache,
-    smask_img_cache: &mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
+    smask_img_cache: &mut HashMap<ObjRef, Arc<DecodedSMask>>,
 ) {
     let Some(annots_obj) = page.dict.get("Annots") else {
         return;
@@ -457,6 +458,9 @@ fn render_annotations(
                         type3_saw_d0: false,
             type3_wx: None,
                         knockout: false,
+                        group_backdrop: None,
+                        group_alpha: None,
+                        group_shape: None,
                         active_forms: Vec::new(),
                         active_patterns: Vec::new(),
                         active_type3: Vec::new(),
@@ -515,6 +519,9 @@ fn render_annotations(
             type3_saw_d0: false,
             type3_wx: None,
             knockout: false,
+            group_backdrop: None,
+            group_alpha: None,
+            group_shape: None,
             active_forms: Vec::new(),
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
@@ -539,7 +546,7 @@ struct Interpreter<'a> {
     res_scope: u64,
     next_scope: &'a mut u64,
     form_cache: &'a mut RenderCache,
-    smask_img_cache: &'a mut HashMap<ObjRef, Arc<(u32, u32, Vec<u8>)>>,
+    smask_img_cache: &'a mut HashMap<ObjRef, Arc<DecodedSMask>>,
     limits: &'a Limits,
     op_count: usize,
     form_op_count: usize,
@@ -558,6 +565,9 @@ struct Interpreter<'a> {
     type3_saw_d0: bool,
     type3_wx: Option<f64>,
     knockout: bool,
+    group_backdrop: Option<Arc<Pixmap>>,
+    group_alpha: Option<Vec<u8>>,
+    group_shape: Option<Vec<u8>>,
     active_forms: Vec<ObjRef>,
     active_patterns: Vec<ObjRef>,
     active_type3: Vec<String>,
@@ -585,10 +595,255 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Execute a page's `/Contents` stream(s). Small streams are concatenated as usual so
+    /// split tokens across `/Contents [...]` work seamlessly; large pure-`FlateDecode` streams
+    /// (>= 2 MiB compressed, e.g. `abismo` 519 MiB or `helipuerto` 876 MiB) are streamed in
+    /// 4 MiB sliding windows using O(1) RAM while enforcing zip-bomb ratio limits.
+    fn execute_page_contents(
+        &mut self,
+        streams: &[(PdfStream, Option<ObjRef>)],
+        resources: &Dict,
+    ) -> Result<()> {
+        let total_raw: usize = streams.iter().map(|(s, _)| s.data_len).sum();
+        let can_stream_direct = total_raw >= 16 * 1024 * 1024
+            && streams.iter().all(|(s, _)| {
+                let rd = self.doc.resolve_stream_filter_dict(&s.dict);
+                let (filters, parms) = extract_filters(&rd);
+                let is_plain_flate = filters.len() == 1
+                    && (filters[0] == "FlateDecode" || filters[0] == "Fl")
+                    && parms
+                        .first()
+                        .and_then(|p| *p)
+                        .and_then(|d| d.get("Predictor"))
+                        .and_then(|o| o.as_int())
+                        .unwrap_or(1)
+                        == 1;
+                is_plain_flate || filters.is_empty()
+            });
+
+        if can_stream_direct {
+            let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
+            let mut buf: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 65_536);
+            let mut total_decoded = 0usize;
+            let mut target_fill = 4 * 1024 * 1024usize;
+            // Bomb protection: genuinely large compressed PDFs (>= 16 MiB) allow up to 20× expansion capped at 2 GiB.
+            let decode_cap = total_raw
+                .saturating_mul(20)
+                .min(2 * 1024 * 1024 * 1024);
+
+            for (idx, (stm, obj_ref)) in streams.iter().enumerate() {
+                let rd = self.doc.resolve_stream_filter_dict(&stm.dict);
+                let (filters, _) = extract_filters(&rd);
+                let is_last_stream = idx + 1 == streams.len();
+                let owned_raw;
+                let raw_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
+                    s
+                } else {
+                    owned_raw = self.doc.raw_stream_bytes(stm, *obj_ref);
+                    &owned_raw
+                };
+
+                if filters.is_empty() {
+                    total_decoded = total_decoded.saturating_add(raw_slice.len());
+                    if total_decoded > decode_cap {
+                        self.flush_pending_clip_fill();
+                        return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
+                    }
+                    buf.extend_from_slice(raw_slice);
+                    buf.push(b'\n');
+                    self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream)?;
+                } else {
+                    use std::io::Read;
+                    let mut dec = flate2::read::ZlibDecoder::new(raw_slice);
+                    let mut tmp = vec![0u8; 256 * 1024];
+                    loop {
+                        let mut hit_eof = false;
+                        while buf.len() < target_fill {
+                            match dec.read(&mut tmp) {
+                                Ok(0) => {
+                                    hit_eof = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    total_decoded = total_decoded.saturating_add(n);
+                                    if total_decoded > decode_cap {
+                                        self.flush_pending_clip_fill();
+                                        return Err(PdfError::LimitExceeded(
+                                            "FlateDecode bomb limit",
+                                        ));
+                                    }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    hit_eof = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if hit_eof {
+                            buf.push(b'\n');
+                            self.drain_stream_buffer(
+                                &mut buf,
+                                &mut operands,
+                                resources,
+                                is_last_stream,
+                            )?;
+                            break;
+                        }
+                        let before_len = buf.len();
+                        self.drain_stream_buffer(&mut buf, &mut operands, resources, false)?;
+                        if buf.len() == before_len {
+                            // Single token/array spans > target_fill: grow window up to 32 MiB.
+                            if target_fill >= 32 * 1024 * 1024 {
+                                self.flush_pending_clip_fill();
+                                return Err(PdfError::LimitExceeded("oversized content token"));
+                            }
+                            target_fill = (target_fill * 2).min(32 * 1024 * 1024);
+                        } else {
+                            target_fill = 4 * 1024 * 1024;
+                        }
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                self.drain_stream_buffer(&mut buf, &mut operands, resources, true)?;
+            }
+            self.flush_pending_clip_fill();
+            return Ok(());
+        }
+
+        // Standard path for small/multi-filter page contents.
+        let mut combined = Vec::new();
+        for (stm, obj_ref) in streams {
+            match self.doc.decode_stream(stm, *obj_ref) {
+                Ok(decoded) => {
+                    if combined.len().saturating_add(decoded.len())
+                        > self.limits.max_stream_decode_bytes
+                    {
+                        return Err(PdfError::LimitExceeded("combined page contents"));
+                    }
+                    if streams.len() == 1 {
+                        return self.execute_stream(&decoded, resources);
+                    }
+                    combined.extend_from_slice(&decoded);
+                    combined.push(b'\n');
+                }
+                Err(PdfError::FilterError(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !combined.is_empty() {
+            self.execute_stream(&combined, resources)?;
+        }
+        Ok(())
+    }
+
+    fn drain_stream_buffer(
+        &mut self,
+        buf: &mut Vec<u8>,
+        operands: &mut Vec<PdfObject>,
+        resources: &Dict,
+        eof: bool,
+    ) -> Result<()> {
+        let op_limit = 200_000_000usize;
+        let mut lex = Lexer::new(buf, 0, self.limits);
+        let safe_margin = if eof { 0 } else { 65_536 };
+        let mut last_safe_pos = 0usize;
+
+        loop {
+            if !eof && buf.len().saturating_sub(lex.pos) < safe_margin {
+                break;
+            }
+            let pos_before = lex.pos;
+            let Some(tok) = lex.read_content_token()? else {
+                last_safe_pos = lex.pos;
+                break;
+            };
+            match tok {
+                ContentToken::Keyword(op_bytes) => {
+                    self.op_count += 1;
+                    if self.depth > 0 {
+                        self.form_op_count += 1;
+                        if self.form_op_count > 2_000_000 {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded(
+                                "form content stream operator count",
+                            ));
+                        }
+                    }
+                    if self.op_count > op_limit {
+                        self.flush_pending_clip_fill();
+                        return Err(PdfError::LimitExceeded("content stream operator count"));
+                    }
+                    if op_bytes == b"BI" {
+                        self.flush_pending_clip_fill();
+                        self.handle_inline_image(&mut lex, resources)?;
+                        operands.clear();
+                        last_safe_pos = lex.pos;
+                        continue;
+                    }
+                    if let Ok(op) = std::str::from_utf8(op_bytes) {
+                        self.exec_op(op, operands, resources)?;
+                    }
+                    operands.clear();
+                    last_safe_pos = lex.pos;
+                }
+                ContentToken::Int(v) => {
+                    operands.push(PdfObject::Int(v));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                    last_safe_pos = lex.pos;
+                }
+                ContentToken::Real(v) => {
+                    operands.push(PdfObject::Real(v));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                    last_safe_pos = lex.pos;
+                }
+                ContentToken::SimpleName(s) => {
+                    operands.push(PdfObject::Name(s.to_owned()));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                    last_safe_pos = lex.pos;
+                }
+                ContentToken::Token(other) => {
+                    if let Token::Keyword(op) = other {
+                        self.op_count += 1;
+                        if self.op_count > op_limit {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded("content stream operator count"));
+                        }
+                        self.exec_op(&op, operands, resources)?;
+                        operands.clear();
+                        last_safe_pos = lex.pos;
+                    } else if let Ok(obj) = lex.parse_object_from_token(other, 0) {
+                        operands.push(obj);
+                        if operands.len() > 4096 {
+                            operands.drain(..2048);
+                        }
+                        last_safe_pos = lex.pos;
+                    } else {
+                        last_safe_pos = pos_before;
+                        break;
+                    }
+                }
+            }
+        }
+        if last_safe_pos > 0 {
+            buf.drain(..last_safe_pos);
+        }
+        Ok(())
+    }
+
     fn execute_stream(&mut self, data: &[u8], resources: &Dict) -> Result<()> {
         if self.depth > self.limits.max_recursion_depth {
             return Err(PdfError::LimitExceeded("content stream recursion depth"));
         }
+        let op_limit = 200_000_000usize;
         let mut lex = Lexer::new(data, 0, self.limits);
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
 
@@ -603,7 +858,7 @@ impl<'a> Interpreter<'a> {
                             return Err(PdfError::LimitExceeded("form content stream operator count"));
                         }
                     }
-                    if self.op_count > self.limits.max_content_ops {
+                    if self.op_count > op_limit {
                         self.flush_pending_clip_fill();
                         return Err(PdfError::LimitExceeded("content stream operator count"));
                     }
@@ -639,7 +894,7 @@ impl<'a> Interpreter<'a> {
                 ContentToken::Token(other) => {
                     if let Token::Keyword(op) = other {
                         self.op_count += 1;
-                        if self.op_count > self.limits.max_content_ops {
+                        if self.op_count > op_limit {
                             self.flush_pending_clip_fill();
                             return Err(PdfError::LimitExceeded("content stream operator count"));
                         }
@@ -1180,8 +1435,235 @@ impl<'a> Interpreter<'a> {
             self.pending_clip = None;
             return Ok(());
         }
-        let dev_path = self.current_path.transform(self.gstate.ctm);
         let hidden = self.is_hidden();
+
+        // Zero-allocation fast path for zero-length or sub-pixel round-cap strokes
+        // (`x y m h S` / `x y m x y l S`), e.g. AutoCAD hatch point clouds (`helipuerto` 26M dots):
+        // bypasses path cloning, polygon approximation, and scanline edge building completely.
+        if !hidden
+            && !do_fill
+            && do_stroke
+            && self.pending_clip.is_none()
+            && !self.knockout
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && self.gstate.stroke_pattern.is_none()
+            && !self.gstate.stroke_cs.is_none()
+            && self.gstate.stroke.cap == LineCap::Round
+            && self.gstate.stroke.dash_array.is_empty()
+            && self.gstate.smask.is_none()
+            && self.current_path.subpaths.len() <= 8
+        {
+            let ctm = self.gstate.ctm;
+            let sx = ctm[0].hypot(ctm[1]);
+            let sy = ctm[2].hypot(ctm[3]);
+            // Only use circular splat when CTM is nearly isotropic (no heavy skew/anisotropy).
+            let max_s = sx.max(sy);
+            let min_s = sx.min(sy);
+            let dot = (ctm[0] * ctm[2] + ctm[1] * ctm[3]).abs();
+            if min_s > 1e-12 && max_s <= min_s * 1.05 && dot <= 1e-3 * sx * sy {
+                let scale = (sx * sy).sqrt();
+                let short_thresh = 0.05 / scale;
+                let all_tiny_dots = self.current_path.subpaths.iter().all(|sp| {
+                    sp.points.len() == 1
+                        || (sp.points.len() == 2
+                            && (sp.points[0].0 - sp.points[1].0).abs() <= short_thresh
+                            && (sp.points[0].1 - sp.points[1].1).abs() <= short_thresh)
+                });
+                if all_tiny_dots {
+                    let (dev_w, subpx_alpha) = if self.gstate.stroke.width <= 0.0 {
+                        (1.0, 1.0f32)
+                    } else {
+                        let dw = self.gstate.stroke.width * scale;
+                        if dw < 0.5 {
+                            (0.5, (dw / 0.5).clamp(0.1, 1.0) as f32)
+                        } else {
+                            (dw.min(2000.0), 1.0f32)
+                        }
+                    };
+                    let r_dev = dev_w * 0.5;
+                    if r_dev <= 8.0 {
+                        self.flush_pending_clip_fill();
+                        let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                        let eff_alpha = self.gstate.stroke_alpha * subpx_alpha;
+                        let clip_ref = self.gstate.clip.as_deref();
+                        for sp in &self.current_path.subpaths {
+                            let (ux, uy) = if sp.points.len() == 2 {
+                                (
+                                    (sp.points[0].0 + sp.points[1].0) * 0.5,
+                                    (sp.points[0].1 + sp.points[1].1) * 0.5,
+                                )
+                            } else {
+                                sp.points[0]
+                            };
+                            let (cx, cy) = mat_transform_point(ctm, ux, uy);
+                            self.pixmap.splat_round_dot(
+                                cx,
+                                cy,
+                                r_dev,
+                                rgb,
+                                eff_alpha,
+                                self.gstate.blend_mode,
+                                clip_ref,
+                            );
+                        }
+                        self.current_path.clear();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Zero-allocation fast path for small axis-aligned filled rectangles (`x y w h re f` or
+        // 4-corner `m l l l h f`), e.g. AutoCAD hatch squares (`helipuerto`) or 1M buildings (`abismo`).
+        if !hidden
+            && do_fill
+            && !do_stroke
+            && self.pending_clip.is_none()
+            && !self.knockout
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && self.gstate.fill_pattern.is_none()
+            && !self.gstate.fill_cs.is_none()
+            && self.gstate.smask.is_none()
+            && self.current_path.subpaths.len() == 1
+        {
+            let ctm = self.gstate.ctm;
+            let axis_aligned = (ctm[1].abs() < 1e-9 && ctm[2].abs() < 1e-9)
+                || (ctm[0].abs() < 1e-9 && ctm[3].abs() < 1e-9);
+            if axis_aligned {
+                let pts = &self.current_path.subpaths[0].points;
+                let m = if pts.len() == 4 {
+                    4
+                } else if pts.len() == 5
+                    && (pts[0].0 - pts[4].0).abs() < 1e-6
+                    && (pts[0].1 - pts[4].1).abs() < 1e-6
+                {
+                    4
+                } else {
+                    0
+                };
+                if m == 4 {
+                    let is_rect = (0..4).all(|i| {
+                        let a = pts[i];
+                        let b = pts[(i + 1) & 3];
+                        (a.0 - b.0).abs() < 1e-6 || (a.1 - b.1).abs() < 1e-6
+                    });
+                    if is_rect {
+                        let mut dx0 = f64::INFINITY;
+                        let mut dy0 = f64::INFINITY;
+                        let mut dx1 = f64::NEG_INFINITY;
+                        let mut dy1 = f64::NEG_INFINITY;
+                        for &(ux, uy) in &pts[..4] {
+                            let (px, py) = mat_transform_point(ctm, ux, uy);
+                            dx0 = dx0.min(px);
+                            dy0 = dy0.min(py);
+                            dx1 = dx1.max(px);
+                            dy1 = dy1.max(py);
+                        }
+                        if (dx1 - dx0) <= 32.0 && (dy1 - dy0) <= 32.0 {
+                            self.flush_pending_clip_fill();
+                            let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+                            self.pixmap.splat_rect(
+                                dx0,
+                                dy0,
+                                dx1,
+                                dy1,
+                                rgb,
+                                self.gstate.fill_alpha,
+                                self.gstate.blend_mode,
+                                self.gstate.clip.as_deref(),
+                            );
+                            self.current_path.clear();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct zero-`Subpath`-alloc stroke fast path for massive thin vector paths
+        // (e.g. `abismo` quadtree with > 1M stroked rectangles in one path): skips building
+        // millions of join/cap `Subpath` allocations and rasterizes edges directly in parallel.
+        if !hidden
+            && !do_fill
+            && do_stroke
+            && self.pending_clip.is_none()
+            && self.gstate.stroke_pattern.is_none()
+            && !self.gstate.stroke_cs.is_none()
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && self.current_path.subpaths.len() >= 10_000
+        {
+            let ctm = self.gstate.ctm;
+            let sx = ctm[0].hypot(ctm[1]);
+            let sy = ctm[2].hypot(ctm[3]);
+            let scale = (sx * sy).sqrt().max(1e-12);
+            let (user_w, subpx_alpha) = if self.gstate.stroke.width <= 0.0 {
+                (1.0 / scale, 1.0f32)
+            } else {
+                let dw = self.gstate.stroke.width * scale;
+                if dw < 0.5 {
+                    (0.5 / scale, (dw / 0.5).clamp(0.1, 1.0) as f32)
+                } else {
+                    (self.gstate.stroke.width.min(2000.0 / scale), 1.0f32)
+                }
+            };
+            let dash_alpha_opt: Option<f32> = if self.gstate.stroke.dash_array.is_empty()
+                || !self.gstate.stroke.dash_array.iter().any(|&d| d > 0.0)
+            {
+                Some(1.0)
+            } else {
+                let mut pat: Vec<f64> = self
+                    .gstate
+                    .stroke
+                    .dash_array
+                    .iter()
+                    .map(|&d| d.max(0.0))
+                    .collect();
+                if pat.len() % 2 == 1 {
+                    let cp = pat.clone();
+                    pat.extend(cp);
+                }
+                let period_u: f64 = pat.iter().sum();
+                if period_u > 0.0 && period_u * scale < 0.5 {
+                    let cap_ext = match self.gstate.stroke.cap {
+                        LineCap::Butt => 0.0,
+                        LineCap::Square | LineCap::Round => user_w,
+                    };
+                    let mut eff_off = 0.0;
+                    for (i, &d) in pat.iter().enumerate() {
+                        if i % 2 == 1 {
+                            eff_off += (d - cap_ext).max(0.0);
+                        }
+                    }
+                    Some(((period_u - eff_off) / period_u).clamp(0.0, 1.0) as f32)
+                } else {
+                    None
+                }
+            };
+            if let Some(da) = dash_alpha_opt {
+                if user_w * scale <= 2.5 {
+                    self.flush_pending_clip_fill();
+                    let eff_clip = self.effective_clip();
+                    let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                    self.pixmap.stroke_thin_path_direct(
+                        &self.current_path,
+                        ctm,
+                        user_w * 0.5,
+                        rgb,
+                        self.gstate.stroke_alpha * subpx_alpha * da,
+                        self.gstate.blend_mode,
+                        eff_clip.as_deref(),
+                        self.knockout,
+                    );
+                    self.current_path.clear();
+                    return Ok(());
+                }
+            }
+        }
+
+        let dev_path = self.current_path.transform(self.gstate.ctm);
 
         if !hidden && (do_fill || do_stroke) {
             let do_fill =
@@ -1199,6 +1681,8 @@ impl<'a> Interpreter<'a> {
                 && self.gstate.fill_pattern.is_none()
                 && self.gstate.smask.is_none()
                 && !self.knockout
+                && self.group_alpha.is_none()
+                && self.group_shape.is_none()
                 && self.gstate.blend_mode == BlendMode::Normal
                 && self.gstate.fill_alpha >= 0.999
             {
@@ -1275,11 +1759,18 @@ impl<'a> Interpreter<'a> {
                             true,
                         );
                     }
-                    self.pixmap.composite_over(
+                    self.pixmap.composite_over_at_ex(
                         &ko,
+                        0,
+                        0,
                         1.0,
                         self.gstate.blend_mode,
                         eff_clip.as_deref(),
+                        self.knockout,
+                        self.group_backdrop.as_deref(),
+                        None,
+                        self.group_alpha.as_deref_mut(),
+                        self.group_shape.as_deref_mut(),
                     );
                 }
             } else {
@@ -1295,7 +1786,7 @@ impl<'a> Interpreter<'a> {
                         }
                     } else {
                         let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
-                        self.pixmap.fill_path_knockout(
+                        self.pixmap.fill_path_ex(
                             &dev_path,
                             rule,
                             rgb,
@@ -1303,6 +1794,9 @@ impl<'a> Interpreter<'a> {
                             self.gstate.blend_mode,
                             eff_clip.as_deref(),
                             self.knockout,
+                            self.group_backdrop.as_deref(),
+                            self.group_alpha.as_deref_mut(),
+                            self.group_shape.as_deref_mut(),
                         );
                     }
                 }
@@ -1331,7 +1825,7 @@ impl<'a> Interpreter<'a> {
                         }
                     } else {
                         let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
-                        self.pixmap.fill_path_knockout(
+                        self.pixmap.fill_path_ex(
                             &outline,
                             FillRule::NonZero,
                             rgb,
@@ -1339,6 +1833,9 @@ impl<'a> Interpreter<'a> {
                             self.gstate.blend_mode,
                             eff_clip.as_deref(),
                             self.knockout,
+                            self.group_backdrop.as_deref(),
+                            self.group_alpha.as_deref_mut(),
+                            self.group_shape.as_deref_mut(),
                         );
                     }
                 }
@@ -1585,6 +2082,9 @@ impl<'a> Interpreter<'a> {
             type3_saw_d0: false,
             type3_wx: None,
             knockout: false,
+            group_backdrop: None,
+            group_alpha: None,
+            group_shape: None,
             active_forms: self.active_forms.clone(),
             active_patterns: self.active_patterns.clone(),
             active_type3: self.active_type3.clone(),
@@ -1681,14 +2181,42 @@ impl<'a> Interpreter<'a> {
                     if let Some(sh_dict) = sh_res.as_dict() {
                         if let Some(sh) = self.parse_shading(sh_dict, sh_obj.as_ref(), resources) {
                             let eff_ctm = mat_mul(pmat, self.initial_ctm);
-                            sh.render(
-                                self.pixmap,
-                                eff_ctm,
-                                paint_alpha,
-                                self.gstate.blend_mode,
-                                Some(mask),
-                                self.limits,
-                            );
+                            if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
+                                if let Some(mut tmp) =
+                                    Pixmap::new_transparent(self.pixmap.width, self.pixmap.height)
+                                {
+                                    sh.render(
+                                        &mut tmp,
+                                        eff_ctm,
+                                        1.0,
+                                        BlendMode::Normal,
+                                        Some(mask),
+                                        self.limits,
+                                    );
+                                    self.pixmap.composite_over_at_ex(
+                                        &tmp,
+                                        0,
+                                        0,
+                                        paint_alpha,
+                                        self.gstate.blend_mode,
+                                        None,
+                                        self.knockout,
+                                        self.group_backdrop.as_deref(),
+                                        None,
+                                        self.group_alpha.as_deref_mut(),
+                                        self.group_shape.as_deref_mut(),
+                                    );
+                                }
+                            } else {
+                                sh.render(
+                                    self.pixmap,
+                                    eff_ctm,
+                                    paint_alpha,
+                                    self.gstate.blend_mode,
+                                    Some(mask),
+                                    self.limits,
+                                );
+                            }
                         }
                     }
                 }
@@ -1864,6 +2392,9 @@ impl<'a> Interpreter<'a> {
                                         type3_saw_d0: false,
                                         type3_wx: None,
                                         knockout: false,
+                                        group_backdrop: None,
+                                        group_alpha: None,
+                                        group_shape: None,
                                         active_forms: self.active_forms.clone(),
                                         active_patterns: self.active_patterns.clone(),
                                         active_type3: self.active_type3.clone(),
@@ -1994,6 +2525,9 @@ impl<'a> Interpreter<'a> {
                                         type3_saw_d0: false,
             type3_wx: None,
                                         knockout: false,
+                                        group_backdrop: None,
+                                        group_alpha: None,
+                                        group_shape: None,
                                         active_forms: self.active_forms.clone(),
                                         active_patterns: self.active_patterns.clone(),
                                         active_type3: self.active_type3.clone(),
@@ -2136,6 +2670,9 @@ impl<'a> Interpreter<'a> {
                                     type3_saw_d0: false,
                                     type3_wx: None,
                                     knockout: false,
+                                    group_backdrop: None,
+                                    group_alpha: None,
+                                    group_shape: None,
                                     active_forms: self.active_forms.clone(),
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
@@ -2276,6 +2813,9 @@ impl<'a> Interpreter<'a> {
                                         type3_saw_d0: false,
             type3_wx: None,
                                         knockout: false,
+                                        group_backdrop: None,
+                                        group_alpha: None,
+                                        group_shape: None,
                                         active_forms: self.active_forms.clone(),
                                         active_patterns: self.active_patterns.clone(),
                                         active_type3: self.active_type3.clone(),
@@ -2296,13 +2836,18 @@ impl<'a> Interpreter<'a> {
                             }
                         }
 
-                        self.pixmap.composite_over_at(
+                        self.pixmap.composite_over_at_ex(
                             &temp_pix,
                             mx0,
                             my0,
                             paint_alpha,
                             self.gstate.blend_mode,
                             Some(mask),
+                            self.knockout,
+                            self.group_backdrop.as_deref(),
+                            None,
+                            self.group_alpha.as_deref_mut(),
+                            self.group_shape.as_deref_mut(),
                         );
                     }
                 }
@@ -2352,10 +2897,12 @@ impl<'a> Interpreter<'a> {
         }
         let resolved = match obj {
             PdfObject::Name(n) => match n.as_str() {
-                "DeviceGray" | "G" => return ColorSpace::DeviceGray,
-                "DeviceRGB" | "RGB" => return ColorSpace::DeviceRGB,
-                "DeviceCMYK" | "CMYK" => return ColorSpace::DeviceCMYK,
+                "DeviceGray" => return ColorSpace::DeviceGray,
+                "DeviceRGB" => return ColorSpace::DeviceRGB,
+                "DeviceCMYK" => return ColorSpace::DeviceCMYK,
                 other => {
+                    // ISO 32000 §8.6.2: short names like /G, /RGB, /CMYK are only abbreviations
+                    // in inline images; in content streams check /Resources /ColorSpace first.
                     if let Some(cs_map) = resources
                         .get("ColorSpace")
                         .and_then(|o| self.doc.resolve(o).ok())
@@ -2366,7 +2913,11 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    return ColorSpace::DeviceRGB;
+                    return match other {
+                        "G" => ColorSpace::DeviceGray,
+                        "CMYK" => ColorSpace::DeviceCMYK,
+                        _ => ColorSpace::DeviceRGB,
+                    };
                 }
             },
             other => self.doc.resolve(other).unwrap_or(PdfObject::Null),
@@ -3111,32 +3662,48 @@ impl<'a> Interpreter<'a> {
                 dict,
                 resources: font_res,
             } => {
+                // Type 3 fonts can have arbitrary /FontMatrix scales (e.g. [1 0 0 1 0 0] with
+                // 0.12 Tf), so never apply LoadedFont subpixel culling before dispatching them.
                 return self.draw_type3_text(&dict, bytes, &font_res);
             }
             ActiveFont::Loaded(f) => f,
         };
-        let is_vert = font.is_vertical;
         let tfs = self.gstate.font_size;
-        let th = self.gstate.horiz_scale / 100.0;
-        let tr = self.gstate.text_rise;
         let trm_mode = self.gstate.text_render_mode;
         let hidden = self.is_hidden();
+        let ctm_scale = (self.gstate.ctm[0].hypot(self.gstate.ctm[1])
+            * self.gstate.ctm[2].hypot(self.gstate.ctm[3]))
+        .sqrt();
+        let tm_scale = (self.text_matrix[0].hypot(self.text_matrix[1])
+            * self.text_matrix[2].hypot(self.text_matrix[3]))
+        .sqrt();
+        let glyph_px_est = (tfs.abs() * tm_scale * ctm_scale).max(0.0);
+        // Sub-half-pixel visible non-clipping text (`< 0.5 px` tall, e.g. deep zoom labels in
+        // `abismo`): skip immediately before incrementing `text_steps` or touching clip state.
+        // Note: hidden OCG text MUST still advance `self.text_matrix` (`capa_texto`).
+        if !hidden && glyph_px_est < 0.5 && trm_mode == 0 {
+            return Ok(());
+        }
+
+        let is_vert = font.is_vertical;
+        let th = self.gstate.horiz_scale / 100.0;
+        let tr = self.gstate.text_rise;
         let eff_clip = if !hidden && trm_mode != 3 {
             self.effective_clip()
         } else {
             None
         };
-
-        let ctm_scale = (self.gstate.ctm[0].hypot(self.gstate.ctm[1])
-            * self.gstate.ctm[2].hypot(self.gstate.ctm[3]))
-        .sqrt();
-        let glyph_px_est = (tfs.abs() * ctm_scale).max(0.0);
         let skip_tiny = glyph_px_est < 0.05 && trm_mode == 0;
+        let pw = self.pixmap.width as f64;
+        let ph = self.pixmap.height as f64;
+        let pad = glyph_px_est.max(4.0) * 3.0;
+        let glyph_limit = MAX_GLYPH_DRAWS;
+        let step_limit = 200_000usize;
 
         let mut i = 0;
         while i < bytes.len() {
             self.text_steps += 1;
-            if self.glyph_draws >= MAX_GLYPH_DRAWS || self.text_steps >= 200_000 {
+            if self.glyph_draws >= glyph_limit || self.text_steps >= step_limit {
                 break;
             }
             let (code, adv_bytes) = font.next_code(bytes, i);
@@ -3150,8 +3717,9 @@ impl<'a> Interpreter<'a> {
                 t_state[5] = tr - (font.dw2[0] / 1000.0) * tfs;
             }
             let trm = mat_mul(mat_mul(t_state, self.text_matrix), self.gstate.ctm);
+            let on_screen = trm[4] >= -pad && trm[4] <= pw + pad && trm[5] >= -pad && trm[5] <= ph + pad;
 
-            if !hidden && !skip_tiny && trm_mode != 3 {
+            if !hidden && !skip_tiny && trm_mode != 3 && (on_screen || matches!(trm_mode, 4..=7)) {
                 self.glyph_draws += 1;
                 let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
                 if !outline.is_empty() {
@@ -3174,7 +3742,7 @@ impl<'a> Interpreter<'a> {
                             }
                         } else {
                             let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
-                            self.pixmap.fill_path_knockout(
+                            self.pixmap.fill_path_ex(
                                 &dev_outline,
                                 FillRule::NonZero,
                                 rgb,
@@ -3182,6 +3750,9 @@ impl<'a> Interpreter<'a> {
                                 self.gstate.blend_mode,
                                 eff_clip.as_deref(),
                                 self.knockout,
+                                self.group_backdrop.as_deref(),
+                                self.group_alpha.as_deref_mut(),
+                                self.group_shape.as_deref_mut(),
                             );
                         }
                     }
@@ -3218,7 +3789,7 @@ impl<'a> Interpreter<'a> {
                                 }
                             } else {
                                 let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
-                                self.pixmap.fill_path_knockout(
+                                self.pixmap.fill_path_ex(
                                     &st,
                                     FillRule::NonZero,
                                     rgb,
@@ -3226,6 +3797,9 @@ impl<'a> Interpreter<'a> {
                                     self.gstate.blend_mode,
                                     eff_clip.as_deref(),
                                     self.knockout,
+                                    self.group_backdrop.as_deref(),
+                                    self.group_alpha.as_deref_mut(),
+                                    self.group_shape.as_deref_mut(),
                                 );
                             }
                         }
@@ -3356,10 +3930,26 @@ impl<'a> Interpreter<'a> {
                             if let Ok(data) = self.doc.decode_stream(&stm, proc_ref) {
                                 self.active_type3.push(gname.clone());
                                 let t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
-                                let glyph_ctm = mat_mul(
-                                    mat_mul(mat_mul(font_mat, t_state), self.text_matrix),
-                                    self.gstate.ctm,
-                                );
+                                let glyph_to_user =
+                                    mat_mul(mat_mul(font_mat, t_state), self.text_matrix);
+                                let glyph_ctm = mat_mul(glyph_to_user, self.gstate.ctm);
+                                // ISO 32000 §9.6.5: Type 3 charprocs inherit graphics state stroke
+                                // parameters (line width, cap, join, miter, dash) from user space;
+                                // rescale from user space into glyph space so final width matches.
+                                let g_scale = (glyph_to_user[0].hypot(glyph_to_user[1])
+                                    + glyph_to_user[2].hypot(glyph_to_user[3]))
+                                    * 0.5;
+                                let inv_scale = if g_scale.is_finite() && g_scale > 1e-9 {
+                                    1.0 / g_scale
+                                } else {
+                                    1.0
+                                };
+                                let mut t3_stroke = self.gstate.stroke.clone();
+                                t3_stroke.width *= inv_scale;
+                                for d in &mut t3_stroke.dash_array {
+                                    *d *= inv_scale;
+                                }
+                                t3_stroke.dash_phase *= inv_scale;
                                 let mut sub = Interpreter {
                                     doc: self.doc,
                                     pixmap: self.pixmap,
@@ -3375,6 +3965,7 @@ impl<'a> Interpreter<'a> {
                                         fill_alpha: self.gstate.fill_alpha,
                                         stroke_alpha: self.gstate.stroke_alpha,
                                         blend_mode: self.gstate.blend_mode,
+                                        stroke: t3_stroke,
                                         ..Default::default()
                                     },
                                     gstate_stack: Vec::new(),
@@ -3407,6 +3998,9 @@ impl<'a> Interpreter<'a> {
                                     type3_saw_d0: false,
                                     type3_wx: None,
                                     knockout: self.knockout,
+                                    group_backdrop: self.group_backdrop.clone(),
+                                    group_alpha: None,
+                                    group_shape: None,
                                     active_forms: self.active_forms.clone(),
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
@@ -3456,14 +4050,40 @@ impl<'a> Interpreter<'a> {
             return;
         };
         let eff_clip = self.effective_clip();
-        sh.render(
-            self.pixmap,
-            self.gstate.ctm,
-            self.gstate.fill_alpha,
-            self.gstate.blend_mode,
-            eff_clip.as_deref(),
-            self.limits,
-        );
+        if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
+            if let Some(mut tmp) = Pixmap::new_transparent(self.pixmap.width, self.pixmap.height) {
+                sh.render(
+                    &mut tmp,
+                    self.gstate.ctm,
+                    1.0,
+                    BlendMode::Normal,
+                    eff_clip.as_deref(),
+                    self.limits,
+                );
+                self.pixmap.composite_over_at_ex(
+                    &tmp,
+                    0,
+                    0,
+                    self.gstate.fill_alpha,
+                    self.gstate.blend_mode,
+                    None,
+                    self.knockout,
+                    self.group_backdrop.as_deref(),
+                    None,
+                    self.group_alpha.as_deref_mut(),
+                    self.group_shape.as_deref_mut(),
+                );
+            }
+        } else {
+            sh.render(
+                self.pixmap,
+                self.gstate.ctm,
+                self.gstate.fill_alpha,
+                self.gstate.blend_mode,
+                eff_clip.as_deref(),
+                self.limits,
+            );
+        }
     }
 
     fn parse_shading(
@@ -3849,7 +4469,13 @@ impl<'a> Interpreter<'a> {
         // own contents (and inherited stroke/fill defaults), never on the caller's backdrop,
         // blend mode, alpha, or soft mask. Caching its rasterized Pixmap turns exponential
         // DAGs (`5^N` in `fractal`) into O(depth) linear work with exact compositing.
-        if has_group && is_isolated && form_res_owned.is_some() {
+        if has_group
+            && is_isolated
+            && !self.knockout
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && form_res_owned.is_some()
+        {
             if let (Some(r), Some(bbox)) = (obj_ref, bbox_opt) {
                 let bx0 = bbox[0].min(bbox[2]);
                 let by0 = bbox[1].min(bbox[3]);
@@ -3929,6 +4555,9 @@ impl<'a> Interpreter<'a> {
                                 type3_saw_d0: false,
                                 type3_wx: None,
                                 knockout: is_knockout,
+                                group_backdrop: None,
+                                group_alpha: None,
+                                group_shape: None,
                                 active_forms: self.active_forms.clone(),
                                 active_patterns: self.active_patterns.clone(),
                                 active_type3: self.active_type3.clone(),
@@ -3986,6 +4615,7 @@ impl<'a> Interpreter<'a> {
         if has_group
             && (is_isolated
                 || is_knockout
+                || self.knockout
                 || saved.fill_alpha < 0.999
                 || saved.blend_mode != BlendMode::Normal)
         {
@@ -3996,7 +4626,29 @@ impl<'a> Interpreter<'a> {
                 Some((0, 0, self.pixmap.width, self.pixmap.height))
             };
             if let Some((gx0, gy0, gx1, gy1)) = roi {
-                if let Some(mut group_pix) = Pixmap::new_transparent(gx1 - gx0, gy1 - gy0) {
+                let gw = gx1 - gx0;
+                let gh = gy1 - gy0;
+                // ISO 32000 §11.4.5-11.4.6: a non-isolated group inherits its parent's backdrop
+                // (or the parent's initial backdrop when nested inside a knockout group).
+                let child_backdrop: Option<Arc<Pixmap>> = if !is_isolated {
+                    if self.knockout {
+                        self.group_backdrop
+                            .as_ref()
+                            .and_then(|bd| bd.crop(gx0, gy0, gw, gh))
+                            .map(Arc::new)
+                    } else {
+                        self.pixmap.crop(gx0, gy0, gw, gh).map(Arc::new)
+                    }
+                } else {
+                    None
+                };
+                let non_iso_non_ko = !is_isolated && !is_knockout && child_backdrop.is_some();
+                let group_pix_opt = if non_iso_non_ko {
+                    child_backdrop.as_ref().map(|bd| (**bd).clone())
+                } else {
+                    Pixmap::new_transparent(gw, gh)
+                };
+                if let Some(mut group_pix) = group_pix_opt {
                     let shift = [1.0, 0.0, 0.0, 1.0, -(gx0 as f64), -(gy0 as f64)];
                     let shifted_ctm = mat_mul(self.gstate.ctm, shift);
                     let shifted_initial = mat_mul(form_initial_ctm, shift);
@@ -4007,6 +4659,17 @@ impl<'a> Interpreter<'a> {
                     inherited.fill_alpha = 1.0;
                     inherited.stroke_alpha = 1.0;
                     inherited.blend_mode = BlendMode::Normal;
+                    let n_px = (gw as usize) * (gh as usize);
+                    let child_group_alpha = if non_iso_non_ko {
+                        Some(vec![0u8; n_px])
+                    } else {
+                        None
+                    };
+                    let child_group_shape = if self.knockout || self.group_shape.is_some() {
+                        Some(vec![0u8; n_px])
+                    } else {
+                        None
+                    };
                     let mut group_interp = Interpreter {
                         doc: self.doc,
                         pixmap: &mut group_pix,
@@ -4015,7 +4678,7 @@ impl<'a> Interpreter<'a> {
                         gstate_stack: Vec::new(),
                         current_path: Path::new(),
                         pending_clip: None,
-            pending_clip_fill: None,
+                        pending_clip_fill: None,
                         text_matrix: IDENTITY_MAT,
                         text_line_matrix: IDENTITY_MAT,
                         font_cache: self.font_cache,
@@ -4034,14 +4697,17 @@ impl<'a> Interpreter<'a> {
                         image_pixels_decoded: self.image_pixels_decoded,
                         depth: self.depth,
                         pattern_depth: self.pattern_depth,
-            in_pattern_mean: self.in_pattern_mean,
+                        in_pattern_mean: self.in_pattern_mean,
                         in_compat: false,
                         text_clip_path: Path::new(),
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
-            type3_wx: None,
+                        type3_wx: None,
                         knockout: is_knockout,
+                        group_backdrop: child_backdrop.clone(),
+                        group_alpha: child_group_alpha,
+                        group_shape: child_group_shape,
                         active_forms: self.active_forms.clone(),
                         active_patterns: self.active_patterns.clone(),
                         active_type3: self.active_type3.clone(),
@@ -4052,13 +4718,26 @@ impl<'a> Interpreter<'a> {
                     self.form_calls = group_interp.form_calls;
                     self.smask_calls = group_interp.smask_calls;
                     self.glyph_draws = group_interp.glyph_draws;
-                    self.pixmap.composite_over_at(
+                    let child_shape_done = group_interp.group_shape;
+                    if non_iso_non_ko {
+                        if let (Some(ref bd), Some(ref ga)) =
+                            (&child_backdrop, &group_interp.group_alpha)
+                        {
+                            group_pix.remove_non_isolated_backdrop(bd, ga);
+                        }
+                    }
+                    self.pixmap.composite_over_at_ex(
                         &group_pix,
                         gx0,
                         gy0,
                         saved.fill_alpha,
                         saved.blend_mode,
                         comp_clip.as_deref(),
+                        self.knockout,
+                        self.group_backdrop.as_deref(),
+                        child_shape_done.as_deref(),
+                        self.group_alpha.as_deref_mut(),
+                        self.group_shape.as_deref_mut(),
                     );
                 }
             }
@@ -4106,16 +4785,6 @@ impl<'a> Interpreter<'a> {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        if (w as u64) * (h as u64) > self.limits.max_image_pixels {
-            return Err(PdfError::LimitExceeded("image XObject pixel count"));
-        }
-        // Cumulative per-page decoded image budget prevents thumbnail bombs (`jpeg_progresivos`).
-        let px_count = (w as u64) * (h as u64);
-        if self.image_pixels_decoded.saturating_add(px_count) > self.limits.max_image_pixels {
-            return Ok(());
-        }
-        self.image_pixels_decoded = self.image_pixels_decoded.saturating_add(px_count);
-
         let is_mask = stm
             .dict
             .get("ImageMask")
@@ -4127,6 +4796,36 @@ impl<'a> Interpreter<'a> {
             .and_then(|o| o.as_int())
             .unwrap_or(if is_mask { 1 } else { 8 })
             .max(1) as usize;
+
+        let resolved_stm_dict = self.doc.resolve_stream_filter_dict(&stm.dict);
+        let (filters, parms) = extract_filters(&resolved_stm_dict);
+        let is_plain_flate =
+            filters.len() == 1 && (filters[0] == "FlateDecode" || filters[0] == "Fl");
+        let px_count = (w as u64) * (h as u64);
+
+        // Streaming box-downsampled FlateDecode path for oversized images (e.g. `gigapixel`
+        // 46,341×46,341 RGB = 6 GB uncompressed): decodes row-by-row in O(width) RAM directly
+        // into the projected output resolution, rejecting hostile small-payload bombs by ratio.
+        let use_streaming_downsample = is_plain_flate
+            && !is_mask
+            && bpc == 8
+            && px_count > 16_777_216
+            && w <= 100_000
+            && h <= 100_000
+            && (stm.data_len as u64) >= 512_000
+            && px_count <= (stm.data_len as u64).saturating_mul(64);
+
+        if !use_streaming_downsample {
+            if px_count > self.limits.max_image_pixels {
+                return Err(PdfError::LimitExceeded("image XObject pixel count"));
+            }
+            // Cumulative per-page decoded image budget prevents thumbnail bombs (`jpeg_progresivos`).
+            if self.image_pixels_decoded.saturating_add(px_count) > self.limits.max_image_pixels {
+                return Ok(());
+            }
+            self.image_pixels_decoded = self.image_pixels_decoded.saturating_add(px_count);
+        }
+
         let decode_arr: Option<Vec<f64>> = stm
             .dict
             .get("Decode")
@@ -4135,23 +4834,108 @@ impl<'a> Interpreter<'a> {
                 o.as_array()
                     .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
             });
-        let color_key_mask: Option<Vec<f64>> = stm
-            .dict
-            .get("Mask")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| {
-                o.as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
-            });
+        // ISO 32000 §11.6.5.3: decode optional /SMask (and its /Matte) BEFORE decoding the
+        // image itself so (1) /SMask takes precedence over /Mask and (2) /Matte can un-premultiply
+        // raw image color components in the parent image's color space.
+        let mut hi_mask_arc: Option<Arc<DecodedSMask>> = None;
+        if let Some(smask_obj) = stm.dict.get("SMask") {
+            let smask_ref = smask_obj.as_ref();
+            if let Some(r) = smask_ref {
+                if let Some(cached) = self.smask_img_cache.get(&r) {
+                    hi_mask_arc = Some(cached.clone());
+                }
+            }
+            if hi_mask_arc.is_none() {
+                if let Ok(PdfObject::Stream(sm_stm)) = self.doc.resolve(smask_obj) {
+                    if let Some(decoded_sm) = self.decode_smask_image(&sm_stm, smask_ref) {
+                        let arc = Arc::new(decoded_sm);
+                        if let Some(r) = smask_ref {
+                            if self.smask_img_cache.len() < 128 {
+                                self.smask_img_cache.insert(r, arc.clone());
+                            }
+                        }
+                        hi_mask_arc = Some(arc);
+                    }
+                }
+            }
+        }
+        let has_smask = hi_mask_arc.is_some();
+        let smask_matte: Option<(&[f64], u32, u32, &[u8])> = hi_mask_arc.as_ref().and_then(|sm| {
+            sm.matte
+                .as_deref()
+                .map(|m| (m, sm.width, sm.height, sm.alpha.as_slice()))
+        });
 
-        let resolved_stm_dict = self.doc.resolve_stream_filter_dict(&stm.dict);
-        let (filters, parms) = extract_filters(&resolved_stm_dict);
+        let color_key_mask: Option<Vec<f64>> = if !has_smask {
+            stm.dict
+                .get("Mask")
+                .and_then(|o| self.doc.resolve(o).ok())
+                .and_then(|o| {
+                    o.as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                })
+        } else {
+            None
+        };
+
         let is_jpeg = filters.iter().any(|&f| f == "DCTDecode" || f == "DCT");
         let is_jpx = filters.iter().any(|&f| f == "JPXDecode");
         let is_jbig2 = filters.iter().any(|&f| f == "JBIG2Decode");
 
         let (mut w, mut h) = (w, h);
-        let rgba = if is_jpeg {
+        let rgba = if use_streaming_downsample {
+            let cs = stm
+                .dict
+                .get("ColorSpace")
+                .map(|o| self.resolve_colorspace(o, resources, 0))
+                .unwrap_or(ColorSpace::DeviceRGB);
+            let nc = cs.n_components();
+            let dst_w = self.gstate.ctm[0]
+                .hypot(self.gstate.ctm[1])
+                .ceil()
+                .clamp(1.0, self.pixmap.width.max(1).min(2048) as f64)
+                as u32;
+            let dst_h = self.gstate.ctm[2]
+                .hypot(self.gstate.ctm[3])
+                .ceil()
+                .clamp(1.0, self.pixmap.height.max(1).min(2048) as f64)
+                as u32;
+            let tw = dst_w.min(w).max(1);
+            let th = dst_h.min(h).max(1);
+            let owned_raw;
+            let raw_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
+                s
+            } else {
+                owned_raw = self.doc.raw_stream_bytes(stm, obj_ref);
+                &owned_raw
+            };
+            let Ok(pixels) = crate::filter::decode_flate_image_downsampled(
+                raw_slice,
+                parms.first().copied().flatten(),
+                w,
+                h,
+                nc,
+                tw,
+                th,
+            ) else {
+                return Ok(());
+            };
+            w = tw;
+            h = th;
+            let fill_rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+            decode_raw_image_to_rgba(
+                w,
+                h,
+                8,
+                false,
+                fill_rgb,
+                &cs,
+                &pixels,
+                decode_arr.as_deref(),
+                color_key_mask.as_deref(),
+                smask_matte,
+            )
+        } else if is_jpeg {
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
             let pre_jpeg = decode_prefix_filters(
                 &raw,
@@ -4167,7 +4951,12 @@ impl<'a> Interpreter<'a> {
                 w = jpeg.width;
                 h = jpeg.height;
             }
-            jpeg_to_rgba(&jpeg, decode_arr.as_deref())
+            jpeg_to_rgba(
+                &jpeg,
+                decode_arr.as_deref(),
+                color_key_mask.as_deref(),
+                smask_matte,
+            )
         } else if is_jpx {
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
             let pre_jpx = decode_prefix_filters(&raw, &resolved_stm_dict, &["JPXDecode"], self.limits);
@@ -4231,6 +5020,7 @@ impl<'a> Interpreter<'a> {
                 &pixels,
                 decode_arr.as_deref(),
                 color_key_mask.as_deref(),
+                smask_matte,
             )
         } else {
             let Ok(pixels) = self.doc.decode_stream(stm, obj_ref) else {
@@ -4252,6 +5042,7 @@ impl<'a> Interpreter<'a> {
                 &pixels,
                 decode_arr.as_deref(),
                 color_key_mask.as_deref(),
+                smask_matte,
             )
         };
 
@@ -4259,8 +5050,8 @@ impl<'a> Interpreter<'a> {
         // `/Mask <ImageMaskStream>` and `/SMask <GrayImageStream>` without downsampling to image size.
         let mut hi_mask: Option<(u32, u32, Vec<u8>)> = None;
 
-        // Explicit /Mask <Stream> (honors /Decode polarity; default [0 1]: bit 0 = opaque, bit 1 = transparent)
-        if color_key_mask.is_none() {
+        // Explicit /Mask <Stream> (ignored when /SMask is present per ISO 32000 §11.6.5.3).
+        if !has_smask && color_key_mask.is_none() {
             if let Some(mask_obj) = stm.dict.get("Mask") {
                 let mask_ref = mask_obj.as_ref();
                 if let Ok(PdfObject::Stream(m_stm)) = self.doc.resolve(mask_obj) {
@@ -4301,30 +5092,6 @@ impl<'a> Interpreter<'a> {
                             }
                             hi_mask = Some((mw, mh, buf));
                         }
-                    }
-                }
-            }
-        }
-
-        // Apply optional /SMask soft mask image at its native resolution (supports DCT, JPX & 1-16 bpc).
-        let mut hi_mask_arc: Option<Arc<(u32, u32, Vec<u8>)>> = None;
-        if let Some(smask_obj) = stm.dict.get("SMask") {
-            let smask_ref = smask_obj.as_ref();
-            if let Some(r) = smask_ref {
-                if let Some(cached) = self.smask_img_cache.get(&r) {
-                    hi_mask_arc = Some(cached.clone());
-                }
-            }
-            if hi_mask_arc.is_none() {
-                if let Ok(PdfObject::Stream(sm_stm)) = self.doc.resolve(smask_obj) {
-                    if let Some(decoded_sm) = self.decode_smask_image(&sm_stm, smask_ref) {
-                        let arc = Arc::new(decoded_sm);
-                        if let Some(r) = smask_ref {
-                            if self.smask_img_cache.len() < 128 {
-                                self.smask_img_cache.insert(r, arc.clone());
-                            }
-                        }
-                        hi_mask_arc = Some(arc);
                     }
                 }
             }
@@ -4406,20 +5173,48 @@ impl<'a> Interpreter<'a> {
             }
         }
         let hi_ref = if let Some(ref arc) = hi_mask_arc {
-            Some((arc.0, arc.1, arc.2.as_slice()))
+            Some((arc.width, arc.height, arc.alpha.as_slice()))
         } else {
             hi_mask.as_ref().map(|(mw, mh, buf)| (*mw, *mh, buf.as_slice()))
         };
-        self.pixmap.draw_image_with_mask(
-            w,
-            h,
-            &rgba,
-            self.gstate.ctm,
-            self.gstate.fill_alpha,
-            self.gstate.blend_mode,
-            eff_clip.as_deref(),
-            hi_ref,
-        );
+        if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
+            if let Some(mut tmp) = Pixmap::new_transparent(self.pixmap.width, self.pixmap.height) {
+                tmp.draw_image_with_mask(
+                    w,
+                    h,
+                    &rgba,
+                    self.gstate.ctm,
+                    1.0,
+                    BlendMode::Normal,
+                    eff_clip.as_deref(),
+                    hi_ref,
+                );
+                self.pixmap.composite_over_at_ex(
+                    &tmp,
+                    0,
+                    0,
+                    self.gstate.fill_alpha,
+                    self.gstate.blend_mode,
+                    None,
+                    self.knockout,
+                    self.group_backdrop.as_deref(),
+                    None,
+                    self.group_alpha.as_deref_mut(),
+                    self.group_shape.as_deref_mut(),
+                );
+            }
+        } else {
+            self.pixmap.draw_image_with_mask(
+                w,
+                h,
+                &rgba,
+                self.gstate.ctm,
+                self.gstate.fill_alpha,
+                self.gstate.blend_mode,
+                eff_clip.as_deref(),
+                hi_ref,
+            );
+        }
         Ok(())
     }
 
@@ -4427,7 +5222,16 @@ impl<'a> Interpreter<'a> {
         &self,
         sm_stm: &PdfStream,
         sm_ref: Option<ObjRef>,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+    ) -> Option<DecodedSMask> {
+        let matte: Option<Vec<f64>> = sm_stm
+            .dict
+            .get("Matte")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| {
+                o.as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_f64()).collect::<Vec<f64>>())
+            })
+            .filter(|v| !v.is_empty());
         let sw = sm_stm
             .dict
             .get("Width")
@@ -4508,7 +5312,12 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             }
-            return Some((jpeg.width, jpeg.height, buf));
+            return Some(DecodedSMask {
+                width: jpeg.width,
+                height: jpeg.height,
+                alpha: buf,
+                matte,
+            });
         }
 
         if filters.iter().any(|&f| f == "JPXDecode") {
@@ -4528,7 +5337,12 @@ impl<'a> Interpreter<'a> {
                 };
                 buf.push(apply_dec(y));
             }
-            return Some((jpx.width, jpx.height, buf));
+            return Some(DecodedSMask {
+                width: jpx.width,
+                height: jpx.height,
+                alpha: buf,
+                matte,
+            });
         }
 
         let raw = self.doc.decode_stream(sm_stm, sm_ref).ok()?;
@@ -4565,7 +5379,12 @@ impl<'a> Interpreter<'a> {
                 buf.push(apply_dec(sample / max_val));
             }
         }
-        Some((out_w, out_h, buf))
+        Some(DecodedSMask {
+            width: out_w,
+            height: out_h,
+            alpha: buf,
+            matte,
+        })
     }
 
     fn handle_inline_image(&mut self, lex: &mut Lexer<'_>, resources: &Dict) -> Result<()> {
@@ -4784,8 +5603,15 @@ fn jpx_to_rgba(
     out
 }
 
-fn jpeg_to_rgba(j: &crate::filter::DecodedJpeg, decode: Option<&[f64]>) -> Vec<u8> {
-    let n = (j.width as usize) * (j.height as usize);
+fn jpeg_to_rgba(
+    j: &crate::filter::DecodedJpeg,
+    decode: Option<&[f64]>,
+    color_key_mask: Option<&[f64]>,
+    smask_matte: Option<(&[f64], u32, u32, &[u8])>,
+) -> Vec<u8> {
+    let w = j.width as usize;
+    let h = j.height as usize;
+    let n = w * h;
     let mut out = Vec::with_capacity(n * 4);
     let apply_dec = |raw: u8, ch: usize| -> f64 {
         let t = raw as f64 / 255.0;
@@ -4798,33 +5624,90 @@ fn jpeg_to_rgba(j: &crate::filter::DecodedJpeg, decode: Option<&[f64]>) -> Vec<u
         }
         t
     };
+    let sample_matte_alpha = |px_idx: usize| -> Option<(&[f64], f64)> {
+        let (matte, sm_w, sm_h, sm_alpha) = smask_matte?;
+        if sm_w == 0 || sm_h == 0 || w == 0 || h == 0 {
+            return None;
+        }
+        let x = px_idx % w;
+        let y = px_idx / w;
+        let sx = (x * sm_w as usize) / w;
+        let sy = (y * sm_h as usize) / h;
+        let a = sm_alpha.get(sy * sm_w as usize + sx).copied().unwrap_or(255) as f64 / 255.0;
+        Some((matte, a))
+    };
+    let unmatte = |val: f64, ch: usize, ma: Option<(&[f64], f64)>| -> f64 {
+        if let Some((matte, a)) = ma {
+            if a > 1e-6 && ch < matte.len() {
+                return (matte[ch] + (val - matte[ch]) / a).clamp(0.0, 1.0);
+            }
+        }
+        val.clamp(0.0, 1.0)
+    };
 
     match j.channels {
         1 => {
-            for &g in &j.data {
-                let v = (apply_dec(g, 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            for (idx, &g) in j.data.iter().enumerate() {
+                if let Some(mk) = color_key_mask {
+                    if mk.len() >= 2 && (g as f64) >= mk[0] && (g as f64) <= mk[1] {
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
+                }
+                let ma = sample_matte_alpha(idx);
+                let v = (unmatte(apply_dec(g, 0), 0, ma) * 255.0 + 0.5) as u8;
                 out.extend_from_slice(&[v, v, v, 255]);
             }
         }
         3 => {
-            for c in j.data.chunks_exact(3) {
+            for (idx, c) in j.data.chunks_exact(3).enumerate() {
+                if let Some(mk) = color_key_mask {
+                    if mk.len() >= 6
+                        && (c[0] as f64) >= mk[0]
+                        && (c[0] as f64) <= mk[1]
+                        && (c[1] as f64) >= mk[2]
+                        && (c[1] as f64) <= mk[3]
+                        && (c[2] as f64) >= mk[4]
+                        && (c[2] as f64) <= mk[5]
+                    {
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
+                }
+                let ma = sample_matte_alpha(idx);
                 out.extend_from_slice(&[
-                    (apply_dec(c[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (apply_dec(c[1], 1).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (apply_dec(c[2], 2).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (unmatte(apply_dec(c[0], 0), 0, ma) * 255.0 + 0.5) as u8,
+                    (unmatte(apply_dec(c[1], 1), 1, ma) * 255.0 + 0.5) as u8,
+                    (unmatte(apply_dec(c[2], 2), 2, ma) * 255.0 + 0.5) as u8,
                     255,
                 ]);
             }
         }
         4 => {
             // Note: `jpeg-decoder` already returns Adobe-inverted CMYK bytes (255 - ink) for YCCK.
-            // Wait: in PDF spec, /Decode [1 0 1 0 1 0 1 0] means raw bytes are inverted inks.
-            for c in j.data.chunks_exact(4) {
+            for (idx, c) in j.data.chunks_exact(4).enumerate() {
+                let raw = [255 - c[0], 255 - c[1], 255 - c[2], 255 - c[3]];
+                if let Some(mk) = color_key_mask {
+                    if mk.len() >= 8
+                        && (raw[0] as f64) >= mk[0]
+                        && (raw[0] as f64) <= mk[1]
+                        && (raw[1] as f64) >= mk[2]
+                        && (raw[1] as f64) <= mk[3]
+                        && (raw[2] as f64) >= mk[4]
+                        && (raw[2] as f64) <= mk[5]
+                        && (raw[3] as f64) >= mk[6]
+                        && (raw[3] as f64) <= mk[7]
+                    {
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
+                }
+                let ma = sample_matte_alpha(idx);
                 let (c0, m0, y0, k0) = (
-                    apply_dec(255 - c[0], 0),
-                    apply_dec(255 - c[1], 1),
-                    apply_dec(255 - c[2], 2),
-                    apply_dec(255 - c[3], 3),
+                    unmatte(apply_dec(raw[0], 0), 0, ma),
+                    unmatte(apply_dec(raw[1], 1), 1, ma),
+                    unmatte(apply_dec(raw[2], 2), 2, ma),
+                    unmatte(apply_dec(raw[3], 3), 3, ma),
                 );
                 let rgb = crate::color::cmyk_to_rgb(c0, m0, y0, k0);
                 out.extend_from_slice(&[
@@ -4851,6 +5734,7 @@ fn decode_raw_image_to_rgba(
     pixels: &[u8],
     decode: Option<&[f64]>,
     color_key_mask: Option<&[f64]>,
+    smask_matte: Option<(&[f64], u32, u32, &[u8])>,
 ) -> Vec<u8> {
     let n = (w as usize) * (h as usize);
     let mut out = Vec::with_capacity(n * 4);
@@ -4937,6 +5821,25 @@ fn decode_raw_image_to_rgba(
             if masked {
                 out.extend_from_slice(&[0, 0, 0, 0]);
             } else {
+                // ISO 32000 §11.6.5.3: un-premultiply /Matte in the parent image's color space
+                // before converting to RGB: c = m + (c' - m) / alpha.
+                if let Some((matte, sm_w, sm_h, sm_alpha)) = smask_matte {
+                    if !is_indexed && sm_w > 0 && sm_h > 0 && w > 0 && h > 0 {
+                        let sx = (x * sm_w as usize) / (w as usize);
+                        let sy = (y * sm_h as usize) / (h as usize);
+                        let a = sm_alpha
+                            .get(sy * sm_w as usize + sx)
+                            .copied()
+                            .unwrap_or(255) as f64
+                            / 255.0;
+                        if a > 1e-6 {
+                            for j in 0..nc.min(matte.len()) {
+                                let (lo, hi) = cs.component_range(j);
+                                comps[j] = (matte[j] + (comps[j] - matte[j]) / a).clamp(lo, hi);
+                            }
+                        }
+                    }
+                }
                 let rgb = cs.to_rgb(&comps);
                 out.extend_from_slice(&[
                     (rgb[0] * 255.0 + 0.5) as u8,
@@ -4986,10 +5889,12 @@ fn decode_prefix_filters(raw: &[u8], dict: &Dict, stop_at: &[&str], limits: &Lim
 }
 
 fn extract_color_transform(
-    dict: &Dict,
+    _dict: &Dict,
     filters: &[&str],
     parms: &[Option<&Dict>],
 ) -> Option<i64> {
+    // ISO 32000-1 Table 15: /ColorTransform is strictly a DCTDecode /DecodeParms key;
+    // top-level /ColorTransform on an Image XObject dict is non-standard and ignored by viewers.
     parms
         .iter()
         .zip(filters.iter())
@@ -4997,7 +5902,6 @@ fn extract_color_transform(
         .and_then(|(p, _)| *p)
         .and_then(|d| d.get("ColorTransform"))
         .and_then(|o| o.as_int())
-        .or_else(|| dict.get("ColorTransform").and_then(|o| o.as_int()))
 }
 
 fn normalize_inline_cs(n: &str) -> String {

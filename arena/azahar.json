@@ -1,7 +1,7 @@
 {
   "id": "azahar",
   "orden": 99,
-  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2/JPX vía hayro, Standard-14 vía pdf-standard-fonts (MIT/BSD-3-Clause)",
+  "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; DEFLATE vía flate2 (zlib-rs), JBIG2/JPX vía hayro, Standard-14 vía pdf-standard-fonts (MIT/BSD-3-Clause)",
   "autor": "fgabriel78",
   "repo": "https://github.com/fgabriel78/Azahar-PDF-Reader",
   "comando": "estandar",

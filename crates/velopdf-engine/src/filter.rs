@@ -258,19 +258,12 @@ pub fn decode_jpeg_with_options(
         data
     };
 
-    let patched: Option<Vec<u8>> = if color_transform == Some(0)
-        && trimmed.starts_with(&[0xFF, 0xD8])
-        && !has_adobe_app14(trimmed)
-    {
-        const ADOBE_APP14_NO_TRANSFORM: [u8; 16] = [
-            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00,
-            0x00, 0x00,
-        ];
-        let mut buf = Vec::with_capacity(trimmed.len() + ADOBE_APP14_NO_TRANSFORM.len());
-        buf.extend_from_slice(&trimmed[..2]);
-        buf.extend_from_slice(&ADOBE_APP14_NO_TRANSFORM);
-        buf.extend_from_slice(&trimmed[2..]);
-        Some(buf)
+    let patched: Option<Vec<u8>> = if let Some(ct) = color_transform {
+        if (ct == 0 || ct == 1) && trimmed.starts_with(&[0xFF, 0xD8]) {
+            patch_jpeg_color_transform(trimmed, ct)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -300,39 +293,455 @@ pub fn decode_jpeg_with_options(
     Err(last_err)
 }
 
-fn has_adobe_app14(data: &[u8]) -> bool {
+/// Patch a JPEG stream's headers to honor PDF `/DecodeParms /ColorTransform` (`0` = no transform
+/// for RGB/CMYK, `1` = YCbCr/YCCK). `jpeg-decoder` prioritizes SOF component IDs `(1,2,3)` as YCbCr
+/// and `(b'R',b'G',b'B')` as RGB ahead of Adobe APP14, so we rewrite 3-component IDs in SOF/SOS
+/// headers and ensure Adobe APP14 matches the requested transform.
+fn patch_jpeg_color_transform(data: &[u8], ct: i64) -> Option<Vec<u8>> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut out = data.to_vec();
+    let mut modified = false;
+    let mut saw_adobe = false;
+    let mut remap_ids: Option<([u8; 3], [u8; 3])> = None;
+
     let mut i = 2usize;
-    while i + 4 <= data.len() {
-        if data[i] != 0xFF {
-            break;
+    while i + 2 <= out.len() {
+        if out[i] != 0xFF {
+            i += 1;
+            continue;
         }
-        while i < data.len() && data[i] == 0xFF {
+        while i < out.len() && out[i] == 0xFF {
             i += 1;
         }
-        if i >= data.len() {
+        if i >= out.len() {
             break;
         }
-        let marker = data[i];
+        let marker = out[i];
         i += 1;
-        if marker == 0xDA || marker == 0xD9 {
+        if marker == 0xD9 {
             break;
         }
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
             continue;
         }
-        if i + 2 > data.len() {
+        if i + 2 > out.len() {
             break;
         }
-        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > data.len() {
+        let seg_len = u16::from_be_bytes([out[i], out[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > out.len() {
             break;
         }
-        if marker == 0xEE && seg_len >= 7 && &data[i + 2..i + 7] == b"Adobe" {
-            return true;
+
+        // SOF markers (baseline, extended, progressive, lossless)
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 8 {
+            let nf = out[i + 7] as usize;
+            if nf == 3 && seg_len >= 8 + 9 {
+                let ids = [out[i + 8], out[i + 11], out[i + 14]];
+                let target = if ct == 0 {
+                    [b'R', b'G', b'B']
+                } else {
+                    [1, 2, 3]
+                };
+                if ids != target {
+                    out[i + 8] = target[0];
+                    out[i + 11] = target[1];
+                    out[i + 14] = target[2];
+                    remap_ids = Some((ids, target));
+                    modified = true;
+                }
+            }
+        } else if marker == 0xDA {
+            // SOS marker: remap component selectors matching SOF
+            if let Some((old_ids, new_ids)) = remap_ids {
+                if seg_len >= 3 {
+                    let ns = out[i + 2] as usize;
+                    if seg_len >= 3 + ns * 2 {
+                        for k in 0..ns {
+                            let pos = i + 3 + k * 2;
+                            for c in 0..3 {
+                                if out[pos] == old_ids[c] {
+                                    out[pos] = new_ids[c];
+                                    modified = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Skip past SOS header + entropy-coded data to find any subsequent SOS scans (progressive)
+            i += seg_len;
+            while i + 1 < out.len() {
+                if out[i] == 0xFF {
+                    let next = out[i + 1];
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                        i += 2;
+                        continue;
+                    }
+                    if next == 0xFF {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        } else if marker == 0xEE && seg_len >= 14 && &out[i + 2..i + 8] == b"Adobe\0" {
+            saw_adobe = true;
+            let desired = if ct == 0 { 0u8 } else { 1u8 };
+            if out[i + 13] != desired {
+                out[i + 13] = desired;
+                modified = true;
+            }
         }
+
         i += seg_len;
     }
-    false
+
+    if !saw_adobe && ct == 0 {
+        const ADOBE_APP14_NO_TRANSFORM: [u8; 16] = [
+            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut buf = Vec::with_capacity(out.len() + ADOBE_APP14_NO_TRANSFORM.len());
+        buf.extend_from_slice(&out[..2]);
+        buf.extend_from_slice(&ADOBE_APP14_NO_TRANSFORM);
+        buf.extend_from_slice(&out[2..]);
+        return Some(buf);
+    }
+
+    if modified {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Stream-decompress an 8-bpc FlateDecode image (supporting optional PNG/TIFF predictors)
+/// directly into a box-averaged `(out_w, out_h)` downsampled buffer using O(width) RAM
+/// and 2-stage inflate/unfilter+downsample pipelining instead of materializing multi-gigabyte
+/// uncompressed images (e.g. 46341×46341 RGB).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flate_image_downsampled(
+    raw: &[u8],
+    parms: Option<&Dict>,
+    src_w: u32,
+    src_h: u32,
+    nc: usize,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || nc == 0 || nc > 4 {
+        return Err(PdfError::FilterError(
+            "invalid downsampled image dims".to_string(),
+        ));
+    }
+    let predictor = parms
+        .and_then(|p| p.get("Predictor"))
+        .and_then(|o| o.as_int())
+        .unwrap_or(1);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let tw = out_w as usize;
+    let th = out_h as usize;
+    let row_bytes = sw
+        .checked_mul(nc)
+        .ok_or(PdfError::LimitExceeded("image row size"))?;
+
+    let use_png = (10..=15).contains(&predictor);
+    let use_tiff = predictor == 2;
+    let bpp = nc;
+    let raw_stride = if use_png { row_bytes + 1 } else { row_bytes };
+
+    // Precompute source X range [sx0..sx1) for each destination column dx (zero divisions in hot loop).
+    let x_ranges: Vec<(usize, usize)> = (0..tw)
+        .map(|dx| {
+            let x0 = ((dx as u64 * sw as u64) / tw as u64) as usize;
+            let x1 = (((dx as u64 + 1) * sw as u64) / tw as u64)
+                .max(x0 as u64 + 1)
+                .min(sw as u64) as usize;
+            (x0, x1)
+        })
+        .collect();
+
+    // Batch size of ~64 rows (~8-9 MiB per batch for 46k-wide RGB) keeps inflate & filter overlapped.
+    const BATCH_ROWS: usize = 64;
+    let batch_bytes = raw_stride.saturating_mul(BATCH_ROWS);
+
+    let mut out = vec![0u8; tw * th * nc];
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(3);
+    let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = ret_tx.send(vec![0u8; batch_bytes]);
+    }
+
+    let res: Result<()> = std::thread::scope(|scope| {
+        // Producer thread: continuous single-stream zlib-rs inflate into recycled batch buffers.
+        let producer = scope.spawn(move || -> Result<()> {
+            let mut dec = ZlibDecoder::new(raw);
+            let mut rows_sent = 0usize;
+            while rows_sent < sh {
+                let mut buf = match ret_rx.recv() {
+                    Ok(b) => b,
+                    Err(_) => return Ok(()),
+                };
+                let want_rows = (sh - rows_sent).min(BATCH_ROWS);
+                let want_bytes = want_rows * raw_stride;
+                let target = &mut buf[..want_bytes];
+                let mut filled = 0usize;
+                while filled < want_bytes {
+                    match dec.read(&mut target[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(PdfError::FilterError(format!(
+                                "FlateDecode stream: {e}"
+                            )))
+                        }
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                let full_rows = (filled + raw_stride - 1) / raw_stride;
+                if filled < full_rows * raw_stride {
+                    buf[filled..full_rows * raw_stride].fill(0);
+                }
+                rows_sent += full_rows;
+                if tx.send((buf, full_rows)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        // Consumer (current thread): unfilter PNG/TIFF predictors + u32 box-average into `out`.
+        let mut prev_row = vec![0u8; row_bytes];
+        let mut cur_row = vec![0u8; row_bytes];
+        let mut accum = vec![0u32; tw * nc];
+        let mut dy = 0usize;
+        let mut sy0 = 0usize;
+        let mut sy1 = if th > 0 {
+            (sh as u64 / th as u64).max(1).min(sh as u64) as usize
+        } else {
+            0
+        };
+        let mut rows_in_band = 0u32;
+        let mut src_y = 0usize;
+
+        while let Ok((buf, n_rows)) = rx.recv() {
+            for r in 0..n_rows {
+                let row_slice = &buf[r * raw_stride..(r + 1) * raw_stride];
+                let active_row: &[u8] = if use_png {
+                    let ft = row_slice[0];
+                    let src = &row_slice[1..];
+                    unfilter_png_row(ft, src, &prev_row, &mut cur_row, bpp);
+                    std::mem::swap(&mut prev_row, &mut cur_row);
+                    &prev_row
+                } else if use_tiff {
+                    cur_row.copy_from_slice(row_slice);
+                    for i in nc..row_bytes {
+                        cur_row[i] = cur_row[i].wrapping_add(cur_row[i - nc]);
+                    }
+                    std::mem::swap(&mut prev_row, &mut cur_row);
+                    &prev_row
+                } else {
+                    row_slice
+                };
+
+                while dy < th && src_y >= sy1 {
+                    if rows_in_band > 0 {
+                        flush_downsample_row(&accum, rows_in_band, &x_ranges, nc, &mut out[dy * tw * nc..(dy + 1) * tw * nc]);
+                    }
+                    accum.fill(0);
+                    rows_in_band = 0;
+                    dy += 1;
+                    if dy < th {
+                        sy0 = ((dy as u64 * sh as u64) / th as u64) as usize;
+                        sy1 = (((dy as u64 + 1) * sh as u64) / th as u64)
+                            .max(sy0 as u64 + 1)
+                            .min(sh as u64) as usize;
+                    }
+                }
+                if dy < th && src_y >= sy0 {
+                    rows_in_band += 1;
+                    accumulate_row_u32(active_row, &x_ranges, nc, &mut accum);
+                }
+                src_y += 1;
+            }
+            let _ = ret_tx.send(buf);
+        }
+
+        if dy < th && rows_in_band > 0 {
+            flush_downsample_row(
+                &accum,
+                rows_in_band,
+                &x_ranges,
+                nc,
+                &mut out[dy * tw * nc..(dy + 1) * tw * nc],
+            );
+        }
+        drop(rx);
+        drop(ret_tx);
+        match producer.join() {
+            Ok(r) => r,
+            Err(_) => Err(PdfError::FilterError("inflate thread panicked".to_string())),
+        }
+    });
+
+    res?;
+    Ok(out)
+}
+
+#[inline]
+fn unfilter_png_row(ft: u8, src: &[u8], prev: &[u8], cur: &mut [u8], bpp: usize) {
+    let n = src.len();
+    match (ft, bpp) {
+        (0, _) => cur.copy_from_slice(src),
+        (1, 3) => {
+            let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+            for (s, c) in src.chunks_exact(3).zip(cur.chunks_exact_mut(3)) {
+                a0 = s[0].wrapping_add(a0);
+                a1 = s[1].wrapping_add(a1);
+                a2 = s[2].wrapping_add(a2);
+                c[0] = a0;
+                c[1] = a1;
+                c[2] = a2;
+            }
+        }
+        (1, _) => {
+            cur[..bpp].copy_from_slice(&src[..bpp]);
+            for i in bpp..n {
+                cur[i] = src[i].wrapping_add(cur[i - bpp]);
+            }
+        }
+        (2, _) => {
+            for ((c, &s), &p) in cur.iter_mut().zip(src.iter()).zip(prev.iter()) {
+                *c = s.wrapping_add(p);
+            }
+        }
+        (3, 3) => {
+            let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+            for ((s, p), c) in src
+                .chunks_exact(3)
+                .zip(prev.chunks_exact(3))
+                .zip(cur.chunks_exact_mut(3))
+            {
+                a0 = s[0].wrapping_add(((a0 as u16 + p[0] as u16) >> 1) as u8);
+                a1 = s[1].wrapping_add(((a1 as u16 + p[1] as u16) >> 1) as u8);
+                a2 = s[2].wrapping_add(((a2 as u16 + p[2] as u16) >> 1) as u8);
+                c[0] = a0;
+                c[1] = a1;
+                c[2] = a2;
+            }
+        }
+        (3, _) => {
+            for i in 0..bpp {
+                cur[i] = src[i].wrapping_add(prev[i] >> 1);
+            }
+            for i in bpp..n {
+                let avg = ((cur[i - bpp] as u16 + prev[i] as u16) >> 1) as u8;
+                cur[i] = src[i].wrapping_add(avg);
+            }
+        }
+        (4, 3) => {
+            let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+            let (mut c0, mut c1, mut c2) = (0u8, 0u8, 0u8);
+            for ((s, p), dst) in src
+                .chunks_exact(3)
+                .zip(prev.chunks_exact(3))
+                .zip(cur.chunks_exact_mut(3))
+            {
+                let (b0, b1, b2) = (p[0], p[1], p[2]);
+                a0 = s[0].wrapping_add(paeth(a0, b0, c0));
+                a1 = s[1].wrapping_add(paeth(a1, b1, c1));
+                a2 = s[2].wrapping_add(paeth(a2, b2, c2));
+                c0 = b0;
+                c1 = b1;
+                c2 = b2;
+                dst[0] = a0;
+                dst[1] = a1;
+                dst[2] = a2;
+            }
+        }
+        (4, _) => {
+            for i in 0..bpp {
+                cur[i] = src[i].wrapping_add(paeth(0, prev[i], 0));
+            }
+            for i in bpp..n {
+                cur[i] = src[i].wrapping_add(paeth(cur[i - bpp], prev[i], prev[i - bpp]));
+            }
+        }
+        _ => cur.copy_from_slice(src),
+    }
+}
+
+#[inline]
+fn accumulate_row_u32(row: &[u8], x_ranges: &[(usize, usize)], nc: usize, accum: &mut [u32]) {
+    match nc {
+        3 => {
+            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                let mut s0 = 0u32;
+                let mut s1 = 0u32;
+                let mut s2 = 0u32;
+                for px in row[x0 * 3..x1 * 3].chunks_exact(3) {
+                    s0 += px[0] as u32;
+                    s1 += px[1] as u32;
+                    s2 += px[2] as u32;
+                }
+                let base = dx * 3;
+                accum[base] += s0;
+                accum[base + 1] += s1;
+                accum[base + 2] += s2;
+            }
+        }
+        1 => {
+            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                let mut s0 = 0u32;
+                for &v in &row[x0..x1] {
+                    s0 += v as u32;
+                }
+                accum[dx] += s0;
+            }
+        }
+        _ => {
+            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                let base = dx * nc;
+                for sx in x0..x1 {
+                    let p = sx * nc;
+                    for c in 0..nc {
+                        accum[base + c] += row[p + c] as u32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn flush_downsample_row(
+    accum: &[u32],
+    rows_in_band: u32,
+    x_ranges: &[(usize, usize)],
+    nc: usize,
+    dst_row: &mut [u8],
+) {
+    for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+        let cnt = rows_in_band * (x1 - x0) as u32;
+        let half = cnt >> 1;
+        let base = dx * nc;
+        for c in 0..nc {
+            dst_row[base + c] = ((accum[base + c] + half) / cnt).min(255) as u8;
+        }
+    }
 }
 
 pub fn decode_flate(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result<Vec<u8>> {
@@ -410,14 +819,56 @@ fn apply_predictor(data: Vec<u8>, parms: Option<&Dict>) -> Result<Vec<u8>> {
     }
 
     if predictor == 2 {
-        // TIFF Predictor 2 (horizontal differencing)
+        // TIFF Predictor 2 (horizontal differencing), supporting 1, 2, 4, 8, and 16 bpc.
         let mut out = data;
-        if bpc == 8 {
-            for row in out.chunks_mut(row_bytes) {
-                for i in colors..row.len() {
-                    row[i] = row[i].wrapping_add(row[i - colors]);
+        match bpc {
+            8 => {
+                for row in out.chunks_mut(row_bytes) {
+                    for i in colors..row.len() {
+                        row[i] = row[i].wrapping_add(row[i - colors]);
+                    }
                 }
             }
+            16 => {
+                let stride = colors * 2;
+                for row in out.chunks_mut(row_bytes) {
+                    let mut i = stride;
+                    while i + 1 < row.len() {
+                        let cur = u16::from_be_bytes([row[i], row[i + 1]]);
+                        let left = u16::from_be_bytes([row[i - stride], row[i - stride + 1]]);
+                        let sum = cur.wrapping_add(left).to_be_bytes();
+                        row[i] = sum[0];
+                        row[i + 1] = sum[1];
+                        i += 2;
+                    }
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = ((1u16 << bpc) - 1) as u8;
+                let mut prev = vec![0u8; colors];
+                let mut tmp = vec![0u8; row_bytes];
+                for row in out.chunks_mut(row_bytes) {
+                    prev.fill(0);
+                    tmp[..row.len()].fill(0);
+                    let max_bits = row.len() * 8;
+                    for col in 0..columns {
+                        for c in 0..colors {
+                            let bit_pos = (col * colors + c) * bpc;
+                            if bit_pos + bpc > max_bits {
+                                break;
+                            }
+                            let byte_idx = bit_pos / 8;
+                            let shift = 8 - bpc - (bit_pos % 8);
+                            let diff = (row[byte_idx] >> shift) & mask;
+                            let val = diff.wrapping_add(prev[c]) & mask;
+                            prev[c] = val;
+                            tmp[byte_idx] |= val << shift;
+                        }
+                    }
+                    row.copy_from_slice(&tmp[..row.len()]);
+                }
+            }
+            _ => {}
         }
         return Ok(out);
     }

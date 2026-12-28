@@ -104,25 +104,55 @@ impl PdfFunction {
         nodes: &mut usize,
         depth: usize,
     ) -> Result<Self> {
+        let mut obj_cache = HashMap::new();
+        Self::from_object_resolved_inner(
+            obj,
+            stream_data,
+            limits,
+            resolve,
+            cache,
+            &mut obj_cache,
+            nodes,
+            depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_object_resolved_inner(
+        obj: &PdfObject,
+        stream_data: Option<&[u8]>,
+        limits: &Limits,
+        resolve: &dyn Fn(&PdfObject) -> Option<(PdfObject, Option<Vec<u8>>)>,
+        cache: &mut HashMap<ObjRef, Arc<PdfFunction>>,
+        obj_cache: &mut HashMap<ObjRef, PdfObject>,
+        nodes: &mut usize,
+        depth: usize,
+    ) -> Result<Self> {
         if depth > limits.max_recursion_depth {
             return Err(PdfError::LimitExceeded("function nesting depth"));
         }
         *nodes += 1;
-        if *nodes > 4_000 {
+        if *nodes > 25_000 {
             return Err(PdfError::LimitExceeded("function graph node count"));
         }
         let raw_dict = obj
             .as_dict()
             .ok_or_else(|| PdfError::FunctionError("function is not a dict/stream".to_string()))?;
-        // Resolve indirect references in function entries (e.g. `/Bounds 25 0 R`, `/Encode 26 0 R`).
+        // Resolve indirect references in function entries (e.g. `/Bounds 25 0 R`, `/Encode 26 0 R`),
+        // memoizing resolved indirect objects to prevent O(N*M) re-parsing of shared arrays.
         let mut owned_dict = raw_dict.clone();
         for key in [
             "FunctionType", "Domain", "Range", "Size", "BitsPerSample", "Encode", "Decode", "C0",
             "C1", "N", "Functions", "Bounds",
         ] {
             if let Some(v) = raw_dict.get(key) {
-                if v.as_ref().is_some() {
-                    if let Some((resolved, _)) = resolve(v) {
+                if let Some(r) = v.as_ref() {
+                    if let Some(cached_obj) = obj_cache.get(&r) {
+                        owned_dict.insert(key.to_string(), cached_obj.clone());
+                    } else if let Some((resolved, _)) = resolve(v) {
+                        if obj_cache.len() < 1024 {
+                            obj_cache.insert(r, resolved.clone());
+                        }
                         owned_dict.insert(key.to_string(), resolved);
                     }
                 }
@@ -191,27 +221,33 @@ impl PdfFunction {
                 for f in funcs_arr {
                     if let Some(r) = f.as_ref() {
                         if let Some(cached) = cache.get(&r) {
+                            *nodes += 1;
+                            if *nodes > 25_000 {
+                                return Err(PdfError::LimitExceeded("function graph node count"));
+                            }
                             functions.push(Arc::clone(cached));
                             continue;
                         }
                     }
                     let parsed = if let Some((res_obj, res_data)) = resolve(f) {
-                        Arc::new(PdfFunction::from_object_resolved(
+                        Arc::new(PdfFunction::from_object_resolved_inner(
                             &res_obj,
                             res_data.as_deref(),
                             limits,
                             resolve,
                             cache,
+                            obj_cache,
                             nodes,
                             depth + 1,
                         )?)
                     } else {
-                        Arc::new(PdfFunction::from_object_resolved(
+                        Arc::new(PdfFunction::from_object_resolved_inner(
                             f,
                             None,
                             limits,
                             resolve,
                             cache,
+                            obj_cache,
                             nodes,
                             depth + 1,
                         )?)

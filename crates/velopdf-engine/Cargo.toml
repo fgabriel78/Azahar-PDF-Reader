@@ -7,7 +7,7 @@ description = "Pure-Rust PDF parser and renderer engine designed for safety, acc
 
 [dependencies]
 rayon = "1.10"
-flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
 jpeg-decoder = "0.3"
 hayro-jbig2 = "0.5"
 hayro-jpeg2000 = "0.6"
