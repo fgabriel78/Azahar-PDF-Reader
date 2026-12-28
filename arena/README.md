@@ -47,7 +47,7 @@ Después ejecuta `velopdf-arena` sobre cualquiera de los PDFs generados en `./ou
 
 ## Checklist antes de abrir PR
 
-1. Copiar `arena/velopdf.json` a `medir/contrincantes/velopdf.json` en `pdf-arena` (actualizando `autor` y `repo`).
+1. Copiar `arena/azahar.json` a `medir/contrincantes/azahar.json` en `pdf-arena`.
 2. Añadir la receta de compilación en `compilar()` de `medir/arena.py` y la descripción en `TEXTO_LECTORES`.
 3. Verificar que el motor no reconoce PDFs ni semillas concretas y mantiene `#![forbid(unsafe_code)]`.
 4. Confirmar que el código está bajo licencia MIT (`LICENSE`).

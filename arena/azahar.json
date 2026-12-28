@@ -1,9 +1,9 @@
 {
-  "id": "velopdf",
+  "id": "azahar",
   "orden": 99,
   "nota": "motor propio en Rust puro (#![forbid(unsafe_code)]), paralelo con rayon; JBIG2 vía hayro-jbig2 y JPEG 2000 vía hayro-jpeg2000 (MIT/Apache-2.0)",
-  "autor": "velopdf",
-  "repo": "https://github.com/velopdf/velopdf",
+  "autor": "fgabriel78",
+  "repo": "https://github.com/fgabriel78/Azahar-PDF-Reader",
   "comando": "estandar",
   "parientes": [
     {

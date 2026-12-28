@@ -17,7 +17,7 @@ Lector de PDF ligero y multiplataforma (Windows, macOS, Linux) escrito en **Rust
 
 - **Adaptador para PDF-Arena (`velopdf-arena`)**
   - Implementa exactamente el protocolo de `medir/adaptadores/comun.h` (`motor`, `abrir`, `pagina`, salida PPM `P6` fuera del temporizador).
-  - Ficha lista en [`arena/velopdf.json`](arena/velopdf.json) e instrucciones en [`arena/README.md`](arena/README.md).
+  - Ficha lista en [`arena/azahar.json`](arena/azahar.json) e instrucciones en [`arena/README.md`](arena/README.md).
 
 - **Firma electrónica (`velopdf-sign`)**
   - Carga de certificados `.p12`/`.pfx` (RSA y ECDSA P-256/P-384) y generador de `.p12` de prueba integrado.
@@ -60,7 +60,7 @@ cargo build --release -p velopdf-arena -p velopdf-app
 - `crates/velopdf-i18n` — Traducciones tipadas (`es`, `en` + JSON externos)
 - `crates/velopdf-sign` — Firma electrónica PAdES-B / PKCS#7 y verificación
 - `crates/velopdf-app` — Interfaz de escritorio ligera (`egui`/`eframe`)
-- `arena/` — Metadatos y guía de envío a PDF-Arena
+- `arena/` — metadatos de Azahar y guía de envío a PDF-Arena
 
 ## Licencia
 
