@@ -20,18 +20,130 @@ use eframe::egui;
 
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
+const DEFAULT_INNER_W: f32 = 1280.0;
+const DEFAULT_INNER_H: f32 = 820.0;
+const MIN_INNER_W: f32 = 800.0;
+const MIN_INNER_H: f32 = 540.0;
+
+#[allow(dead_code)]
+fn compute_centered_rect(
+    work_left: f32,
+    work_top: f32,
+    work_w: f32,
+    work_h: f32,
+    side_frame: f32,
+    top_frame: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let inner_w = DEFAULT_INNER_W
+        .min((work_w - side_frame * 2.0 - 24.0).max(MIN_INNER_W))
+        .round();
+    let inner_h = DEFAULT_INNER_H
+        .min((work_h - top_frame - 24.0).max(MIN_INNER_H))
+        .round();
+
+    let outer_w = inner_w + side_frame * 2.0;
+    let visible_h = inner_h + top_frame + 1.0;
+
+    let x = (work_left + ((work_w - outer_w) * 0.5).max(0.0)).round();
+    let y = (work_top + ((work_h - visible_h) * 0.5).max(0.0)).round();
+    ([inner_w, inner_h], [x, y])
+}
+
+#[cfg(target_os = "windows")]
+fn compute_initial_window_geometry() -> ([f32; 2], Option<[f32; 2]>) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut Rect,
+            f_win_ini: u32,
+        ) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetDC(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn ReleaseDC(hwnd: *mut core::ffi::c_void, hdc: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetDeviceCaps(hdc: *mut core::ffi::c_void, index: i32) -> i32;
+    }
+
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const SM_CYCAPTION: i32 = 4;
+    const SM_CXSIZEFRAME: i32 = 32;
+    const SM_CYSIZEFRAME: i32 = 33;
+    const SM_CXPADDEDBORDER: i32 = 92;
+    const LOGPIXELSX: i32 = 88;
+
+    let mut rect = Rect::default();
+    // SAFETY: Valid Win32 queries with properly initialized stack pointers and matched GetDC/ReleaseDC.
+    let (ok, scale, side_frame, top_frame) = unsafe {
+        let ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect, 0) != 0;
+        let hdc = GetDC(core::ptr::null_mut());
+        let dpi = if !hdc.is_null() {
+            let d = GetDeviceCaps(hdc, LOGPIXELSX);
+            ReleaseDC(core::ptr::null_mut(), hdc);
+            d
+        } else {
+            96
+        };
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let padded = GetSystemMetrics(SM_CXPADDEDBORDER);
+        let cx_frame = GetSystemMetrics(SM_CXSIZEFRAME) + padded;
+        let cy_frame = GetSystemMetrics(SM_CYSIZEFRAME) + padded;
+        let cy_caption = GetSystemMetrics(SM_CYCAPTION);
+        let side_frame = cx_frame as f32 / scale;
+        let top_frame = (cy_caption + cy_frame) as f32 / scale;
+        (ok, scale, side_frame, top_frame)
+    };
+
+    if !ok || rect.right <= rect.left || rect.bottom <= rect.top {
+        return ([DEFAULT_INNER_W, DEFAULT_INNER_H], None);
+    }
+
+    let work_left = rect.left as f32 / scale;
+    let work_top = rect.top as f32 / scale;
+    let work_w = (rect.right - rect.left) as f32 / scale;
+    let work_h = (rect.bottom - rect.top) as f32 / scale;
+
+    let (inner, pos) =
+        compute_centered_rect(work_left, work_top, work_w, work_h, side_frame, top_frame);
+    (inner, Some(pos))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn compute_initial_window_geometry() -> ([f32; 2], Option<[f32; 2]>) {
+    ([DEFAULT_INNER_W, DEFAULT_INNER_H], None)
+}
+
 fn main() -> eframe::Result<()> {
     let initial_pdf = std::env::args().nth(1).map(PathBuf::from);
+    let (inner_size, initial_pos) = compute_initial_window_geometry();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Azahar PDF Reader")
-        .with_inner_size([1280.0, 820.0])
-        .with_min_inner_size([800.0, 540.0]);
+        .with_inner_size(inner_size)
+        .with_min_inner_size([MIN_INNER_W, MIN_INNER_H]);
+    if let Some(pos) = initial_pos {
+        viewport = viewport.with_position(pos);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
 
     let options = eframe::NativeOptions {
         viewport,
+        centered: initial_pos.is_none(),
+        persist_window: false,
         dithering: false,
         multisampling: 0,
         ..Default::default()
@@ -180,5 +292,23 @@ mod tests {
             text.ends_with('…'),
             "truncated tab title should end with ellipsis, got {text:?}"
         );
+    }
+
+    #[test]
+    fn centered_window_fits_inside_work_area() {
+        // Windows 11 1920x1080 @ 96 DPI with 48px taskbar -> work area 1920x1032
+        let ([iw, ih], [x, y]) = compute_centered_rect(0.0, 0.0, 1920.0, 1032.0, 8.0, 31.0);
+        assert_eq!((iw, ih), (1280.0, 820.0));
+        assert_eq!((x, y), (312.0, 90.0));
+        let top_margin = y;
+        let bottom_margin = 1032.0 - (y + ih + 31.0 + 1.0);
+        assert_eq!(top_margin, bottom_margin);
+
+        // Smaller laptop work area 1366x728 -> clamps cleanly inside
+        let ([sw, sh], [sx, sy]) = compute_centered_rect(0.0, 0.0, 1366.0, 728.0, 8.0, 31.0);
+        assert!(sw <= 1366.0 - 16.0);
+        assert!(sh <= 728.0 - 31.0);
+        assert!(sx >= 0.0 && sy >= 0.0);
+        assert!(sy + sh + 31.0 + 1.0 <= 728.0);
     }
 }
