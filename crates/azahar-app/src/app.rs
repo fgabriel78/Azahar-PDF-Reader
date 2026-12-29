@@ -4,13 +4,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use azahar_engine::{Document, Limits, PdfError};
+use azahar_engine::{pdf_rect_from_norm, Document, Limits, PdfError};
 use azahar_i18n::{TextKey, Translator};
-use azahar_sign::verify_pdf;
+use azahar_sign::{
+    add_annotations, fill_form_fields, verify_pdf, PdfAnnotation, PdfAnnotationKind,
+};
 use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
 
 use crate::bottom_bar::render_bottom_bar;
-use crate::document_tab::{CacheKey, DocTab};
+use crate::document_tab::{
+    CacheKey, DocTab, NoteDraft, PendingAnnotationKind,
+};
 use crate::home::render_home;
 use crate::outline::extract_outline;
 use crate::password_dialog::{render_password_dialog, PasswordDialogAction, PasswordDialogState};
@@ -61,6 +65,7 @@ pub struct AzaharPdfApp {
     pub sign_dialog: SignDialogState,
     pub password_dialog: PasswordDialogState,
     pub print_options: PrintOptionsDialog,
+    pub annotation_note: Option<NoteDraft>,
     pub sig_place_mode: bool,
     pub sig_place_drag: Option<(usize, [f32; 2], [f32; 2])>,
     pub print_in_progress: bool,
@@ -192,6 +197,7 @@ impl AzaharPdfApp {
             sign_dialog: SignDialogState::default(),
             password_dialog: PasswordDialogState::default(),
             print_options: PrintOptionsDialog::default(),
+            annotation_note: None,
             sig_place_mode: false,
             sig_place_drag: None,
             print_in_progress: false,
@@ -552,6 +558,170 @@ impl AzaharPdfApp {
         }
     }
 
+    pub fn save_annotated_copy_active_tab(&mut self) {
+        let Some(idx) = self.active_tab else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if tab.annotations.is_empty() {
+            let msg = self.tr.t(TextKey::AnnotationNothingToSave).to_string();
+            self.show_toast(msg, false);
+            return;
+        }
+
+        let mut annotations = Vec::with_capacity(tab.annotations.len());
+        for annotation in &tab.annotations {
+            let Ok(page) = tab.doc.page_info(annotation.page_idx) else {
+                let msg = self.tr.t_fmt(
+                    TextKey::ErrorSave,
+                    &[("msg", "could not read the annotated page")],
+                );
+                self.show_toast(msg, false);
+                return;
+            };
+            let quads = |rects: &[[f32; 4]]| {
+                rects
+                    .iter()
+                    .map(|&rect| {
+                        let pdf = pdf_rect_from_norm(&page, rect);
+                        [
+                            pdf[0], pdf[3], pdf[2], pdf[3], pdf[0], pdf[1], pdf[2], pdf[1],
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let kind = match &annotation.kind {
+                PendingAnnotationKind::Highlight { rects } => {
+                    PdfAnnotationKind::Highlight { quads: quads(rects) }
+                }
+                PendingAnnotationKind::Underline { rects } => {
+                    PdfAnnotationKind::Underline { quads: quads(rects) }
+                }
+                PendingAnnotationKind::StrikeOut { rects } => {
+                    PdfAnnotationKind::StrikeOut { quads: quads(rects) }
+                }
+                PendingAnnotationKind::Ink { points } => PdfAnnotationKind::Ink {
+                    points: points
+                        .iter()
+                        .map(|&[x, y]| {
+                            let pdf = pdf_rect_from_norm(&page, [x, y, x, y]);
+                            [pdf[0], pdf[1]]
+                        })
+                        .collect(),
+                },
+                PendingAnnotationKind::TextNote { point, contents } => {
+                    let [x, y] = *point;
+                    let x1 = (x + 0.035).min(1.0);
+                    let y1 = (y + 0.035).min(1.0);
+                    PdfAnnotationKind::TextNote {
+                        rect: pdf_rect_from_norm(&page, [x, y, x1, y1]),
+                        contents: contents.clone(),
+                    }
+                }
+            };
+            annotations.push(PdfAnnotation {
+                page_index: annotation.page_idx,
+                kind,
+            });
+        }
+
+        let default_name = tab
+            .path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| format!("{}_annotated.pdf", stem.to_string_lossy()))
+            .unwrap_or_else(|| "annotated.pdf".to_string());
+        let raw_bytes = tab.raw_bytes.clone();
+        let source_path = tab.path.clone();
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        {
+            if source_path
+                .as_ref()
+                .is_some_and(|source| paths_equal(source, &save_path))
+            {
+                let msg = self.tr.t_fmt(
+                    TextKey::ErrorSave,
+                    &[("msg", "choose a different path to preserve the original PDF")],
+                );
+                self.show_toast(msg, false);
+                return;
+            }
+            match add_annotations(&raw_bytes, &annotations)
+                .and_then(|bytes| std::fs::write(&save_path, bytes).map_err(|err| {
+                    azahar_sign::SignError::InvalidPdf(format!("failed to save PDF: {err}"))
+                }))
+            {
+                Ok(()) => {
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        tab.annotations_saved = true;
+                    }
+                    let msg = self.tr.t(TextKey::AnnotationSaveSuccess).to_string();
+                    self.show_toast(msg, true);
+                }
+                Err(err) => {
+                    let msg = self
+                        .tr
+                        .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
+                    self.show_toast(msg, false);
+                }
+            }
+        }
+    }
+
+    pub fn save_filled_form_copy_active_tab(&mut self) {
+        let Some(idx) = self.active_tab else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if !tab.has_form_changes() {
+            let msg = self.tr.t(TextKey::FormNothingToSave).to_string();
+            self.show_toast(msg, false);
+            return;
+        }
+
+        let default_name = tab
+            .path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| format!("{}_filled.pdf", stem.to_string_lossy()))
+            .unwrap_or_else(|| "filled.pdf".to_string());
+        let raw_bytes = tab.raw_bytes.clone();
+        let form_fields = tab.form_fields.clone();
+        let source_path = tab.path.clone();
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        {
+            if source_path
+                .as_ref()
+                .is_some_and(|source| paths_equal(source, &save_path))
+            {
+                let msg = self.tr.t_fmt(
+                    TextKey::ErrorSave,
+                    &[("msg", "choose a different path to preserve the original PDF")],
+                );
+                self.show_toast(msg, false);
+                return;
+            }
+            match fill_form_fields(&raw_bytes, &form_fields).and_then(|bytes| {
+                std::fs::write(&save_path, bytes).map_err(|err| {
+                    azahar_sign::SignError::InvalidPdf(format!("failed to save PDF: {err}"))
+                })
+            }) {
+                Ok(()) => {
+                    let msg = self.tr.t(TextKey::FormSaveSuccess).to_string();
+                    self.show_toast(msg, true);
+                }
+                Err(err) => {
+                    let msg = self
+                        .tr
+                        .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
+                    self.show_toast(msg, false);
+                }
+            }
+        }
+    }
+
     pub fn set_slideshow(&mut self, ctx: &egui::Context, enabled: bool) {
         let next = enabled && self.active_tab.is_some();
         if self.slideshow != next {
@@ -652,7 +822,7 @@ impl AzaharPdfApp {
     }
 
     fn handle_shortcuts_and_drop(&mut self, ctx: &egui::Context) {
-        if self.print_options.open {
+        if self.print_options.open || self.annotation_note.is_some() {
             return;
         }
 
@@ -747,7 +917,15 @@ impl AzaharPdfApp {
             }
         }
         if ctrl_s && self.active_tab.is_some() {
-            self.save_copy_active_tab();
+            let has_form_changes = self
+                .active_tab
+                .and_then(|idx| self.tabs.get(idx))
+                .is_some_and(DocTab::has_form_changes);
+            if has_form_changes {
+                self.save_filled_form_copy_active_tab();
+            } else {
+                self.save_copy_active_tab();
+            }
         }
         if ctrl_p && self.active_tab.is_some() {
             self.print_active_tab(ctx);

@@ -607,6 +607,7 @@ fn resolve_cups_range(
 /// Compute a centered destination rectangle `(dest_x, dest_y, dest_w, dest_h)`
 /// that fits `(page_w, page_h)` inside `(area_w, area_h)` while preserving
 /// aspect ratio with no clipping.
+#[cfg(any(target_os = "windows", test))]
 pub fn compute_print_fit_rect(
     page_w: u32,
     page_h: u32,

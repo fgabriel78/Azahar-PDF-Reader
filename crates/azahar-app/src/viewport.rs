@@ -4,12 +4,18 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, Sense, Stroke,
     StrokeKind,
 };
-use azahar_engine::{pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, LinkTarget};
+use azahar_engine::{
+    pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, FormFieldKind,
+    FormFieldValue, LinkTarget,
+};
 use azahar_i18n::TextKey;
 use azahar_sign::SignatureStatus;
 
 use crate::app::AzaharPdfApp;
-use crate::document_tab::{CacheKey, DocTab, LayoutMode, TextSelection};
+use crate::document_tab::{
+    AnnotationTool, CacheKey, DocTab, LayoutMode, NoteDraft, PendingAnnotation,
+    PendingAnnotationKind, TextSelection,
+};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::sidebar::SidebarTab;
 use crate::theme::{font_semibold, rich_regular, rich_semibold, AppPalette};
@@ -25,6 +31,7 @@ struct ViewportActions {
     picked_sig_rect: Option<(usize, [f64; 4])>,
     copy_selection: bool,
     print_doc: bool,
+    note_draft: Option<NoteDraft>,
     fit_width_avail: Option<f32>,
     fit_page_avail: Option<(f32, f32)>,
 }
@@ -38,6 +45,7 @@ impl Default for ViewportActions {
             picked_sig_rect: None,
             copy_selection: false,
             print_doc: false,
+            note_draft: None,
             fit_width_avail: None,
             fit_page_avail: None,
         }
@@ -212,6 +220,9 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
     if actions.print_doc {
         app.print_active_tab(&ctx);
     }
+    if let Some(note_draft) = actions.note_draft {
+        app.annotation_note = Some(note_draft);
+    }
     if let Some((page_idx, pdf_rect)) = actions.picked_sig_rect {
         app.sig_place_mode = false;
         app.sig_place_drag = None;
@@ -233,6 +244,172 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
     if actions.open_signatures_sidebar {
         app.show_sidebar = true;
         app.sidebar_tab = SidebarTab::Signatures;
+    }
+    render_annotation_note_dialog(app, &ctx, palette);
+}
+
+fn render_annotation_note_dialog(
+    app: &mut AzaharPdfApp,
+    ctx: &egui::Context,
+    palette: &AppPalette,
+) {
+    let Some(draft) = app.annotation_note.as_mut() else {
+        return;
+    };
+    let mut add_note = false;
+    let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Window::new(app.tr.t(TextKey::AnnotationNoteTitle))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.border))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.label(app.tr.t(TextKey::AnnotationNotePrompt));
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.contents)
+                    .desired_rows(4)
+                    .hint_text(app.tr.t(TextKey::AnnotationNotePlaceholder)),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !draft.contents.trim().is_empty(),
+                        egui::Button::new(app.tr.t(TextKey::AnnotationNoteAdd)),
+                    )
+                    .clicked()
+                {
+                    add_note = true;
+                }
+                if ui.button(app.tr.t(TextKey::PasswordDialogCancel)).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        app.annotation_note = None;
+    } else if add_note {
+        if let Some(draft) = app.annotation_note.take() {
+            if let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == draft.tab_id) {
+                tab.add_annotation(PendingAnnotation {
+                    page_idx: draft.page_idx,
+                    kind: PendingAnnotationKind::TextNote {
+                        point: draft.point,
+                        contents: draft.contents.trim().to_string(),
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn paint_pending_annotations(
+    tab: &mut DocTab,
+    ui: &egui::Ui,
+    page_rect: Rect,
+    page_idx: usize,
+    extra_rot: i32,
+) {
+    let text_notes = tab.page_text_notes(page_idx);
+    for (annotation_index, annotation) in tab
+        .annotations
+        .iter()
+        .enumerate()
+        .filter(|(_, annotation)| annotation.page_idx == page_idx)
+    {
+        match &annotation.kind {
+            PendingAnnotationKind::Highlight { rects } => {
+                for &nr in rects {
+                    ui.painter().rect_filled(
+                        norm_rect_to_screen(page_rect, nr, extra_rot),
+                        CornerRadius::same(1),
+                        Color32::from_rgba_unmultiplied(255, 218, 0, 88),
+                    );
+                }
+            }
+            PendingAnnotationKind::Underline { rects } => {
+                for &nr in rects {
+                    let rect = norm_rect_to_screen(page_rect, nr, extra_rot);
+                    ui.painter().line_segment(
+                        [rect.left_bottom(), rect.right_bottom()],
+                        Stroke::new(1.8, Color32::from_rgb(25, 82, 205)),
+                    );
+                }
+            }
+            PendingAnnotationKind::StrikeOut { rects } => {
+                for &nr in rects {
+                    let rect = norm_rect_to_screen(page_rect, nr, extra_rot);
+                    ui.painter().line_segment(
+                        [
+                            pos2(rect.left(), rect.center().y),
+                            pos2(rect.right(), rect.center().y),
+                        ],
+                        Stroke::new(1.8, Color32::from_rgb(205, 38, 38)),
+                    );
+                }
+            }
+            PendingAnnotationKind::Ink { points } => {
+                let screen_points = points
+                    .iter()
+                    .map(|&point| {
+                        let r =
+                            rotate_norm_rect([point[0], point[1], point[0], point[1]], extra_rot);
+                        pos2(
+                            page_rect.left() + r[0] * page_rect.width(),
+                            page_rect.top() + r[1] * page_rect.height(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if screen_points.len() >= 2 {
+                    ui.painter().add(egui::Shape::line(
+                        screen_points,
+                        Stroke::new(2.2, Color32::from_rgb(25, 82, 205)),
+                    ));
+                }
+            }
+            PendingAnnotationKind::TextNote { point, contents } => {
+                let p = rotate_norm_rect([point[0], point[1], point[0], point[1]], extra_rot);
+                let top_left = pos2(
+                    page_rect.left() + p[0] * page_rect.width(),
+                    page_rect.top() + p[1] * page_rect.height(),
+                );
+                let note_rect = Rect::from_min_size(top_left, vec2(20.0, 20.0));
+                ui.painter().rect_filled(
+                    note_rect,
+                    CornerRadius::same(2),
+                    Color32::from_rgb(255, 224, 90),
+                );
+                ui.painter().rect_stroke(
+                    note_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, Color32::from_rgb(120, 88, 20)),
+                    StrokeKind::Middle,
+                );
+                ui.interact(
+                    note_rect,
+                    ui.scope_id()
+                        .with(("pending_note", tab.id, page_idx, annotation_index)),
+                    Sense::hover(),
+                )
+                .on_hover_text(contents);
+            }
+        }
+        for (note_index, note) in text_notes.iter().enumerate() {
+            let note_rect = norm_rect_to_screen(page_rect, note.rect, extra_rot);
+            ui.interact(
+                note_rect,
+                ui.scope_id()
+                    .with(("pdf_text_note", tab.id, page_idx, note_index)),
+                Sense::hover(),
+            )
+            .on_hover_text(&note.contents);
+        }
     }
 }
 
@@ -275,7 +452,7 @@ fn norm_rect_to_screen(page_rect: Rect, norm: [f32; 4], extra_rot: i32) -> Rect 
 #[allow(clippy::too_many_arguments)]
 fn draw_page_card(
     tab: &mut DocTab,
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     palette: &AppPalette,
     tr: Option<&azahar_i18n::Translator>,
     rect: Rect,
@@ -368,6 +545,7 @@ fn draw_page_card(
     }
 
     // 2. Paint interactive text selection highlights on this page
+    paint_pending_annotations(tab, ui, rect, page_idx, extra_rot);
     if let Some(ref sel) = tab.selection {
         if sel.page_idx == page_idx {
             let sel_fill = Color32::from_rgba_unmultiplied(
@@ -626,9 +804,81 @@ fn draw_page_card(
         }
     }
 
-    // 4. Interactive text selection when Select Text tool is active (`!tab.hand_tool`)
+    // 4. Annotation tools take pointer input before text selection.
     let mut ctx_resp: Option<egui::Response> = None;
-    if !tab.hand_tool {
+    if tab.annotation_tool == AnnotationTool::Ink {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("ink_annotation", tab.id, page_idx)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let point = to_norm(pos);
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                tab.add_annotation(PendingAnnotation {
+                    page_idx,
+                    kind: PendingAnnotationKind::Ink {
+                        points: vec![point],
+                    },
+                });
+            } else if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(PendingAnnotation {
+                    kind: PendingAnnotationKind::Ink { points },
+                    ..
+                }) = tab
+                    .annotations
+                    .iter_mut()
+                    .rev()
+                    .find(|annotation| annotation.page_idx == page_idx)
+                {
+                    if let Some(last) = points.last() {
+                        if (last[0] - point[0]).abs() + (last[1] - point[1]).abs() > 0.002 {
+                            points.push(point);
+                        }
+                    }
+                }
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            let remove_single_point = tab
+                .annotations
+                .iter()
+                .rposition(|annotation| {
+                    annotation.page_idx == page_idx
+                        && matches!(&annotation.kind, PendingAnnotationKind::Ink { points } if points.len() < 2)
+                });
+            if let Some(index) = remove_single_point {
+                tab.annotations.remove(index);
+            }
+        }
+        ctx_resp = Some(resp);
+    } else if tab.annotation_tool == AnnotationTool::TextNote {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("text_note", tab.id, page_idx)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                actions.note_draft = Some(NoteDraft {
+                    tab_id: tab.id,
+                    page_idx,
+                    point: {
+                        let point = to_norm(pos);
+                        [point[0].min(0.965), point[1].min(0.965)]
+                    },
+                    contents: String::new(),
+                });
+            }
+        }
+        ctx_resp = Some(resp);
+    } else if !tab.hand_tool {
         let resp = ui.interact(
             rect,
             ui.scope_id().with(("text_sel", tab.id, page_idx)),
@@ -637,6 +887,7 @@ fn draw_page_card(
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
+
         if resp.double_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let pt_norm = to_norm(pos);
@@ -702,6 +953,8 @@ fn draw_page_card(
         ctx_resp = Some(resp);
     }
 
+    paint_form_fields(tab, ui, rect, page_idx, extra_rot);
+
     // 5. Right-click context menu on page
     if let (Some(resp), Some(tr)) = (ctx_resp, tr) {
         resp.context_menu(|ui| {
@@ -749,6 +1002,166 @@ fn draw_page_card(
                 ui.close();
             }
         });
+    }
+}
+
+fn paint_form_fields(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    page_rect: Rect,
+    page_idx: usize,
+    extra_rot: i32,
+) {
+    let field_count = tab.form_fields.len();
+    for field_idx in 0..field_count {
+        let kind = tab.form_fields[field_idx].kind.clone();
+        let name = tab.form_fields[field_idx].name.clone();
+        let field_ref = tab.form_fields[field_idx].object_ref;
+        let widgets = tab.form_fields[field_idx].widgets.clone();
+        for (widget_idx, widget) in widgets.iter().enumerate() {
+            if widget.page_idx != page_idx {
+                continue;
+            }
+            let rect = norm_rect_to_screen(page_rect, widget.rect, extra_rot).shrink(1.0);
+            if rect.width() < 5.0 || rect.height() < 5.0 {
+                continue;
+            }
+
+            let mut value = tab.form_fields[field_idx].value.clone();
+            let changed = match (&kind, &mut value) {
+                (
+                    FormFieldKind::Text {
+                        multiline,
+                        password,
+                        max_len,
+                    },
+                    FormFieldValue::Text(text),
+                ) => {
+                    let response = if *multiline {
+                        ui.put(
+                            rect,
+                            egui::TextEdit::multiline(text)
+                                .desired_width(rect.width())
+                                .desired_rows((rect.height() / 16.0).floor().max(2.0) as usize)
+                                .password(*password),
+                        )
+                    } else {
+                        ui.put(
+                            rect,
+                            egui::TextEdit::singleline(text)
+                                .desired_width(rect.width())
+                                .password(*password),
+                        )
+                    };
+                    if let Some(max_len) = max_len {
+                        let truncated = text.chars().take(*max_len).collect::<String>();
+                        if truncated != *text {
+                            *text = truncated;
+                        }
+                    }
+                    response.on_hover_text(&name).changed()
+                }
+                (FormFieldKind::CheckBox, FormFieldValue::CheckBox(checked)) => ui
+                    .put(rect, egui::Checkbox::new(checked, ""))
+                    .on_hover_text(&name)
+                    .changed(),
+                (FormFieldKind::Radio, FormFieldValue::Radio(selected)) => {
+                    let is_selected = selected.as_deref() == Some(&widget.export_value);
+                    let response = ui.put(rect, egui::RadioButton::new(is_selected, ""));
+                    let clicked = response.on_hover_text(&name).clicked();
+                    if clicked {
+                        *selected = Some(widget.export_value.clone());
+                    }
+                    clicked
+                }
+                (
+                    FormFieldKind::Choice {
+                        options,
+                        combo,
+                        multi_select,
+                    },
+                    FormFieldValue::Choice(selected),
+                ) => {
+                    let selected_text = selected
+                        .iter()
+                        .map(|value| {
+                            options
+                                .iter()
+                                .find(|option| &option.value == value)
+                                .map(|option| option.label.as_str())
+                                .unwrap_or(value)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if *combo && options.is_empty() {
+                        if selected.is_empty() {
+                            selected.push(String::new());
+                        }
+                        ui.put(
+                            rect,
+                            egui::TextEdit::singleline(&mut selected[0])
+                                .desired_width(rect.width()),
+                        )
+                        .on_hover_text(&name)
+                        .changed()
+                    } else {
+                        let mut changed = false;
+                        let response =
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                ui.set_min_size(rect.size());
+                                egui::ComboBox::from_id_salt((
+                                    "form_choice",
+                                    tab.id,
+                                    field_ref,
+                                    widget_idx,
+                                ))
+                                .width(rect.width())
+                                .selected_text(if selected_text.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    selected_text
+                                })
+                                .show_ui(ui, |ui| {
+                                    for option in options {
+                                        if *multi_select {
+                                            let mut checked = selected.contains(&option.value);
+                                            if ui.checkbox(&mut checked, &option.label).changed() {
+                                                if checked {
+                                                    selected.push(option.value.clone());
+                                                } else {
+                                                    selected.retain(|value| value != &option.value);
+                                                }
+                                                changed = true;
+                                            }
+                                        } else {
+                                            let current =
+                                                selected.first().cloned().unwrap_or_default();
+                                            let mut next = current;
+                                            if ui
+                                                .selectable_value(
+                                                    &mut next,
+                                                    option.value.clone(),
+                                                    &option.label,
+                                                )
+                                                .clicked()
+                                            {
+                                                *selected = vec![next];
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        response.response.on_hover_text(&name);
+                        changed
+                    }
+                }
+                _ => false,
+            };
+            if changed {
+                tab.set_form_value(field_idx, value);
+            }
+        }
     }
 }
 

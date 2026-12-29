@@ -3,7 +3,7 @@ name = "azahar-sign"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "PAdES-B / PKCS#7 electronic signature creation and verification for PDF documents"
+description = "Incremental PDF annotations, PAdES-B signatures, and verification"
 
 [dependencies]
 azahar-engine = { path = "../azahar-engine" }
