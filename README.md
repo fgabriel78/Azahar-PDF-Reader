@@ -1,67 +1,67 @@
 # Azahar PDF Reader
 
-Lector de PDF ligero y multiplataforma (Windows, macOS, Linux) escrito en **Rust puro**, con motor propio preparado para competir en [**PDF-Arena**](https://pdf-arena.com/), soporte de **firma electrónica** (PAdES-B / PKCS#7) y arquitectura **multiidioma** extensible (`es`, `en`).
+Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure Rust**, featuring a custom rendering engine built to compete in [**PDF-Arena**](https://pdf-arena.com/), **electronic signature** support (PAdES-B / PKCS#7), and an extensible **multi-language** architecture (`es`, `en`).
 
-## Características
+## Features
 
-- **Motor PDF propio (`velopdf-engine`)**
-  - Escrito en Rust puro y 100 % seguro en memoria (sin código inseguro ni dependencias como MuPDF o PDFium).
-  - Aritmética verificada y límites defensivos frente a PDFs malformados/hostiles (ciclos de árbol `/Pages`, cadenas `/Prev` cíclicas, bombas de descompresión, anidamientos profundos).
-  - Parser de tablas `xref` clásicas, híbridas (`/XRefStm`), flujos `xref` (PDF 1.5+) y `ObjStm`.
-  - Filtros: `FlateDecode` (vía `flate2`/`zlib-rs`, con predictores TIFF y PNG), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (G3 1-D y G4 2-D propios), `JBIG2Decode` (vía `hayro-jbig2`), `JPXDecode` (vía `hayro-jpeg2000`) y `DCTDecode` (JPEG).
-  - Descifrado estándar RC4-40/128 y AES-128-CBC (V1–V4 / R2–R4).
-  - Geometría en `f64`, curvas Bézier adaptativas, trazos de longitud cero con remate redondo (`helipuerto`), proporción de tinta en guiones subpíxel (`guiones`), máscaras de recorte encadenadas en lotes paralelos (`ClipMask`), grupos de transparencia aislados y no aislados (incluyendo knockout anidado) y modos de mezcla PDF.
-  - Rasterizador analítico con supersampling vertical 4× y renderizado paralelo por bandas con `rayon`.
-  - Sombreados Type 1–7 (Function-based, Axial, Radial, Free-Form, Lattice, Coons y Tensor-Product) y compilador/VM PostScript Type 4 acotado.
-  - Fuentes TrueType/OpenType/CFF/Type 1/Type 3 embebidas (`ttf-parser`), 14 fuentes estándar (`pdf-standard-fonts`, derivadas de PDFium), sustitución de fuentes del sistema y pintado de apariencias de anotaciones (`/AP /N`, incluyendo sellos de firma visible).
+- **Custom PDF engine (`velopdf-engine`)**
+  - Written in pure, 100% memory-safe Rust (no `unsafe` code and no C/C++ dependencies like MuPDF or PDFium).
+  - Checked arithmetic and defensive limits against malformed/hostile PDFs (cyclic `/Pages` trees, cyclic `/Prev` chains, decompression bombs, deep nesting).
+  - Parser for classic `xref` tables, hybrid (`/XRefStm`), cross-reference streams (PDF 1.5+), and `ObjStm`.
+  - Stream filters: `FlateDecode` (via `flate2`/`zlib-rs`, with TIFF and PNG predictors), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (custom G3 1-D and G4 2-D), `JBIG2Decode` (via `hayro-jbig2`), `JPXDecode` (via `hayro-jpeg2000`), and `DCTDecode` (JPEG).
+  - Standard RC4-40/128 and AES-128-CBC decryption (V1–V4 / R2–R4).
+  - `f64` geometry, adaptive Bézier subdivision, zero-length round-cap strokes (`helipuerto`), subpixel dash ink-duty proportion (`guiones`), chained clip masks in parallel batches (`ClipMask`), isolated and non-isolated transparency groups (including nested knockout), and PDF blend modes.
+  - Analytical rasterizer with 4× vertical supersampling and parallel band rendering via `rayon`.
+  - Type 1–7 shadings (Function-based, Axial, Radial, Free-Form, Lattice, Coons, and Tensor-Product) and a bounded PostScript Type 4 compiler/VM.
+  - Embedded TrueType/OpenType/CFF/Type 1/Type 3 fonts (`ttf-parser`), 14 standard fonts (`pdf-standard-fonts`, derived from PDFium), system font fallback, and annotation appearance painting (`/AP /N`, including visible signature stamps).
 
-- **Adaptador para PDF-Arena (`velopdf-arena`)**
-  - Implementa exactamente el protocolo de `medir/adaptadores/comun.h` (`motor`, `abrir`, `pagina`, salida PPM `P6` fuera del temporizador).
-  - Ficha lista en [`arena/azahar.json`](arena/azahar.json) e instrucciones en [`arena/README.md`](arena/README.md).
+- **PDF-Arena adapter (`velopdf-arena`)**
+  - Implements the exact `medir/adaptadores/comun.h` protocol (`motor`, `abrir`, `pagina`, `P6` PPM output outside the timer).
+  - Ready-to-submit metadata in [`arena/azahar.json`](arena/azahar.json) and instructions in [`arena/README.md`](arena/README.md).
 
-- **Firma electrónica (`velopdf-sign`)**
-  - Carga de certificados `.p12`/`.pfx` (RSA y ECDSA P-256/P-384) y generador de `.p12` de prueba integrado.
-  - Firmado mediante **actualización incremental** (preserva los bytes originales y firmas previas):
-    - **PAdES-B (`ETSI.CAdES.detached`)** con atributo `id-aa-signingCertificateV2`.
+- **Electronic signatures (`velopdf-sign`)**
+  - Loads `.p12`/`.pfx` certificates (RSA and ECDSA P-256/P-384, including BER normalization and real-world CA/FNMT chains) plus a built-in test `.p12` generator.
+  - Signs via **incremental update** (preserving original bytes and previous signatures):
+    - **PAdES-B (`ETSI.CAdES.detached`)** with the `id-aa-signingCertificateV2` attribute.
     - **PKCS#7 Detached (`adbe.pkcs7.detached`)**.
-    - Sello visible opcional en la página actual (`/AP /N`).
-  - Verificación criptográfica completa de `/ByteRange`, `messageDigest` y firma CMS (RSA/ECDSA).
+    - Optional visible signature stamp on the current page (`/AP /N`).
+  - Full cryptographic verification of `/ByteRange`, `messageDigest`, and CMS signatures (RSA/ECDSA).
 
-- **Multiidioma (`velopdf-i18n`)**
-  - Incluye español (`es`) e inglés (`en`) integrados con detección automática del idioma del sistema y cambio en caliente.
-  - Extensible cargando archivos JSON externos (`Translator::from_file`).
+- **Multi-language UI (`velopdf-i18n`)**
+  - Built-in Spanish (`es`) and English (`en`) with automatic system locale detection and live language switching.
+  - Extensible by loading external JSON translation files (`Translator::from_file`).
 
-- **Aplicación de escritorio ligera (`velopdf-app`)**
-  - Interfaz nativa multiplataforma con `egui`/`eframe` (sin WebView ni Electron).
-  - Icono oficial de **Azahar PDF Reader** integrado en el ejecutable (`.rsrc`), la ventana y la pantalla de inicio.
-  - Worker de renderizado asíncrono con caché LRU para navegación fluida.
-  - Arrastrar y soltar `.pdf`, atajos de teclado (`Ctrl+O`, `Ctrl+/-`, `Ctrl+0`, `RePág/AvPág`, `Inicio/Fin`), miniaturas, propiedades, panel de firmas, diálogo de firma y tema claro/oscuro.
+- **Lightweight desktop app (`velopdf-app`)**
+  - Native cross-platform UI built with `egui`/`eframe` (no WebView or Electron).
+  - Official **Azahar PDF Reader** icon embedded in the executable (`.rsrc`), window chrome, and home screen.
+  - Asynchronous render worker with LRU cache for smooth navigation.
+  - Drag-and-drop `.pdf` opening, keyboard shortcuts (`Ctrl+O`, `Ctrl+/-`, `Ctrl+0`, `PgUp/PgDn`, `Home/End`), thumbnails, document properties, signature inspector, signing dialog, and light/dark themes.
 
-## Compilación y uso
+## Build and usage
 
 ```sh
-# Ejecutar tests de todo el workspace
+# Run the full workspace test suite
 cargo test --workspace
 
-# Compilar binarios release optimizados
+# Build optimized release binaries
 cargo build --release -p velopdf-arena -p velopdf-app
 
-# Ejecutar el adaptador de PDF-Arena
-./target/release/velopdf-arena documento.pdf 1000 salida 1
+# Run the PDF-Arena adapter
+./target/release/velopdf-arena document.pdf 1000 output 1
 
-# Abrir el lector de escritorio
-./target/release/azahar-pdf-reader documento.pdf
+# Launch the desktop reader
+./target/release/azahar-pdf-reader document.pdf
 ```
 
-## Estructura del workspace
+## Workspace layout
 
-- `crates/velopdf-engine` — Motor PDF puro en Rust
-- `crates/velopdf-arena` — Adaptador CLI para PDF-Arena
-- `crates/velopdf-i18n` — Traducciones tipadas (`es`, `en` + JSON externos)
-- `crates/velopdf-sign` — Firma electrónica PAdES-B / PKCS#7 y verificación
-- `crates/velopdf-app` — Interfaz de escritorio ligera (`egui`/`eframe`)
-- `arena/` — metadatos de Azahar y guía de envío a PDF-Arena
+- `crates/velopdf-engine` — Pure-Rust PDF rendering engine
+- `crates/velopdf-arena` — CLI adapter for PDF-Arena
+- `crates/velopdf-i18n` — Typed translations (`es`, `en` + external JSON files)
+- `crates/velopdf-sign` — PAdES-B / PKCS#7 electronic signing and verification
+- `crates/velopdf-app` — Lightweight desktop UI (`egui`/`eframe`)
+- `arena/` — Azahar metadata and PDF-Arena submission guide
 
-## Licencia y avisos de terceros
+## License and third-party notices
 
-[MIT](LICENSE) — Ver [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para los avisos de licencia de componentes de terceros (`hayro-jbig2`, `hayro-jpeg2000`, `pdf-standard-fonts`/PDFium, `zlib-rs`, etc.).
+[MIT](LICENSE) — See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party component license notices (`hayro-jbig2`, `hayro-jpeg2000`, `pdf-standard-fonts`/PDFium, `zlib-rs`, etc.).
