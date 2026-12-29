@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::TextureHandle;
-use azahar_engine::{extract_page_links, Document, DocumentInfo, PageLink, PageText};
+use azahar_engine::{
+    extract_page_links, extract_page_text_notes, Document, DocumentInfo, PageLink, PageText,
+    PageTextNote,
+};
 use azahar_sign::{SignatureStatus, VerifyReport};
 
 use crate::outline::OutlineItem;
@@ -61,6 +64,37 @@ pub struct TextSelection {
     pub dragging: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationTool {
+    #[default]
+    None,
+    Ink,
+    TextNote,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingAnnotationKind {
+    Highlight { rects: Vec<[f32; 4]> },
+    Underline { rects: Vec<[f32; 4]> },
+    StrikeOut { rects: Vec<[f32; 4]> },
+    Ink { points: Vec<[f32; 2]> },
+    TextNote { point: [f32; 2], contents: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAnnotation {
+    pub page_idx: usize,
+    pub kind: PendingAnnotationKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteDraft {
+    pub tab_id: u64,
+    pub page_idx: usize,
+    pub point: [f32; 2],
+    pub contents: String,
+}
+
 pub struct DocTab {
     pub id: u64,
     pub path: Option<PathBuf>,
@@ -90,6 +124,7 @@ pub struct DocTab {
 
     pub text_cache: HashMap<usize, Arc<PageText>>,
     pub links_cache: HashMap<usize, Arc<Vec<PageLink>>>,
+    pub text_notes_cache: HashMap<usize, Arc<Vec<PageTextNote>>>,
     pub search_open: bool,
     pub search_focus_req: bool,
     pub search_query: String,
@@ -99,6 +134,9 @@ pub struct DocTab {
     pub search_hits: Vec<SearchHit>,
     pub search_current: usize,
     pub selection: Option<TextSelection>,
+    pub annotations: Vec<PendingAnnotation>,
+    pub annotations_saved: bool,
+    pub annotation_tool: AnnotationTool,
 
     pub textures: HashMap<CacheKey, TextureHandle>,
     pub lru: VecDeque<CacheKey>,
@@ -107,6 +145,11 @@ pub struct DocTab {
 }
 
 impl DocTab {
+    pub fn add_annotation(&mut self, annotation: PendingAnnotation) {
+        self.annotations.push(annotation);
+        self.annotations_saved = false;
+    }
+
     pub fn new(
         id: u64,
         path: Option<PathBuf>,
@@ -155,6 +198,7 @@ impl DocTab {
             scroll_offset_x: 0.0,
             text_cache: HashMap::new(),
             links_cache: HashMap::new(),
+            text_notes_cache: HashMap::new(),
             search_open: false,
             search_focus_req: false,
             search_query: String::new(),
@@ -164,6 +208,9 @@ impl DocTab {
             search_hits: Vec::new(),
             search_current: 0,
             selection: None,
+            annotations: Vec::new(),
+            annotations_saved: false,
+            annotation_tool: AnnotationTool::None,
             textures: HashMap::new(),
             lru: VecDeque::new(),
             pending_keys: HashMap::new(),
@@ -371,6 +418,16 @@ impl DocTab {
         }
         let extracted = Arc::new(extract_page_links(&self.doc, page_idx));
         self.links_cache.insert(page_idx, Arc::clone(&extracted));
+        extracted
+    }
+
+    pub fn page_text_notes(&mut self, page_idx: usize) -> Arc<Vec<PageTextNote>> {
+        if let Some(cached) = self.text_notes_cache.get(&page_idx) {
+            return Arc::clone(cached);
+        }
+        let extracted = Arc::new(extract_page_text_notes(&self.doc, page_idx));
+        self.text_notes_cache
+            .insert(page_idx, Arc::clone(&extracted));
         extracted
     }
 

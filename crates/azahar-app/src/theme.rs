@@ -89,7 +89,10 @@ pub fn build_font_definitions() -> FontDefinitions {
 
     let mut reg_candidates: Vec<PathBuf> = Vec::new();
     let mut semi_candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
     let mut sym_candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(not(target_os = "windows"))]
+    let sym_candidates: Vec<PathBuf> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {

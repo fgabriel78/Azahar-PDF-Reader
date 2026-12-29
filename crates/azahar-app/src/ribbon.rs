@@ -5,7 +5,7 @@ use eframe::egui::{
 use azahar_i18n::{Language, TextKey};
 
 use crate::app::AzaharPdfApp;
-use crate::document_tab::{LayoutMode, SigSummaryKind};
+use crate::document_tab::{AnnotationTool, LayoutMode, PendingAnnotation, PendingAnnotationKind, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
 use crate::sidebar::SidebarTab;
 use crate::theme::{
@@ -17,6 +17,7 @@ use crate::theme::{
 pub enum RibbonTab {
     Home,
     View,
+    Annotate,
     Sign,
 }
 
@@ -353,6 +354,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                 for (rt, key) in [
                     (RibbonTab::Home, TextKey::RibbonHome),
                     (RibbonTab::View, TextKey::RibbonView),
+                    (RibbonTab::Annotate, TextKey::RibbonAnnotate),
                     (RibbonTab::Sign, TextKey::RibbonSign),
                 ] {
                     let active = app.ribbon_tab == rt;
@@ -406,6 +408,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     let mut ribbon_open = false;
     let mut ribbon_save = false;
     let mut ribbon_print = false;
+    let mut ribbon_save_annotations = false;
     let mut ribbon_copy = false;
     let mut ribbon_sign = false;
     let mut ribbon_verify = false;
@@ -802,6 +805,133 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                     ribbon_toggle_sidebar = true;
                                 }
                             }
+                            RibbonTab::Annotate => {
+                                let selection = tab
+                                    .selection
+                                    .as_ref()
+                                    .filter(|selection| {
+                                        !selection.rects.is_empty()
+                                    })
+                                    .map(|selection| (selection.page_idx, selection.rects.clone()));
+                                let has_selection = selection.is_some();
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::SelectText,
+                                    app.tr.t(TextKey::AnnotationHighlight),
+                                    false,
+                                    has_selection,
+                                )
+                                .clicked()
+                                {
+                                    if let Some((page_idx, rects)) = selection.clone() {
+                                        tab.add_annotation(PendingAnnotation {
+                                            page_idx,
+                                            kind: PendingAnnotationKind::Highlight { rects },
+                                        });
+                                        tab.selection = None;
+                                    }
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Info,
+                                    app.tr.t(TextKey::AnnotationUnderline),
+                                    false,
+                                    has_selection,
+                                )
+                                .clicked()
+                                {
+                                    if let Some((page_idx, rects)) = selection.clone() {
+                                        tab.add_annotation(PendingAnnotation {
+                                            page_idx,
+                                            kind: PendingAnnotationKind::Underline { rects },
+                                        });
+                                        tab.selection = None;
+                                    }
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Info,
+                                    app.tr.t(TextKey::AnnotationStrikeOut),
+                                    false,
+                                    has_selection,
+                                )
+                                .clicked()
+                                {
+                                    if let Some((page_idx, rects)) = selection {
+                                        tab.add_annotation(PendingAnnotation {
+                                            page_idx,
+                                            kind: PendingAnnotationKind::StrikeOut { rects },
+                                        });
+                                        tab.selection = None;
+                                    }
+                                }
+                                ribbon_divider(ui, palette);
+                                let ink_active = tab.annotation_tool == AnnotationTool::Ink;
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Sign,
+                                    app.tr.t(TextKey::AnnotationFreehand),
+                                    ink_active,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.annotation_tool = if ink_active {
+                                        AnnotationTool::None
+                                    } else {
+                                        AnnotationTool::Ink
+                                    };
+                                    tab.hand_tool = false;
+                                }
+                                let note_active = tab.annotation_tool == AnnotationTool::TextNote;
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Info,
+                                    app.tr.t(TextKey::AnnotationTextNote),
+                                    note_active,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    tab.annotation_tool = if note_active {
+                                        AnnotationTool::None
+                                    } else {
+                                        AnnotationTool::TextNote
+                                    };
+                                    tab.hand_tool = false;
+                                }
+                                ribbon_divider(ui, palette);
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::RotateLeft,
+                                    app.tr.t(TextKey::AnnotationUndo),
+                                    false,
+                                    !tab.annotations.is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    tab.annotations.pop();
+                                    tab.annotations_saved = false;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
+                                    app.tr.t(TextKey::AnnotationSaveCopy),
+                                    false,
+                                    !tab.annotations.is_empty() && !tab.annotations_saved,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save_annotations = true;
+                                }
+                            }
                             RibbonTab::Sign => {
                                 if ribbon_button(
                                     ui,
@@ -915,6 +1045,9 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     }
     if ribbon_save {
         app.save_copy_active_tab();
+    }
+    if ribbon_save_annotations {
+        app.save_annotated_copy_active_tab();
     }
     if ribbon_print {
         app.print_active_tab(&ctx);
