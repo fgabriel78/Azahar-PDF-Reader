@@ -16,6 +16,7 @@ pub mod function;
 pub mod interpreter;
 pub mod lexer;
 pub mod limits;
+pub mod links;
 pub mod object;
 pub mod path;
 pub mod ppm;
@@ -27,6 +28,7 @@ pub mod xref;
 
 pub use document::{fit_dimensions, Document, DocumentInfo, PageEntry};
 pub use limits::{Limits, PdfError, Result};
+pub use links::{extract_page_links, normalize_pdf_rect, pdf_rect_from_norm, LinkTarget, PageLink};
 pub use object::{Dict, ObjRef, PdfObject, PdfStream};
 pub use ppm::write_ppm;
 pub use raster::Pixmap;

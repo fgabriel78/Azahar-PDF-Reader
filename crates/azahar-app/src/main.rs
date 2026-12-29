@@ -7,14 +7,19 @@ mod home;
 mod icons;
 mod os_integration;
 mod outline;
+mod password_dialog;
+mod prefs;
+mod print;
 mod recent;
 mod ribbon;
 mod sidebar;
 mod sign_dialog;
+mod single_instance;
 mod theme;
 mod viewport;
 
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
 
 use app::AzaharPdfApp;
 use eframe::egui;
@@ -153,6 +158,13 @@ fn main() -> eframe::Result<()> {
         .into_iter()
         .find(|a| !a.starts_with("--"))
         .map(PathBuf::from);
+    if single_instance::try_forward_to_existing(initial_pdf.as_deref()) {
+        return Ok(());
+    }
+    let (ipc_tx, ipc_rx) = mpsc::channel::<Option<PathBuf>>();
+    let wake_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let _single_instance = single_instance::SingleInstanceServer::start(ipc_tx, Arc::clone(&wake_ctx));
+
     let (inner_size, initial_pos) = compute_initial_window_geometry();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Azahar PDF Reader")
@@ -177,7 +189,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Azahar PDF Reader",
         options,
-        Box::new(move |cc| Ok(Box::new(AzaharPdfApp::new(cc, initial_pdf)))),
+        Box::new(move |cc| Ok(Box::new(AzaharPdfApp::new(cc, initial_pdf, ipc_rx, wake_ctx)))),
     )
 }
 

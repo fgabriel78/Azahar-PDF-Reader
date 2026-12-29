@@ -4,7 +4,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, Sense, Stroke,
     StrokeKind,
 };
-use azahar_engine::{rotate_norm_rect, unrotate_norm_point, Document};
+use azahar_engine::{pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, LinkTarget};
 use azahar_i18n::TextKey;
 use azahar_sign::SignatureStatus;
 
@@ -18,18 +18,94 @@ const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_GAP_X: f32 = 12.0;
 const CANVAS_PAD_Y: f32 = 20.0;
 
+struct ViewportActions {
+    requests: Vec<(u64, Arc<Document>, CacheKey, u32)>,
+    exit_slideshow: bool,
+    open_signatures_sidebar: bool,
+    picked_sig_rect: Option<(usize, [f64; 4])>,
+    copy_selection: bool,
+    print_doc: bool,
+    fit_width_avail: Option<f32>,
+    fit_page_avail: Option<(f32, f32)>,
+}
+
+impl Default for ViewportActions {
+    fn default() -> Self {
+        Self {
+            requests: Vec::new(),
+            exit_slideshow: false,
+            open_signatures_sidebar: false,
+            picked_sig_rect: None,
+            copy_selection: false,
+            print_doc: false,
+            fit_width_avail: None,
+            fit_page_avail: None,
+        }
+    }
+}
+
+fn open_external_uri(url: &str) {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:"))
+    {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url
+            .chars()
+            .filter(|&c| c != '\0')
+            .chain(std::iter::once('\0'))
+            .collect::<String>()
+            .encode_utf16()
+            .collect();
+        // SAFETY: Both strings are valid NUL-terminated UTF-16 buffers outliving the call.
+        unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
     let ctx = root_ui.ctx().clone();
     let slideshow = app.slideshow;
+    let sig_place_mode = app.sig_place_mode;
     let bg = if slideshow {
         Color32::from_rgb(13, 15, 18)
     } else {
         palette.canvas_bg
     };
 
-    let mut requests: Vec<(u64, Arc<Document>, CacheKey, u32)> = Vec::new();
-    let mut exit_slideshow = false;
-    let mut open_signatures_sidebar = false;
+    let mut actions = ViewportActions::default();
 
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(bg).inner_margin(Margin::ZERO))
@@ -42,7 +118,14 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
             }
 
             if slideshow {
-                render_slideshow_page(tab, ui, palette, &app.tr, &mut requests, &mut exit_slideshow);
+                render_slideshow_page(
+                    tab,
+                    ui,
+                    palette,
+                    &app.tr,
+                    &mut actions.requests,
+                    &mut actions.exit_slideshow,
+                );
                 return;
             }
 
@@ -71,8 +154,11 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
                         palette,
                         &app.tr,
                         false,
-                        &mut requests,
-                        &mut open_signatures_sidebar,
+                        sig_place_mode,
+                        &mut app.sig_place_drag,
+                        viewport_w,
+                        viewport_h,
+                        &mut actions,
                     );
                 }
                 LayoutMode::TwoPage => {
@@ -82,8 +168,11 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
                         palette,
                         &app.tr,
                         true,
-                        &mut requests,
-                        &mut open_signatures_sidebar,
+                        sig_place_mode,
+                        &mut app.sig_place_drag,
+                        viewport_w,
+                        viewport_h,
+                        &mut actions,
                     );
                 }
                 LayoutMode::Continuous | LayoutMode::TwoPageContinuous => {
@@ -94,22 +183,54 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
                         palette,
                         &app.tr,
                         tab.layout_mode.is_two_page(),
+                        sig_place_mode,
+                        &mut app.sig_place_drag,
                         viewport_w,
                         viewport_h,
-                        &mut requests,
-                        &mut open_signatures_sidebar,
+                        &mut actions,
                     );
                 }
             }
         });
 
-    for (tab_id, doc, key, max_side) in requests {
+    for (tab_id, doc, key, max_side) in actions.requests {
         app.dispatch_render(tab_id, doc, key, max_side);
     }
-    if exit_slideshow {
+    if let Some(w) = actions.fit_width_avail {
+        if let Some(tab) = app.active_tab.and_then(|i| app.tabs.get_mut(i)) {
+            tab.fit_width(w);
+        }
+    }
+    if let Some((w, h)) = actions.fit_page_avail {
+        if let Some(tab) = app.active_tab.and_then(|i| app.tabs.get_mut(i)) {
+            tab.fit_page(w, h);
+        }
+    }
+    if actions.copy_selection {
+        app.copy_active_selection(&ctx);
+    }
+    if actions.print_doc {
+        app.print_active_tab(&ctx);
+    }
+    if let Some((page_idx, pdf_rect)) = actions.picked_sig_rect {
+        app.sig_place_mode = false;
+        app.sig_place_drag = None;
+        app.sign_dialog.page_index = page_idx;
+        app.sign_dialog.pos_x = pdf_rect[0].max(0.0);
+        app.sign_dialog.pos_y = pdf_rect[1].max(0.0);
+        app.sign_dialog.width = (pdf_rect[2] - pdf_rect[0]).max(40.0);
+        app.sign_dialog.height = (pdf_rect[3] - pdf_rect[1]).max(24.0);
+        app.sign_dialog.visible = true;
+        app.sign_dialog.open = true;
+        let msg = app
+            .tr
+            .t_fmt(TextKey::SignPickApplied, &[("page", &(page_idx + 1).to_string())]);
+        app.show_toast(msg, true);
+    }
+    if actions.exit_slideshow {
         app.set_slideshow(&ctx, false);
     }
-    if open_signatures_sidebar {
+    if actions.open_signatures_sidebar {
         app.show_sidebar = true;
         app.sidebar_tab = SidebarTab::Signatures;
     }
@@ -161,7 +282,11 @@ fn draw_page_card(
     key: &CacheKey,
     show_shadow: bool,
     interactive: bool,
-    open_signatures_sidebar: &mut bool,
+    sig_place_mode: bool,
+    sig_place_drag: &mut Option<(usize, [f32; 2], [f32; 2])>,
+    viewport_w: f32,
+    viewport_h: f32,
+    actions: &mut ViewportActions,
 ) {
     if show_shadow {
         ui.painter()
@@ -343,12 +468,166 @@ fn draw_page_card(
                 sig.date.as_deref().unwrap_or(none),
             );
             if sresp.on_hover_text(tip).clicked() {
-                *open_signatures_sidebar = true;
+                actions.open_signatures_sidebar = true;
             }
         }
     }
 
+    let to_norm = |pos: egui::Pos2| -> [f32; 2] {
+        let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        unrotate_norm_point([nx, ny], extra_rot)
+    };
+
+    // 3.5 Interactive visual signature stamp placement mode
+    if sig_place_mode {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("sig_pick", tab.id, page_idx)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let p = to_norm(pos);
+                *sig_place_drag = Some((page_idx, p, p));
+            }
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let p = to_norm(pos);
+                if let Some((dp, start, _)) = *sig_place_drag {
+                    if dp == page_idx {
+                        *sig_place_drag = Some((page_idx, start, p));
+                    }
+                } else {
+                    *sig_place_drag = Some((page_idx, p, p));
+                }
+            }
+        } else if resp.drag_stopped() {
+            if let Some((dp, a, b)) = *sig_place_drag {
+                if dp == page_idx {
+                    let nr = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                    ];
+                    if let Ok(info) = tab.doc.page_info(page_idx) {
+                        let pdf_r = pdf_rect_from_norm(&info, nr);
+                        let w = (pdf_r[2] - pdf_r[0]).abs();
+                        let h = (pdf_r[3] - pdf_r[1]).abs();
+                        let final_r = if w >= 20.0 && h >= 14.0 {
+                            pdf_r
+                        } else {
+                            // Tiny drag -> place default 190x62 pt stamp centered here
+                            default_stamp_rect_at(&info, pdf_r[0], pdf_r[1])
+                        };
+                        actions.picked_sig_rect = Some((page_idx, final_r));
+                    }
+                    *sig_place_drag = None;
+                }
+            }
+        } else if resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let p = to_norm(pos);
+                if let Ok(info) = tab.doc.page_info(page_idx) {
+                    let pt_r = pdf_rect_from_norm(&info, [p[0], p[1], p[0], p[1]]);
+                    let final_r = default_stamp_rect_at(&info, pt_r[0], pt_r[1]);
+                    actions.picked_sig_rect = Some((page_idx, final_r));
+                }
+            }
+        }
+
+        if let Some((dp, a, b)) = *sig_place_drag {
+            if dp == page_idx {
+                let nr = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                ];
+                let sr = norm_rect_to_screen(rect, nr, extra_rot);
+                ui.painter().rect_filled(
+                    sr,
+                    CornerRadius::same(3),
+                    palette.accent.linear_multiply(0.20),
+                );
+                ui.painter().rect_stroke(
+                    sr,
+                    CornerRadius::same(3),
+                    Stroke::new(1.8_f32, palette.accent),
+                    StrokeKind::Outside,
+                );
+                if let Ok(info) = tab.doc.page_info(page_idx) {
+                    let pr = pdf_rect_from_norm(&info, nr);
+                    let lbl = format!("{:.0} × {:.0} pt", (pr[2] - pr[0]).abs(), (pr[3] - pr[1]).abs());
+                    let bpos = pos2(sr.left() + 4.0, (sr.top() - 18.0).max(rect.top() + 2.0));
+                    let brect = Rect::from_min_size(bpos, vec2(84.0, 16.0));
+                    ui.painter().rect_filled(brect, CornerRadius::same(3), palette.accent);
+                    ui.painter().text(
+                        brect.center(),
+                        Align2::CENTER_CENTER,
+                        lbl,
+                        font_semibold(10.5),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // 3.8 Clickable `/Link` annotations (internal pages & external URIs)
+    if let Some(tr) = tr {
+        let links = tab.page_links(page_idx);
+        let mut jump_to_page: Option<usize> = None;
+        for (li, link) in links.iter().enumerate() {
+            let srect = norm_rect_to_screen(rect, link.rect, extra_rot);
+            if srect.width() < 4.0 || srect.height() < 4.0 {
+                continue;
+            }
+            let lresp = ui.interact(
+                srect,
+                ui.scope_id().with(("link_annot", tab.id, page_idx, li)),
+                Sense::click(),
+            );
+            if lresp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    srect,
+                    CornerRadius::same(2),
+                    palette.accent.linear_multiply(0.12),
+                );
+                ui.painter().line_segment(
+                    [
+                        pos2(srect.left(), srect.bottom()),
+                        pos2(srect.right(), srect.bottom()),
+                    ],
+                    Stroke::new(1.2_f32, palette.accent.linear_multiply(0.8)),
+                );
+            }
+            let tip = match &link.target {
+                LinkTarget::Page(p) => {
+                    tr.t_fmt(TextKey::LinkGoToPage, &[("page", &(p + 1).to_string())])
+                }
+                LinkTarget::Uri(url) => tr.t_fmt(TextKey::LinkOpenExternal, &[("url", url)]),
+            };
+            if lresp.on_hover_text(tip).clicked() {
+                match &link.target {
+                    LinkTarget::Page(p) => jump_to_page = Some(*p),
+                    LinkTarget::Uri(url) => open_external_uri(url),
+                }
+            }
+        }
+        if let Some(p) = jump_to_page {
+            tab.go_to_page(p);
+        }
+    }
+
     // 4. Interactive text selection when Select Text tool is active (`!tab.hand_tool`)
+    let mut ctx_resp: Option<egui::Response> = None;
     if !tab.hand_tool {
         let resp = ui.interact(
             rect,
@@ -358,11 +637,6 @@ fn draw_page_card(
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
-        let to_norm = |pos: egui::Pos2| -> [f32; 2] {
-            let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-            let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-            unrotate_norm_point([nx, ny], extra_rot)
-        };
         if resp.double_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let pt_norm = to_norm(pos);
@@ -418,7 +692,77 @@ fn draw_page_card(
         } else if resp.clicked_by(egui::PointerButton::Primary) {
             tab.selection = None;
         }
+        ctx_resp = Some(resp);
+    } else if tr.is_some() {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("ctx_hand", tab.id, page_idx)),
+            Sense::click(),
+        );
+        ctx_resp = Some(resp);
     }
+
+    // 5. Right-click context menu on page
+    if let (Some(resp), Some(tr)) = (ctx_resp, tr) {
+        resp.context_menu(|ui| {
+            let has_sel = tab.selected_text().is_some();
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr.t(TextKey::CtxCopy)))
+                .clicked()
+            {
+                actions.copy_selection = true;
+                ui.close();
+            }
+            if ui.button(tr.t(TextKey::CtxSelectAll)).clicked() {
+                tab.select_all_on_page(page_idx);
+                ui.close();
+            }
+            if has_sel && ui.button(tr.t(TextKey::CtxSearchSelection)).clicked() {
+                if let Some(sel) = tab.selected_text().map(str::to_owned) {
+                    tab.search_open = true;
+                    tab.search_focus_req = true;
+                    tab.search_query = sel.chars().take(80).collect();
+                    tab.run_search();
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tr.t(TextKey::CtxRotateLeft)).clicked() {
+                tab.rotate_left();
+                ui.close();
+            }
+            if ui.button(tr.t(TextKey::CtxRotateRight)).clicked() {
+                tab.rotate_right();
+                ui.close();
+            }
+            if ui.button(tr.t(TextKey::CtxFitWidth)).clicked() {
+                actions.fit_width_avail = Some(viewport_w);
+                ui.close();
+            }
+            if ui.button(tr.t(TextKey::CtxFitPage)).clicked() {
+                actions.fit_page_avail = Some((viewport_w, viewport_h));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tr.t(TextKey::CtxPrint)).clicked() {
+                actions.print_doc = true;
+                ui.close();
+            }
+        });
+    }
+}
+
+fn default_stamp_rect_at(info: &azahar_engine::PageEntry, cx: f64, cy: f64) -> [f64; 4] {
+    let vb = info.view_box();
+    let min_x = vb[0].min(vb[2]);
+    let max_x = vb[0].max(vb[2]);
+    let min_y = vb[1].min(vb[3]);
+    let max_y = vb[1].max(vb[3]);
+    let w = 190.0_f64.min((max_x - min_x).max(40.0));
+    let h = 62.0_f64.min((max_y - min_y).max(24.0));
+    let x0 = (cx - w * 0.5).clamp(min_x, (max_x - w).max(min_x));
+    let y0 = (cy - h * 0.5).clamp(min_y, (max_y - h).max(min_y));
+    [x0, y0, x0 + w, y0 + h]
 }
 
 fn apply_hand_pan(ui: &egui::Ui, tab: &mut DocTab, rect: Rect, id_salt: impl egui::AsIdSalt) -> bool {
@@ -440,14 +784,18 @@ fn apply_hand_pan(ui: &egui::Ui, tab: &mut DocTab, rect: Rect, id_salt: impl egu
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_single_or_two_page(
     tab: &mut DocTab,
     ui: &mut egui::Ui,
     palette: &AppPalette,
     tr: &azahar_i18n::Translator,
     two_page: bool,
-    requests: &mut Vec<(u64, Arc<Document>, CacheKey, u32)>,
-    open_signatures_sidebar: &mut bool,
+    sig_place_mode: bool,
+    sig_place_drag: &mut Option<(usize, [f32; 2], [f32; 2])>,
+    viewport_w: f32,
+    viewport_h: f32,
+    actions: &mut ViewportActions,
 ) {
     let pair_start = if two_page {
         (tab.current_page / 2) * 2
@@ -504,7 +852,7 @@ fn render_single_or_two_page(
 
         for (i, &p) in pages.iter().enumerate() {
             let (pw, ph) = sizes[i];
-            let key = ensure_page_requested(tab, p, tab.zoom_pct, requests);
+            let key = ensure_page_requested(tab, p, tab.zoom_pct, &mut actions.requests);
             let rect = Rect::from_min_size(pos2(x, y_center - ph * 0.5), vec2(pw, ph));
             draw_page_card(
                 tab,
@@ -515,7 +863,11 @@ fn render_single_or_two_page(
                 &key,
                 true,
                 true,
-                open_signatures_sidebar,
+                sig_place_mode,
+                sig_place_drag,
+                viewport_w,
+                viewport_h,
+                actions,
             );
             x += pw + PAGE_GAP_X;
         }
@@ -534,10 +886,11 @@ fn render_continuous(
     palette: &AppPalette,
     tr: &azahar_i18n::Translator,
     two_page: bool,
+    sig_place_mode: bool,
+    sig_place_drag: &mut Option<(usize, [f32; 2], [f32; 2])>,
     viewport_w: f32,
     viewport_h: f32,
-    requests: &mut Vec<(u64, Arc<Document>, CacheKey, u32)>,
-    open_signatures_sidebar: &mut bool,
+    actions: &mut ViewportActions,
 ) {
     struct RowLayout {
         pages: Vec<usize>,
@@ -646,7 +999,7 @@ fn render_continuous(
             let mut x = canvas_rect.center().x - row.total_w * 0.5;
             for (i, &pg) in row.pages.iter().enumerate() {
                 let (pw, ph) = row.sizes[i];
-                let key = ensure_page_requested(tab, pg, tab.zoom_pct, requests);
+                let key = ensure_page_requested(tab, pg, tab.zoom_pct, &mut actions.requests);
                 let rect = Rect::from_min_size(
                     pos2(x, canvas_rect.top() + row.y_top + (row.height - ph) * 0.5),
                     vec2(pw, ph),
@@ -663,7 +1016,11 @@ fn render_continuous(
                         &key,
                         true,
                         true,
-                        open_signatures_sidebar,
+                        sig_place_mode,
+                        sig_place_drag,
+                        viewport_w,
+                        viewport_h,
+                        actions,
                     );
                 }
                 x += pw + PAGE_GAP_X;
@@ -699,7 +1056,8 @@ fn render_slideshow_page(
     let page_rect = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 10.0), disp);
 
     let key = ensure_page_requested(tab, tab.current_page, zoom_pct, requests);
-    let mut dummy_open_sig = false;
+    let mut dummy_drag = None;
+    let mut dummy_actions = ViewportActions::default();
     draw_page_card(
         tab,
         ui,
@@ -709,7 +1067,11 @@ fn render_slideshow_page(
         &key,
         true,
         false,
-        &mut dummy_open_sig,
+        false,
+        &mut dummy_drag,
+        rect.width(),
+        rect.height(),
+        &mut dummy_actions,
     );
 
     // Translucent floating HUD at bottom center

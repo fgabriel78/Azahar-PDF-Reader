@@ -323,9 +323,11 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     }
     if toggle_theme {
         app.dark_mode = !app.dark_mode;
+        app.save_prefs();
     }
     if let Some(l) = set_lang {
         app.tr.set_language(l);
+        app.save_prefs();
     }
     if enter_slideshow {
         app.set_slideshow(&ctx, true);
@@ -394,6 +396,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     };
                     if icon_button(ui, palette, c_icon, 22.0, false, true, c_tip).clicked() {
                         app.ribbon_collapsed = !app.ribbon_collapsed;
+                        app.save_prefs();
                     }
                 });
             });
@@ -402,12 +405,14 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     // Ribbon tool strip
     let mut ribbon_open = false;
     let mut ribbon_save = false;
+    let mut ribbon_print = false;
     let mut ribbon_copy = false;
     let mut ribbon_sign = false;
     let mut ribbon_verify = false;
     let mut ribbon_props = false;
     let mut ribbon_slideshow = false;
     let mut ribbon_toggle_sidebar = false;
+    let mut set_default_reading: Option<ReadingMode> = None;
 
     if !app.ribbon_collapsed {
     egui::Panel::top("ribbon_tools")
@@ -458,6 +463,18 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                                 {
                                     ribbon_save = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Print,
+                                    app.tr.t(TextKey::ToolPrint),
+                                    false,
+                                    !app.print_in_progress,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_print = true;
                                 }
                                 ribbon_divider(ui, palette);
 
@@ -723,6 +740,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                     );
                                     if resp.on_hover_text(label).clicked() {
                                         tab.set_reading_mode(mode);
+                                        set_default_reading = Some(mode);
                                     }
                                 }
                                 ribbon_divider(ui, palette);
@@ -833,6 +851,18 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 {
                                     ribbon_save = true;
                                 }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Print,
+                                    app.tr.t(TextKey::ToolPrint),
+                                    false,
+                                    !app.print_in_progress,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_print = true;
+                                }
                                 ribbon_divider(ui, palette);
 
                                 let (badge_col, badge_ic, badge_txt) = match tab.sig_summary() {
@@ -886,8 +916,15 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     if ribbon_save {
         app.save_copy_active_tab();
     }
+    if ribbon_print {
+        app.print_active_tab(&ctx);
+    }
     if ribbon_copy {
         app.copy_active_selection(&ctx);
+    }
+    if let Some(mode) = set_default_reading {
+        app.default_reading_mode = mode;
+        app.save_prefs();
     }
     if ribbon_sign {
         if let Some(page) = app.active_tab.and_then(|i| app.tabs.get(i).map(|t| t.current_page)) {
@@ -907,6 +944,52 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     }
     if ribbon_toggle_sidebar {
         app.show_sidebar = !app.show_sidebar;
+        app.save_prefs();
+    }
+
+    // Tier 2.5: Signature stamp visual placement banner
+    if app.sig_place_mode {
+        let mut cancel_pick = false;
+        egui::Panel::top("sig_place_banner")
+            .exact_size(36.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(palette.accent_soft)
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .stroke(Stroke::new(1.0_f32, palette.accent.linear_multiply(0.55))),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::Crosshair, palette.accent);
+                    ui.label(rich_semibold(
+                        app.tr.t(TextKey::SignPickBanner),
+                        12.5,
+                        palette.accent,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(rich_semibold(
+                                    app.tr.t(TextKey::SignPickCancel),
+                                    12.0,
+                                    palette.text,
+                                ))
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            cancel_pick = true;
+                        }
+                    });
+                });
+            });
+        if cancel_pick {
+            app.sig_place_mode = false;
+            app.sig_place_drag = None;
+            app.sign_dialog.open = true;
+        }
     }
 
     // Tier 3: Digital Signature Verification Banner (when signed & not dismissed)

@@ -17,6 +17,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
 
     let mut toggle_sidebar = false;
     let mut open_signatures = false;
+    let mut set_default_reading: Option<ReadingMode> = None;
 
     egui::Panel::bottom("bottom_bar")
         .exact_size(36.0)
@@ -135,7 +136,21 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                             .desired_width(36.0)
                             .align(Align2::CENTER_CENTER),
                     );
-                    if edit.lost_focus() && has_doc {
+                    if tab.page_input_focus_req {
+                        tab.page_input_focus_req = false;
+                        edit.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                            let ccursor = egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(tab.page_input_buf.chars().count()),
+                            );
+                            state.cursor.set_char_range(Some(ccursor));
+                            state.store(ui.ctx(), edit.id);
+                        }
+                    }
+                    let pressed_enter = edit.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (edit.lost_focus() || pressed_enter) && has_doc {
                         if let Ok(p) = tab.page_input_buf.trim().parse::<usize>() {
                             if p >= 1 && p <= tab.page_count {
                                 tab.go_to_page(p - 1);
@@ -144,6 +159,9 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                             }
                         } else {
                             tab.page_input_buf = (tab.current_page + 1).to_string();
+                        }
+                        if pressed_enter {
+                            edit.surrender_focus();
                         }
                     }
                     ui.label(rich_regular(
@@ -287,6 +305,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                             {
                                 tab.set_reading_mode(mode);
+                                set_default_reading = Some(mode);
                                 ui.close();
                             }
                         }
@@ -319,6 +338,11 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
 
     if toggle_sidebar {
         app.show_sidebar = !app.show_sidebar;
+        app.save_prefs();
+    }
+    if let Some(mode) = set_default_reading {
+        app.default_reading_mode = mode;
+        app.save_prefs();
     }
     if open_signatures {
         app.show_sidebar = true;

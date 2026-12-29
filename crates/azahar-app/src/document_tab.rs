@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::TextureHandle;
-use azahar_engine::{Document, DocumentInfo, PageText};
+use azahar_engine::{extract_page_links, Document, DocumentInfo, PageLink, PageText};
 use azahar_sign::{SignatureStatus, VerifyReport};
 
 use crate::outline::OutlineItem;
@@ -73,6 +73,7 @@ pub struct DocTab {
     pub page_sizes_pt: Vec<(f64, f64)>,
     pub current_page: usize,
     pub page_input_buf: String,
+    pub page_input_focus_req: bool,
     pub pending_scroll_to_page: Option<usize>,
     pub zoom_pct: u32,
     pub extra_rot: i32,
@@ -88,6 +89,7 @@ pub struct DocTab {
     pub scroll_offset_x: f32,
 
     pub text_cache: HashMap<usize, Arc<PageText>>,
+    pub links_cache: HashMap<usize, Arc<Vec<PageLink>>>,
     pub search_open: bool,
     pub search_focus_req: bool,
     pub search_query: String,
@@ -137,6 +139,7 @@ impl DocTab {
             page_sizes_pt,
             current_page: 0,
             page_input_buf: "1".to_string(),
+            page_input_focus_req: false,
             pending_scroll_to_page: None,
             zoom_pct: 110,
             extra_rot: 0,
@@ -151,6 +154,7 @@ impl DocTab {
             scroll_offset_y: 0.0,
             scroll_offset_x: 0.0,
             text_cache: HashMap::new(),
+            links_cache: HashMap::new(),
             search_open: false,
             search_focus_req: false,
             search_query: String::new(),
@@ -358,6 +362,54 @@ impl DocTab {
         let extracted = Arc::new(self.doc.extract_page_text(page_idx).unwrap_or_default());
         self.text_cache.insert(page_idx, Arc::clone(&extracted));
         extracted
+    }
+
+    /// Lazily extract and cache clickable `/Link` annotations for `page_idx`.
+    pub fn page_links(&mut self, page_idx: usize) -> Arc<Vec<PageLink>> {
+        if let Some(cached) = self.links_cache.get(&page_idx) {
+            return Arc::clone(cached);
+        }
+        let extracted = Arc::new(extract_page_links(&self.doc, page_idx));
+        self.links_cache.insert(page_idx, Arc::clone(&extracted));
+        extracted
+    }
+
+    /// Select all extracted text on `page_idx`.
+    pub fn select_all_on_page(&mut self, page_idx: usize) {
+        let pt = self.page_text(page_idx);
+        if pt.glyphs.is_empty() {
+            return;
+        }
+        let text = pt.text.trim_matches('\0').trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let mut rects: Vec<[f32; 4]> = Vec::new();
+        for g in &pt.glyphs {
+            if let Some(last) = rects.last_mut() {
+                let same_y = (last[1] - g.rect[1]).abs() < 0.008
+                    && (last[3] - g.rect[3]).abs() < 0.008;
+                let close_x = (g.rect[0] - last[2]) < 0.03;
+                if same_y && close_x {
+                    last[0] = last[0].min(g.rect[0]);
+                    last[1] = last[1].min(g.rect[1]);
+                    last[2] = last[2].max(g.rect[2]);
+                    last[3] = last[3].max(g.rect[3]);
+                    continue;
+                }
+            }
+            rects.push(g.rect);
+        }
+        if !rects.is_empty() {
+            let anchor_norm = [rects[0][0], rects[0][1]];
+            self.selection = Some(TextSelection {
+                page_idx,
+                anchor_norm,
+                rects,
+                text,
+                dragging: false,
+            });
+        }
     }
 
     /// Execute full-document search for `self.search_query` and jump to the nearest match.

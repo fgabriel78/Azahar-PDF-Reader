@@ -7,6 +7,7 @@ use azahar_sign::{
 };
 
 use crate::app::AzaharPdfApp;
+use crate::icons::{paint_icon, Icon};
 use crate::sidebar::SidebarTab;
 use crate::theme::{rich_regular, rich_semibold, AppPalette};
 
@@ -88,6 +89,7 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
     };
 
     let mut should_close = false;
+    let mut start_pick_on_page = false;
     let mut signed_output: Option<(Vec<u8>, PathBuf)> = None;
 
     egui::Window::new(app.tr.t(TextKey::SignDialogTitle))
@@ -208,6 +210,29 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
             ui.add_space(8.0);
             ui.checkbox(&mut sd.visible, app.tr.t(TextKey::SignVisibleCheckbox));
             if sd.visible {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let pick_btn = egui::Button::new(rich_semibold(
+                        app.tr.t(TextKey::SignPickOnPage),
+                        12.0,
+                        palette.accent,
+                    ))
+                    .fill(palette.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, palette.accent.linear_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(6));
+                    let resp = ui.add(pick_btn);
+                    if resp.clicked() {
+                        start_pick_on_page = true;
+                    }
+                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::Crosshair, palette.accent);
+                    ui.label(rich_regular(
+                        format!("{} {}", app.tr.t(TextKey::ToolbarPageLabel), sd.page_index + 1),
+                        12.0,
+                        palette.text_muted,
+                    ));
+                });
+                ui.add_space(4.0);
                 egui::Grid::new("vis_sig_grid")
                     .num_columns(4)
                     .spacing([8.0, 5.0])
@@ -348,6 +373,10 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
         app.sign_dialog.message = None;
         let msg = app.tr.t(TextKey::SignSuccess).to_string();
         app.show_toast(msg, true);
+    } else if start_pick_on_page {
+        app.sign_dialog.open = false;
+        app.sig_place_mode = true;
+        app.sig_place_drag = None;
     } else if should_close {
         app.sign_dialog.open = false;
     }

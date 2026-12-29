@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
-use azahar_engine::Document;
+use azahar_engine::{Document, Limits, PdfError};
 use azahar_i18n::{TextKey, Translator};
 use azahar_sign::verify_pdf;
 
@@ -13,11 +13,16 @@ use crate::bottom_bar::render_bottom_bar;
 use crate::document_tab::{CacheKey, DocTab};
 use crate::home::render_home;
 use crate::outline::extract_outline;
+use crate::password_dialog::{render_password_dialog, PasswordDialogAction, PasswordDialogState};
+use crate::prefs::AppPrefs;
+use crate::print::{spawn_print_dialog, PrintJobResult};
 use crate::recent::{paths_equal, RecentFiles};
 use crate::ribbon::{render_top_chrome, RibbonTab};
 use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
 use crate::sign_dialog::{render_sign_dialog, SignDialogState};
-use crate::theme::{apply_theme, composite_page_rgba, configure_fonts, rich_semibold, AppPalette};
+use crate::theme::{
+    apply_theme, composite_page_rgba, configure_fonts, rich_semibold, AppPalette, ReadingMode,
+};
 use crate::viewport::render_viewport;
 
 pub struct RenderRequest {
@@ -39,6 +44,8 @@ pub struct RenderResponse {
 
 pub struct AzaharPdfApp {
     pub tr: Translator,
+    pub prefs: AppPrefs,
+    pub default_reading_mode: ReadingMode,
     pub dark_mode: bool,
     pub ribbon_tab: RibbonTab,
     pub ribbon_collapsed: bool,
@@ -47,6 +54,10 @@ pub struct AzaharPdfApp {
     pub slideshow: bool,
     pub os_registered: bool,
     pub sign_dialog: SignDialogState,
+    pub password_dialog: PasswordDialogState,
+    pub sig_place_mode: bool,
+    pub sig_place_drag: Option<(usize, [f32; 2], [f32; 2])>,
+    pub print_in_progress: bool,
     pub recent: RecentFiles,
 
     pub tabs: Vec<DocTab>,
@@ -61,12 +72,32 @@ pub struct AzaharPdfApp {
 
     tx: Sender<RenderRequest>,
     rx: Receiver<RenderResponse>,
+    ipc_rx: Receiver<Option<PathBuf>>,
+    print_tx: Sender<PrintJobResult>,
+    print_rx: Receiver<PrintJobResult>,
 }
 
 impl AzaharPdfApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_pdf: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_pdf: Option<PathBuf>,
+        ipc_rx: Receiver<Option<PathBuf>>,
+        wake_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) -> Self {
         configure_fonts(&cc.egui_ctx);
-        let tr = Translator::from_system();
+        if let Ok(mut guard) = wake_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
+        let prefs = AppPrefs::load();
+        let mut tr = Translator::from_system();
+        if let Some(lang) = prefs.language_enum() {
+            tr.set_language(lang);
+        }
+        let default_reading_mode = prefs.reading_mode();
+        let dark_mode = prefs.dark_mode;
+        let show_sidebar = prefs.show_sidebar;
+        let ribbon_collapsed = prefs.ribbon_collapsed;
+
         let app_icon_tex = eframe::icon_data::from_png_bytes(crate::APP_ICON_PNG)
             .ok()
             .map(|icon| {
@@ -83,6 +114,7 @@ impl AzaharPdfApp {
         let ctx = cc.egui_ctx.clone();
         let (req_tx, req_rx) = mpsc::channel::<RenderRequest>();
         let (res_tx, res_rx) = mpsc::channel::<RenderResponse>();
+        let (print_tx, print_rx) = mpsc::channel::<PrintJobResult>();
 
         thread::Builder::new()
             .name("azahar-renderer".to_string())
@@ -136,14 +168,20 @@ impl AzaharPdfApp {
 
         let mut app = Self {
             tr,
-            dark_mode: false,
+            prefs,
+            default_reading_mode,
+            dark_mode,
             ribbon_tab: RibbonTab::Home,
-            ribbon_collapsed: false,
-            show_sidebar: true,
+            ribbon_collapsed,
+            show_sidebar,
             sidebar_tab: SidebarTab::Thumbnails,
             slideshow: false,
             os_registered: crate::os_integration::ensure_registered_if_allowed(),
             sign_dialog: SignDialogState::default(),
+            password_dialog: PasswordDialogState::default(),
+            sig_place_mode: false,
+            sig_place_drag: None,
+            print_in_progress: false,
             recent: RecentFiles::load(),
             tabs: Vec::new(),
             active_tab: None,
@@ -151,16 +189,64 @@ impl AzaharPdfApp {
             app_icon_tex,
             last_window_title: "Azahar PDF Reader".to_string(),
             toast: None,
-            palette: AppPalette::light(),
+            palette: if dark_mode {
+                AppPalette::dark()
+            } else {
+                AppPalette::light()
+            },
             applied_dark_mode: None,
             tx: req_tx,
             rx: res_rx,
+            ipc_rx,
+            print_tx,
+            print_rx,
         };
 
         if let Some(path) = initial_pdf {
             app.open_file_path(path, false);
         }
         app
+    }
+
+    pub fn save_prefs(&mut self) {
+        self.prefs.dark_mode = self.dark_mode;
+        self.prefs.show_sidebar = self.show_sidebar;
+        self.prefs.ribbon_collapsed = self.ribbon_collapsed;
+        self.prefs.set_reading_mode(self.default_reading_mode);
+        self.prefs.set_language(self.tr.language());
+        self.prefs.save();
+    }
+
+    pub fn print_active_tab(&mut self, ctx: &egui::Context) {
+        if self.print_in_progress {
+            return;
+        }
+        let Some(idx) = self.active_tab else { return };
+        let (doc, raw_bytes, title, current_page, extra_rot) = {
+            let Some(tab) = self.tabs.get(idx) else { return };
+            if tab.page_count == 0 {
+                return;
+            }
+            (
+                Arc::clone(&tab.doc),
+                tab.raw_bytes.clone(),
+                tab.title.clone(),
+                tab.current_page,
+                tab.extra_rot,
+            )
+        };
+        self.print_in_progress = true;
+        let msg = self.tr.t(TextKey::PrintStarted).to_string();
+        self.show_toast(msg, true);
+        spawn_print_dialog(
+            doc,
+            raw_bytes,
+            title,
+            current_page,
+            extra_rot,
+            self.print_tx.clone(),
+            ctx.clone(),
+        );
     }
 
     pub fn show_toast(&mut self, msg: String, ok: bool) {
@@ -247,15 +333,52 @@ impl AzaharPdfApp {
             }
         };
 
-        let doc = match Document::from_bytes(Arc::new(bytes.clone())) {
-            Ok(d) => Arc::new(d),
+        match Document::from_bytes(Arc::new(bytes.clone())) {
+            Ok(d) => {
+                self.finish_open_tab(path, bytes, Arc::new(d), open_sign_after);
+            }
+            Err(PdfError::Encrypted(_)) => {
+                self.password_dialog.open_for(path, bytes, open_sign_after);
+            }
             Err(e) => {
                 let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
                 self.show_toast(msg, false);
-                return;
             }
-        };
+        }
+    }
 
+    pub fn open_pdf_bytes_with_password(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        password: &[u8],
+        open_sign_after: bool,
+    ) -> bool {
+        match Document::from_bytes_with_options(
+            Arc::new(bytes.clone()),
+            password,
+            Limits::default(),
+        ) {
+            Ok(d) => {
+                self.finish_open_tab(path, bytes, Arc::new(d), open_sign_after);
+                true
+            }
+            Err(PdfError::Encrypted(_)) => false,
+            Err(e) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
+                self.show_toast(msg, false);
+                true
+            }
+        }
+    }
+
+    fn finish_open_tab(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        doc: Arc<Document>,
+        open_sign_after: bool,
+    ) {
         let outline = extract_outline(&doc);
         let verify_report = verify_pdf(&bytes).ok();
         let file_size = bytes.len() as u64;
@@ -265,15 +388,28 @@ impl AzaharPdfApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "PDF".to_string());
 
+        let saved_pos = self.recent.saved_position(&path);
+
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+        let mut tab =
+            DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+        tab.set_reading_mode(self.default_reading_mode);
+        if let Some((last_page, saved_zoom)) = saved_pos {
+            if let Some(z) = saved_zoom {
+                tab.set_zoom(z);
+            }
+            if page_count > 0 && last_page > 0 {
+                tab.go_to_page(last_page.min(page_count - 1));
+            }
+        }
         self.tabs.push(tab);
         self.active_tab = Some(self.tabs.len() - 1);
         self.recent.record(&path, page_count, file_size);
 
         if open_sign_after {
-            self.sign_dialog.open_for_page(0);
+            let pg = self.tabs.last().map(|t| t.current_page).unwrap_or(0);
+            self.sign_dialog.open_for_page(pg);
         }
     }
 
@@ -316,7 +452,11 @@ impl AzaharPdfApp {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let closed = self.tabs.remove(idx);
+        if let Some(ref path) = closed.path {
+            self.recent
+                .update_position(path, closed.current_page, closed.zoom_pct);
+        }
         if self.tabs.is_empty() {
             self.active_tab = None;
             self.slideshow = false;
@@ -374,6 +514,39 @@ impl AzaharPdfApp {
     }
 
     fn drain_responses(&mut self, ctx: &egui::Context) {
+        // Incoming single-instance IPC requests
+        let mut ipc_paths = Vec::new();
+        let mut ipc_ping = false;
+        while let Ok(item) = self.ipc_rx.try_recv() {
+            ipc_ping = true;
+            if let Some(p) = item {
+                ipc_paths.push(p);
+            }
+        }
+        if ipc_ping {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            for p in ipc_paths {
+                self.open_file_path(p, false);
+            }
+        }
+
+        // Completed background print jobs
+        while let Ok(res) = self.print_rx.try_recv() {
+            self.print_in_progress = false;
+            if res.cancelled {
+                continue;
+            }
+            if let Some(err) = res.error {
+                let msg = self.tr.t_fmt(TextKey::PrintError, &[("msg", &err)]);
+                self.show_toast(msg, false);
+            } else {
+                let c = res.printed_pages.to_string();
+                let msg = self.tr.t_fmt(TextKey::PrintSuccess, &[("count", &c)]);
+                self.show_toast(msg, true);
+            }
+        }
+
         let mut pending_error: Option<String> = None;
         while let Ok(resp) = self.rx.try_recv() {
             let Some(tab) = self.tabs.iter_mut().find(|t| t.id == resp.tab_id) else {
@@ -430,6 +603,19 @@ impl AzaharPdfApp {
             self.open_file_path(p, false);
         }
 
+        if self.password_dialog.open {
+            return;
+        }
+
+        if self.sig_place_mode {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.sig_place_mode = false;
+                self.sig_place_drag = None;
+                self.sign_dialog.open = true;
+            }
+            return;
+        }
+
         if self.sign_dialog.open {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.sign_dialog.open = false;
@@ -442,7 +628,10 @@ impl AzaharPdfApp {
             ctrl_o,
             ctrl_w,
             ctrl_s,
+            ctrl_p,
             ctrl_f,
+            ctrl_g,
+            ctrl_a,
             ctrl_c,
             f3_next,
             f3_prev,
@@ -463,7 +652,10 @@ impl AzaharPdfApp {
                 cmd && i.key_pressed(Key::O),
                 cmd && i.key_pressed(Key::W),
                 cmd && i.key_pressed(Key::S),
+                cmd && i.key_pressed(Key::P),
                 cmd && i.key_pressed(Key::F),
+                cmd && i.key_pressed(Key::G),
+                cmd && i.key_pressed(Key::A),
                 cmd && i.key_pressed(Key::C),
                 !i.modifiers.shift && i.key_pressed(Key::F3),
                 i.modifiers.shift && i.key_pressed(Key::F3),
@@ -491,6 +683,9 @@ impl AzaharPdfApp {
         }
         if ctrl_s && self.active_tab.is_some() {
             self.save_copy_active_tab();
+        }
+        if ctrl_p && self.active_tab.is_some() {
+            self.print_active_tab(ctx);
         }
         if ctrl_c && !wants_kb {
             self.copy_active_selection(ctx);
@@ -525,6 +720,12 @@ impl AzaharPdfApp {
                             tab.run_search();
                         }
                     }
+                }
+                if ctrl_g {
+                    tab.page_input_focus_req = true;
+                }
+                if ctrl_a && !wants_kb {
+                    tab.select_all_on_page(tab.current_page);
                 }
                 if f3_next && tab.search_open {
                     tab.search_next();
@@ -635,7 +836,48 @@ impl eframe::App for AzaharPdfApp {
         }
 
         render_sign_dialog(self, &ctx, &palette);
+        match render_password_dialog(&mut self.password_dialog, &self.tr, &palette, &ctx) {
+            PasswordDialogAction::Submit {
+                path,
+                bytes,
+                password,
+                open_sign_after,
+            } => {
+                if self.open_pdf_bytes_with_password(
+                    path,
+                    bytes,
+                    password.as_bytes(),
+                    open_sign_after,
+                ) {
+                    self.password_dialog.close();
+                } else {
+                    self.password_dialog.mark_wrong_password();
+                }
+            }
+            PasswordDialogAction::Cancel => {
+                self.password_dialog.close();
+            }
+            PasswordDialogAction::None => {}
+        }
         self.render_toast(&ctx, &palette);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut changed = false;
+        for tab in &self.tabs {
+            if let Some(ref path) = tab.path {
+                if self
+                    .recent
+                    .update_position_no_save(path, tab.current_page, tab.zoom_pct)
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.recent.save();
+        }
+        self.save_prefs();
     }
 }
 

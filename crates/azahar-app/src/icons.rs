@@ -53,6 +53,9 @@ pub enum Icon {
     Document,
     ChevronUp,
     ChevronDown,
+    Print,
+    Lock,
+    Crosshair,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -487,6 +490,66 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::ChevronDown => {
             painter.line_segment([p(-4.2, -2.0), p(0.0, 2.4)], st);
             painter.line_segment([p(0.0, 2.4), p(4.2, -2.0)], st);
+        }
+        Icon::Print => {
+            // Top paper tray
+            painter.line_segment([p(-4.0, -2.5), p(-4.0, -6.6)], thin);
+            painter.line_segment([p(-4.0, -6.6), p(4.0, -6.6)], thin);
+            painter.line_segment([p(4.0, -6.6), p(4.0, -2.5)], thin);
+            // Printer body (bottom edge split around output sheet)
+            painter.line_segment([p(-6.8, -2.5), p(6.8, -2.5)], st);
+            painter.line_segment([p(-6.8, -2.5), p(-6.8, 3.6)], st);
+            painter.line_segment([p(6.8, -2.5), p(6.8, 3.6)], st);
+            painter.line_segment([p(-6.8, 3.6), p(-4.0, 3.6)], st);
+            painter.line_segment([p(4.0, 3.6), p(6.8, 3.6)], st);
+            painter.circle_filled(p(4.4, -0.4), 0.75 * u, color);
+            // Bottom output paper sheet with 2 short horizontal lines
+            painter.rect_stroke(
+                Rect::from_min_max(p(-4.0, 1.6), p(4.0, 6.8)),
+                CornerRadius::ZERO,
+                st,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-2.2, 3.5), p(2.2, 3.5)], thin);
+            painter.line_segment([p(-2.2, 5.1), p(1.4, 5.1)], thin);
+        }
+        Icon::Lock => {
+            // Rounded padlock shackle
+            let arc_pts: Vec<_> = (0..=10)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                    p(a.cos() * 3.3, -2.8 + a.sin() * 3.3)
+                })
+                .collect();
+            for w in arc_pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+            painter.line_segment([p(-3.3, -2.8), p(-3.3, -0.8)], st);
+            painter.line_segment([p(3.3, -2.8), p(3.3, -0.8)], st);
+            // Padlock body
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.2, -0.8), p(5.2, 6.6)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+            // Keyhole
+            painter.circle_filled(p(0.0, 2.3), 1.15 * u, color);
+            painter.line_segment([p(0.0, 3.1), p(0.0, 4.7)], thin);
+        }
+        Icon::Crosshair => {
+            // 4 corner framing brackets
+            painter.line_segment([p(-6.5, -3.5), p(-6.5, -6.5)], st);
+            painter.line_segment([p(-6.5, -6.5), p(-3.5, -6.5)], st);
+            painter.line_segment([p(3.5, -6.5), p(6.5, -6.5)], st);
+            painter.line_segment([p(6.5, -6.5), p(6.5, -3.5)], st);
+            painter.line_segment([p(-6.5, 3.5), p(-6.5, 6.5)], st);
+            painter.line_segment([p(-6.5, 6.5), p(-3.5, 6.5)], st);
+            painter.line_segment([p(3.5, 6.5), p(6.5, 6.5)], st);
+            painter.line_segment([p(6.5, 6.5), p(6.5, 3.5)], st);
+            // Small center plus crosshair
+            painter.line_segment([p(-2.8, 0.0), p(2.8, 0.0)], thin);
+            painter.line_segment([p(0.0, -2.8), p(0.0, 2.8)], thin);
         }
     }
 }
