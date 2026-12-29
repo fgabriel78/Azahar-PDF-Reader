@@ -23,7 +23,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_recursion_depth: 64,
-            max_gstate_depth: 1024,
+            max_gstate_depth: 100_000,
             max_stream_decode_bytes: 512 * 1024 * 1024, // 512 MiB
             max_image_pixels: 256_000_000,
             max_ps_ops: 5_000_000,

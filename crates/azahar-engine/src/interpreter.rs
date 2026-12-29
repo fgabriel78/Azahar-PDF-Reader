@@ -59,6 +59,7 @@ pub(crate) struct RenderCache {
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
     images: HashMap<(ObjRef, u64), Arc<CachedImage>>,
     images_bytes: usize,
+    oc_cache: HashMap<(u64, String), bool>,
 }
 
 pub(crate) struct DecodedSMask {
@@ -1664,12 +1665,25 @@ impl<'a> Interpreter<'a> {
                 let mut visible = true;
                 if args.len() >= 2 && args[0].as_name() == Some("OC") {
                     if let Some(prop_name) = args[1].as_name() {
-                        if let Some(props) = resources
-                            .get("Properties")
-                            .and_then(|o| self.doc.resolve(o).ok())
+                        if let Some(&cached) = self
+                            .form_cache
+                            .oc_cache
+                            .get(&(self.res_scope, prop_name.to_owned()))
                         {
-                            if let Some(oc_obj) = props.dict_get(prop_name) {
-                                visible = self.doc.is_oc_visible(oc_obj);
+                            visible = cached;
+                        } else {
+                            if let Some(props) = resources
+                                .get("Properties")
+                                .and_then(|o| self.doc.resolve(o).ok())
+                            {
+                                if let Some(oc_obj) = props.dict_get(prop_name) {
+                                    visible = self.doc.is_oc_visible(oc_obj);
+                                }
+                            }
+                            if self.form_cache.oc_cache.len() < 4096 {
+                                self.form_cache
+                                    .oc_cache
+                                    .insert((self.res_scope, prop_name.to_owned()), visible);
                             }
                         }
                     } else if args[1].as_dict().is_some() {
@@ -4694,7 +4708,10 @@ impl<'a> Interpreter<'a> {
                     if let Some(ff2) = ddict.get("FontFile2") {
                         let ff_ref = ff2.as_ref();
                         if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2) {
-                            if let Ok(data) = self.doc.decode_stream(&stm, ff_ref) {
+                            if let Ok(data) =
+                                self.doc
+                                    .decode_stream_with_limit(&stm, ff_ref, 64 * 1024 * 1024)
+                            {
                                 let data = crate::font::sanitize_ttf(data);
                                 if ttf_parser::Face::parse(&data, 0).is_ok() {
                                     loaded = Some(LoadedFont::from_embedded(data));
@@ -4706,7 +4723,11 @@ impl<'a> Interpreter<'a> {
                         if let Some(ff3) = ddict.get("FontFile3") {
                             let ff_ref = ff3.as_ref();
                             if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3) {
-                                if let Ok(data) = self.doc.decode_stream(&stm, ff_ref) {
+                                if let Ok(data) = self.doc.decode_stream_with_limit(
+                                    &stm,
+                                    ff_ref,
+                                    64 * 1024 * 1024,
+                                ) {
                                     let mut f = LoadedFont::default();
                                     if let Some(cff) = crate::type1_cff::parse_cff(&data, self.limits) {
                                         f.cff_or_t1 = Some(Arc::new(cff));
@@ -4725,7 +4746,11 @@ impl<'a> Interpreter<'a> {
                             if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff1) {
                                 let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
                                 let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
-                                if let Ok(data) = self.doc.decode_stream(&stm, ff_ref) {
+                                if let Ok(data) = self.doc.decode_stream_with_limit(
+                                    &stm,
+                                    ff_ref,
+                                    64 * 1024 * 1024,
+                                ) {
                                     let parsed = if data.starts_with(&[1, 0]) {
                                         crate::type1_cff::parse_cff(&data, self.limits)
                                             .or_else(|| crate::type1_cff::parse_type1(&data, len1, len2, self.limits))
@@ -5030,7 +5055,11 @@ impl<'a> Interpreter<'a> {
                                             if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2)
                                             {
                                                 if let Ok(data) =
-                                                    self.doc.decode_stream(&stm, ff_ref)
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
                                                 {
                                                     let data = crate::font::sanitize_ttf(data);
                                                     if ttf_parser::Face::parse(&data, 0).is_ok() {
@@ -5049,7 +5078,11 @@ impl<'a> Interpreter<'a> {
                                             if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3)
                                             {
                                                 if let Ok(data) =
-                                                    self.doc.decode_stream(&stm, ff_ref)
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
                                                 {
                                                     if let Some(cff) =
                                                         crate::type1_cff::parse_cff(
@@ -5085,7 +5118,11 @@ impl<'a> Interpreter<'a> {
                                                 let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
                                                 let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
                                                 if let Ok(data) =
-                                                    self.doc.decode_stream(&stm, ff_ref)
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
                                                 {
                                                     let parsed = if data.starts_with(&[1, 0]) {
                                                         crate::type1_cff::parse_cff(&data, self.limits)
@@ -5746,11 +5783,11 @@ impl<'a> Interpreter<'a> {
         let tfs = self.gstate.font_size;
         let th = self.gstate.horiz_scale / 100.0;
         let tr = self.gstate.text_rise;
-        let invisible = self.gstate.text_render_mode == 3;
 
         for &b in bytes {
             let mut proc_wx: Option<f64> = None;
-            if !self.is_hidden() && !invisible {
+            // ISO 32000 §9.3.6: Text rendering modes (including 3 = invisible) do not apply to Type 3 fonts.
+            if !self.is_hidden() {
                 if let Some(gname) = code_names.get(&b) {
                     if self.active_type3.contains(gname) {
                         continue; // Cycle protection (`type3_propia`)
@@ -6366,7 +6403,12 @@ impl<'a> Interpreter<'a> {
                 .as_ref()
                 .is_some_and(|b| b.len() >= 1024 && form_uses_only_builtin_names(b))
             && form_res_owned.is_none();
-        let can_cache_form = ((has_group && is_isolated && form_res_owned.is_some())
+        let can_cache_form = ((has_group
+            && is_isolated
+            && (form_res_owned.is_some()
+                || data
+                    .as_ref()
+                    .is_some_and(|b| form_uses_only_builtin_names(b))))
             || non_group_cacheable)
             && !self.knockout
             && self.group_alpha.is_none()

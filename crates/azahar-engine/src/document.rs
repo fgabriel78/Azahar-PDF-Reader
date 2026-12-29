@@ -646,7 +646,11 @@ impl Document {
             .and_then(|o| o.as_int())
             .unwrap_or(0)
             .max(0) as usize;
-        let raw = self.decode_stream(stm, Some(ObjRef::new(stm_num, 0)))?;
+        let raw = self.decode_stream_with_limit(
+            stm,
+            Some(ObjRef::new(stm_num, 0)),
+            64 * 1024 * 1024,
+        )?;
         // Fast scan of the N (obj_num, offset) integer pairs in the ObjStm header.
         let mut offsets = Vec::with_capacity(n.min(4096));
         let mut p = 0usize;
@@ -679,7 +683,7 @@ impl Document {
         let raw_len = raw.len();
         let entry = Arc::new(CachedObjStm { raw, first, offsets });
         let mut cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.total_bytes.saturating_add(raw_len) > 512 * 1024 * 1024 {
+        if cache.total_bytes.saturating_add(raw_len) > 128 * 1024 * 1024 {
             cache.map.clear();
             cache.total_bytes = 0;
         }
@@ -778,7 +782,19 @@ impl Document {
 
     /// Decrypt and decode a PDF stream using its `/Filter` pipeline.
     pub fn decode_stream(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Result<Vec<u8>> {
+        self.decode_stream_with_limit(stm, obj_ref, self.limits.max_stream_decode_bytes)
+    }
+
+    /// Decrypt and decode a PDF stream capped to `max_bytes` (e.g. for `/ObjStm` or embedded fonts).
+    pub fn decode_stream_with_limit(
+        &self,
+        stm: &PdfStream,
+        obj_ref: Option<ObjRef>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let raw = self.raw_stream_bytes(stm, obj_ref);
+        let mut lim = self.limits.clone();
+        lim.max_stream_decode_bytes = lim.max_stream_decode_bytes.min(max_bytes);
         let needs_resolve = stm.dict.get("Filter").is_some_and(|o| o.as_ref().is_some())
             || stm.dict.get("DecodeParms").is_some_and(|o| {
                 o.as_ref().is_some()
@@ -787,9 +803,9 @@ impl Document {
             });
         if needs_resolve {
             let rdict = self.resolve_stream_filter_dict(&stm.dict);
-            decode_stream_bytes(&raw, &rdict, &self.limits)
+            decode_stream_bytes(&raw, &rdict, &lim)
         } else {
-            decode_stream_bytes(&raw, &stm.dict, &self.limits)
+            decode_stream_bytes(&raw, &stm.dict, &lim)
         }
     }
 
