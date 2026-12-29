@@ -1,9 +1,558 @@
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
 
 use azahar_engine::Document;
+use azahar_i18n::{TextKey, Translator};
 use eframe::egui;
+
+#[derive(Debug, Default)]
+pub struct PrintOptionsDialog {
+    pub open: bool,
+    pub page_count: usize,
+    pub from_page: usize,
+    pub to_page: usize,
+    pub use_range: bool,
+    pub tab_id: u64,
+    pub printers: Vec<String>,
+    pub default_printer: Option<String>,
+    pub selected_printer: Option<String>,
+    pub printer_error: Option<String>,
+    pub printers_loading: bool,
+    pub copies: u32,
+    pub paper_options: Vec<PaperOption>,
+    pub selected_paper: Option<PaperOption>,
+    pub paper_error: Option<String>,
+    pub paper_loading: bool,
+    #[cfg(not(target_os = "windows"))]
+    pub session_id: u64,
+    #[cfg(not(target_os = "windows"))]
+    pub paper_request_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaperOption {
+    pub option: String,
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintSettings {
+    pub printer: Option<String>,
+    pub copies: u32,
+    pub paper: Option<PaperOption>,
+}
+
+impl Default for PrintSettings {
+    fn default() -> Self {
+        Self {
+            printer: None,
+            copies: 1,
+            paper: None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub enum PrintOptionsResponse {
+    Discovery {
+        session_id: u64,
+        printers: Result<Vec<String>, String>,
+        default_printer: Result<Option<String>, String>,
+        paper_options: Result<Vec<PaperOption>, String>,
+    },
+    Paper {
+        session_id: u64,
+        request_id: u64,
+        printer: Option<String>,
+        result: Result<Vec<PaperOption>, String>,
+    },
+}
+
+pub enum PrintOptionsAction {
+    None,
+    Cancel,
+    #[cfg(not(target_os = "windows"))]
+    QueryPaper {
+        session_id: u64,
+        request_id: u64,
+        printer: Option<String>,
+    },
+    Print {
+        page_range: Option<(usize, usize)>,
+        tab_id: u64,
+        settings: PrintSettings,
+    },
+}
+
+impl PrintOptionsDialog {
+    #[cfg(not(target_os = "windows"))]
+    pub fn open_for(&mut self, tab_id: u64, current_page: usize, page_count: usize) -> u64 {
+        self.session_id = self.session_id.wrapping_add(1);
+        self.open = true;
+        self.page_count = page_count;
+        self.from_page = current_page.saturating_add(1).clamp(1, page_count.max(1));
+        self.to_page = self.from_page;
+        self.use_range = false;
+        self.tab_id = tab_id;
+        self.printers.clear();
+        self.default_printer = None;
+        self.selected_printer = None;
+        self.printer_error = None;
+        self.printers_loading = true;
+        self.copies = 1;
+        self.paper_options.clear();
+        self.selected_paper = None;
+        self.paper_error = None;
+        self.paper_loading = true;
+        self.session_id
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn begin_paper_query(&mut self) -> (u64, u64, Option<String>) {
+        self.paper_request_id = self.paper_request_id.wrapping_add(1);
+        self.paper_loading = true;
+        self.paper_error = None;
+        self.paper_options.clear();
+        self.selected_paper = None;
+        (
+            self.session_id,
+            self.paper_request_id,
+            self.selected_printer.clone(),
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn apply_response(&mut self, response: PrintOptionsResponse) {
+        match response {
+            PrintOptionsResponse::Discovery {
+                session_id,
+                printers,
+                default_printer,
+                paper_options,
+            } if self.open && session_id == self.session_id => {
+                self.printers_loading = false;
+                self.paper_loading = false;
+                match printers {
+                    Ok(mut printers) => {
+                        if let Ok(Some(default)) = &default_printer {
+                            if !printers.contains(default) {
+                                printers.push(default.clone());
+                            }
+                        }
+                        self.printers = printers;
+                    }
+                    Err(err) => self.printer_error = Some(err),
+                }
+                match default_printer {
+                    Ok(printer) => self.default_printer = printer,
+                    Err(err) => {
+                        self.printer_error = Some(join_error(self.printer_error.take(), err))
+                    }
+                }
+                match paper_options {
+                    Ok(options) => self.paper_options = options,
+                    Err(err) => self.paper_error = Some(err),
+                }
+            }
+            PrintOptionsResponse::Paper {
+                session_id,
+                request_id,
+                printer,
+                result,
+            } if self.open
+                && session_id == self.session_id
+                && request_id == self.paper_request_id
+                && printer == self.selected_printer =>
+            {
+                self.paper_loading = false;
+                match result {
+                    Ok(options) => self.paper_options = options,
+                    Err(err) => self.paper_error = Some(err),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn set_discovery_error(&mut self, session_id: u64, error: String) {
+        if self.open && session_id == self.session_id {
+            self.printers_loading = false;
+            self.paper_loading = false;
+            self.printer_error = Some(error.clone());
+            self.paper_error = Some(error);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn set_paper_query_error(&mut self, session_id: u64, request_id: u64, error: String) {
+        if self.open && session_id == self.session_id && request_id == self.paper_request_id {
+            self.paper_loading = false;
+            self.paper_error = Some(error);
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn join_error(existing: Option<String>, next: String) -> String {
+    existing.map_or(next.clone(), |current| format!("{current}; {next}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_printer_discovery(
+    session_id: u64,
+    tx: Sender<PrintOptionsResponse>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name("azahar-printer-discovery".to_string())
+        .spawn(move || {
+            let printers = query_printers();
+            let default_printer = query_default_printer();
+            let paper_options = query_paper_options(None);
+            let _ = tx.send(PrintOptionsResponse::Discovery {
+                session_id,
+                printers,
+                default_printer,
+                paper_options,
+            });
+            ctx.request_repaint();
+        })
+        .map(|_| ())
+        .map_err(|err| format!("failed to start printer discovery: {err}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_paper_query(
+    session_id: u64,
+    request_id: u64,
+    printer: Option<String>,
+    tx: Sender<PrintOptionsResponse>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name("azahar-paper-query".to_string())
+        .spawn(move || {
+            let result = query_paper_options(printer.as_deref());
+            let _ = tx.send(PrintOptionsResponse::Paper {
+                session_id,
+                request_id,
+                printer,
+                result,
+            });
+            ctx.request_repaint();
+        })
+        .map(|_| ())
+        .map_err(|err| format!("failed to start paper-size query: {err}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn command_stdout(command: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(command)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to run {command}: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(format!("{command} exited with {}{suffix}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_printers() -> Result<Vec<String>, String> {
+    let output = command_stdout("lpstat", &["-e"])?;
+    let mut printers = Vec::new();
+    for printer in output.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !printers.iter().any(|existing| existing == printer) {
+            printers.push(printer.to_string());
+        }
+    }
+    Ok(printers)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_default_printer() -> Result<Option<String>, String> {
+    let output = command_stdout("lpstat", &["-d"])?;
+    let Some((_, value)) = output.rsplit_once(':') else {
+        return Err("lpstat did not report the default printer".to_string());
+    };
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if value.is_empty()
+        || lower.starts_with("no ")
+        || lower.starts_with("no hay ")
+        || lower.starts_with("ningún ")
+        || lower.starts_with("ninguna ")
+    {
+        Ok(None)
+    } else {
+        Ok(Some(value.to_string()))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_paper_options(printer: Option<&str>) -> Result<Vec<PaperOption>, String> {
+    let args = printer.map_or_else(
+        || vec!["-l".to_string()],
+        |name| vec!["-p".to_string(), name.to_string(), "-l".to_string()],
+    );
+    let output = Command::new("lpoptions")
+        .args(&args)
+        .output()
+        .map_err(|err| format!("failed to run lpoptions: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(format!("lpoptions exited with {}{suffix}", output.status));
+    }
+    parse_paper_options(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_paper_options(output: &str) -> Result<Vec<PaperOption>, String> {
+    let mut media = None;
+    let mut page_size = None;
+    for line in output.lines() {
+        let Some((name, values)) = line.split_once(':') else {
+            continue;
+        };
+        let option = name.split('/').next().unwrap_or_default().trim();
+        let normalized = option.to_ascii_lowercase();
+        if normalized != "media" && normalized != "pagesize" {
+            continue;
+        }
+        let options: Vec<PaperOption> = values
+            .split_whitespace()
+            .map(|entry| entry.trim_start_matches('*'))
+            .filter(|value| !value.is_empty())
+            .map(|value| PaperOption {
+                option: option.to_string(),
+                value: value.to_string(),
+                label: paper_label(value),
+            })
+            .collect();
+        if options.is_empty() {
+            continue;
+        }
+        if normalized == "media" {
+            media = Some(options);
+            break;
+        }
+        page_size = Some(options);
+    }
+    media
+        .or(page_size)
+        .ok_or_else(|| "printer did not report configurable paper sizes".to_string())
+}
+
+fn paper_label(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "a4" | "iso_a4_210x297mm" => "A4".to_string(),
+        "a3" | "iso_a3_297x420mm" => "A3".to_string(),
+        "a5" | "iso_a5_148x210mm" => "A5".to_string(),
+        "letter" | "na_letter_8.5x11in" => "Letter".to_string(),
+        "legal" | "na_legal_8.5x14in" => "Legal".to_string(),
+        "tabloid" | "ledger" | "na_ledger_11x17in" => "Tabloid / Ledger".to_string(),
+        _ => value.to_string(),
+    }
+}
+
+pub fn render_print_options_dialog(
+    state: &mut PrintOptionsDialog,
+    tr: &Translator,
+    ctx: &egui::Context,
+) -> PrintOptionsAction {
+    if !state.open {
+        return PrintOptionsAction::None;
+    }
+
+    let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut submitted = false;
+    #[cfg(not(target_os = "windows"))]
+    let mut query_paper = false;
+
+    egui::Window::new(tr.t(TextKey::PrintOptionsTitle))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.radio_value(&mut state.use_range, false, tr.t(TextKey::PrintAllPages));
+            ui.radio_value(&mut state.use_range, true, tr.t(TextKey::PrintPageRange));
+
+            if state.use_range {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr.t(TextKey::PrintFromPage));
+                    ui.add(
+                        egui::DragValue::new(&mut state.from_page)
+                            .range(1..=state.page_count.max(1)),
+                    );
+                    ui.label(tr.t(TextKey::PrintToPage));
+                    ui.add(
+                        egui::DragValue::new(&mut state.to_page).range(1..=state.page_count.max(1)),
+                    );
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(tr.t(TextKey::PrintPrinter));
+                let selected_printer = state.selected_printer.as_deref().map_or_else(
+                    || {
+                        state.default_printer.as_deref().map_or_else(
+                            || tr.t(TextKey::PrintSystemDefault).to_string(),
+                            |name| format!("{} ({name})", tr.t(TextKey::PrintSystemDefault)),
+                        )
+                    },
+                    str::to_string,
+                );
+                let _response = egui::ComboBox::from_id_salt("print_printer")
+                    .selected_text(selected_printer)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.selected_printer,
+                            None,
+                            tr.t(TextKey::PrintSystemDefault),
+                        );
+                        for printer in &state.printers {
+                            ui.selectable_value(
+                                &mut state.selected_printer,
+                                Some(printer.clone()),
+                                printer,
+                            );
+                        }
+                    });
+                #[cfg(not(target_os = "windows"))]
+                {
+                    query_paper = _response.response.changed();
+                }
+            });
+            if state.printers_loading {
+                ui.label(tr.t(TextKey::PrintLoading));
+            } else if state.printers.is_empty() {
+                ui.label(tr.t(TextKey::PrintNoPrinters));
+            }
+            if let Some(err) = &state.printer_error {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tr.t_fmt(TextKey::PrintError, &[("msg", err)]),
+                );
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(tr.t(TextKey::PrintCopies));
+                ui.add(egui::DragValue::new(&mut state.copies).range(1..=99));
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr.t(TextKey::PrintPaper));
+                let paper_label = state.selected_paper.as_ref().map_or_else(
+                    || tr.t(TextKey::PrintPaperDefault).to_string(),
+                    |p| p.label.clone(),
+                );
+                egui::ComboBox::from_id_salt("print_paper")
+                    .selected_text(paper_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.selected_paper,
+                            None,
+                            tr.t(TextKey::PrintPaperDefault),
+                        );
+                        for paper in &state.paper_options {
+                            ui.selectable_value(
+                                &mut state.selected_paper,
+                                Some(paper.clone()),
+                                &paper.label,
+                            );
+                        }
+                    });
+            });
+            if state.paper_loading {
+                ui.label(tr.t(TextKey::PrintLoading));
+            }
+            if let Some(err) = &state.paper_error {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tr.t_fmt(TextKey::PrintError, &[("msg", err)]),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.printers_loading && !state.paper_loading,
+                        egui::Button::new(tr.t(TextKey::ToolPrint)),
+                    )
+                    .clicked()
+                {
+                    submitted = true;
+                }
+                if ui.button(tr.t(TextKey::PasswordDialogCancel)).clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+
+    if cancelled {
+        state.close();
+        return PrintOptionsAction::Cancel;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if query_paper {
+        let (session_id, request_id, printer) = state.begin_paper_query();
+        return PrintOptionsAction::QueryPaper {
+            session_id,
+            request_id,
+            printer,
+        };
+    }
+
+    if submitted {
+        let Some((start, end)) = resolve_page_range(
+            state.use_range,
+            state.from_page,
+            state.to_page,
+            state.page_count,
+        ) else {
+            state.close();
+            return PrintOptionsAction::Cancel;
+        };
+        let page_range = state.use_range.then_some((start, end));
+        let tab_id = state.tab_id;
+        let settings = PrintSettings {
+            printer: state.selected_printer.clone(),
+            copies: state.copies.clamp(1, 99),
+            paper: state.selected_paper.clone(),
+        };
+        state.close();
+        return PrintOptionsAction::Print {
+            page_range,
+            tab_id,
+            settings,
+        };
+    }
+
+    PrintOptionsAction::None
+}
 
 #[derive(Debug, Clone)]
 pub struct PrintJobResult {
@@ -20,8 +569,8 @@ pub struct PrintJobResult {
 /// `0..page_count`.
 pub fn resolve_page_range(
     use_range: bool,
-    from_page: u16,
-    to_page: u16,
+    from_page: usize,
+    to_page: usize,
     page_count: usize,
 ) -> Option<(usize, usize)> {
     if page_count == 0 {
@@ -36,9 +585,23 @@ pub fn resolve_page_range(
     } else {
         (to_page, from_page)
     };
-    let start = (lo as usize).saturating_sub(1).min(last);
-    let end = (hi as usize).saturating_sub(1).min(last);
+    let start = lo.saturating_sub(1).min(last);
+    let end = hi.saturating_sub(1).min(last);
     Some((start.min(end), start.max(end)))
+}
+
+fn resolve_cups_range(
+    page_range: Option<(usize, usize)>,
+    page_count: usize,
+) -> Option<(Option<String>, usize)> {
+    let (start, end) = resolve_page_range(
+        page_range.is_some(),
+        page_range.map_or(1, |(start, _)| start.saturating_add(1)),
+        page_range.map_or(page_count, |(_, end)| end.saturating_add(1)),
+        page_count,
+    )?;
+    let cups_range = page_range.map(|_| format!("{}-{}", start + 1, end + 1));
+    Some((cups_range, end - start + 1))
 }
 
 /// Compute a centered destination rectangle `(dest_x, dest_y, dest_w, dest_h)`
@@ -71,6 +634,8 @@ pub fn spawn_print_dialog(
     title: String,
     current_page: usize,
     extra_rot: i32,
+    page_range: Option<(usize, usize)>,
+    settings: PrintSettings,
     tx: Sender<PrintJobResult>,
     ctx: egui::Context,
 ) {
@@ -89,7 +654,15 @@ pub fn spawn_print_dialog(
     let spawn_res = thread::Builder::new()
         .name("azahar-printer".to_string())
         .spawn(move || {
-            let result = run_print_job(doc, raw_bytes, title, current_page, extra_rot);
+            let result = run_print_job(
+                doc,
+                raw_bytes,
+                title,
+                current_page,
+                extra_rot,
+                page_range,
+                settings,
+            );
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -338,9 +911,12 @@ mod win {
         }
 
         let use_range = (pd.Flags & PD_PAGENUMS) != 0;
-        let Some((start_idx, end_idx)) =
-            resolve_page_range(use_range, pd.nFromPage, pd.nToPage, page_count)
-        else {
+        let Some((start_idx, end_idx)) = resolve_page_range(
+            use_range,
+            pd.nFromPage as usize,
+            pd.nToPage as usize,
+            page_count,
+        ) else {
             cleanup_dc_and_handles(hdc, h_dev_mode, h_dev_names);
             return PrintJobResult {
                 printed_pages: 0,
@@ -561,8 +1137,49 @@ fn run_print_job(
     title: String,
     current_page: usize,
     extra_rot: i32,
+    _page_range: Option<(usize, usize)>,
+    _settings: PrintSettings,
 ) -> PrintJobResult {
     win::run_print_job(doc, raw_bytes, title, current_page, extra_rot)
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn lp_print_args(page_range: &Option<String>, settings: &PrintSettings) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(printer) = &settings.printer {
+        args.extend(["-d".to_string(), printer.clone()]);
+    }
+    args.extend(["-n".to_string(), settings.copies.clamp(1, 99).to_string()]);
+    append_cups_options(&mut args, page_range, settings);
+    args
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn lpr_print_args(page_range: &Option<String>, settings: &PrintSettings) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(printer) = &settings.printer {
+        args.extend(["-P".to_string(), printer.clone()]);
+    }
+    args.extend(["-#".to_string(), settings.copies.clamp(1, 99).to_string()]);
+    append_cups_options(&mut args, page_range, settings);
+    args
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn append_cups_options(
+    args: &mut Vec<String>,
+    page_range: &Option<String>,
+    settings: &PrintSettings,
+) {
+    if let Some(range) = page_range {
+        args.extend(["-o".to_string(), format!("page-ranges={range}")]);
+    }
+    if let Some(paper) = &settings.paper {
+        args.extend([
+            "-o".to_string(),
+            format!("{}={}", paper.option, paper.value),
+        ]);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -572,6 +1189,8 @@ fn run_print_job(
     title: String,
     current_page: usize,
     extra_rot: i32,
+    page_range: Option<(usize, usize)>,
+    settings: PrintSettings,
 ) -> PrintJobResult {
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Write};
@@ -588,6 +1207,13 @@ fn run_print_job(
             cancelled: false,
         };
     }
+    let Some((cups_range, printed_pages)) = resolve_cups_range(page_range, page_count) else {
+        return PrintJobResult {
+            printed_pages: 0,
+            error: Some("invalid page range".to_string()),
+            cancelled: false,
+        };
+    };
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -614,10 +1240,15 @@ fn run_print_job(
         };
     }
 
-    let status_res = match Command::new("lp").arg(&tmp_path).status() {
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            Command::new("lpr").arg(&tmp_path).status()
-        }
+    let lp_result = Command::new("lp")
+        .args(lp_print_args(&cups_range, &settings))
+        .arg(&tmp_path)
+        .status();
+    let status_res = match lp_result {
+        Err(err) if err.kind() == ErrorKind::NotFound => Command::new("lpr")
+            .args(lpr_print_args(&cups_range, &settings))
+            .arg(&tmp_path)
+            .status(),
         other => other,
     };
 
@@ -625,7 +1256,7 @@ fn run_print_job(
 
     match status_res {
         Ok(status) if status.success() => PrintJobResult {
-            printed_pages: page_count,
+            printed_pages,
             error: None,
             cancelled: false,
         },
@@ -657,6 +1288,87 @@ mod tests {
         assert_eq!(resolve_page_range(true, 0, 99, 5), Some((0, 4)));
         assert_eq!(resolve_page_range(true, 10, 20, 5), Some((4, 4)));
         assert_eq!(resolve_page_range(true, 1, 1, 1), Some((0, 0)));
+    }
+
+    #[test]
+    fn cups_page_range_uses_one_based_inclusive_pages() {
+        assert_eq!(resolve_cups_range(None, 5), Some((None, 5)));
+        assert_eq!(
+            resolve_cups_range(Some((1, 3)), 5),
+            Some((Some("2-4".to_string()), 3))
+        );
+        assert_eq!(
+            resolve_cups_range(Some((3, 1)), 5),
+            Some((Some("2-4".to_string()), 3))
+        );
+        assert_eq!(
+            resolve_cups_range(Some((4, 20)), 5),
+            Some((Some("5-5".to_string()), 1))
+        );
+        assert_eq!(resolve_cups_range(Some((0, 0)), 0), None);
+    }
+
+    #[test]
+    fn paper_options_prefer_media_and_fall_back_to_page_size() {
+        let media = parse_paper_options(
+            "PageSize/Page Size: A4 Letter\nmedia/Media: *iso_a4_210x297mm na_letter_8.5x11in\n",
+        )
+        .unwrap();
+        assert_eq!(media.len(), 2);
+        assert_eq!(media[0].option, "media");
+        assert_eq!(media[0].value, "iso_a4_210x297mm");
+        assert_eq!(media[0].label, "A4");
+
+        let page_size = parse_paper_options("PageSize/Page Size: *A4 Letter\n").unwrap();
+        assert_eq!(page_size.len(), 2);
+        assert!(page_size.iter().all(|option| option.option == "PageSize"));
+    }
+
+    #[test]
+    fn cups_commands_include_selected_printer_copies_range_and_paper() {
+        let settings = PrintSettings {
+            printer: Some("office".to_string()),
+            copies: 3,
+            paper: Some(PaperOption {
+                option: "media".to_string(),
+                value: "iso_a4_210x297mm".to_string(),
+                label: "A4".to_string(),
+            }),
+        };
+        let range = Some("2-4".to_string());
+
+        assert_eq!(
+            lp_print_args(&range, &settings),
+            vec![
+                "-d",
+                "office",
+                "-n",
+                "3",
+                "-o",
+                "page-ranges=2-4",
+                "-o",
+                "media=iso_a4_210x297mm"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            lpr_print_args(&range, &settings),
+            vec![
+                "-P",
+                "office",
+                "-#",
+                "3",
+                "-o",
+                "page-ranges=2-4",
+                "-o",
+                "media=iso_a4_210x297mm"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]
