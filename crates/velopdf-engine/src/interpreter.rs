@@ -44,6 +44,7 @@ struct CachedImage {
 }
 
 type GlyphMaskKey = (u64, u16, u8, [u32; 4], u8, u8);
+type GlyphStrokePathKey = (u64, u16, u8, [u32; 4], u64);
 
 #[derive(Default)]
 pub(crate) struct RenderCache {
@@ -54,6 +55,7 @@ pub(crate) struct RenderCache {
     smask_cache: HashMap<(ObjRef, u32, u32, u64, [u64; 6]), Arc<ClipMask>>,
     glyph_masks: HashMap<GlyphMaskKey, CachedGlyphMask>,
     glyph_masks_bytes: usize,
+    glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
     images: HashMap<(ObjRef, u64), Arc<CachedImage>>,
     images_bytes: usize,
 }
@@ -5102,8 +5104,23 @@ impl<'a> Interpreter<'a> {
             && self.gstate.blend_mode == BlendMode::Normal
             && self.group_alpha.is_none()
             && self.group_shape.is_none();
-        let cached_fill_rgb = if simple_fill_text {
+        let can_stroke_text_cache = matches!(trm_mode, 1 | 2)
+            && !self.knockout
+            && self.gstate.blend_mode == BlendMode::Normal
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && self.gstate.fill_pattern.is_none()
+            && self.gstate.stroke_pattern.is_none()
+            && self.gstate.stroke.dash_array.is_empty();
+        let cached_fill_rgb = if (simple_fill_text || (can_stroke_text_cache && trm_mode == 2))
+            && !self.gstate.fill_cs.is_none()
+        {
             self.gstate.fill_cs.to_rgb(&self.gstate.fill_color)
+        } else {
+            [0.0; 3]
+        };
+        let cached_stroke_rgb = if can_stroke_text_cache && !self.gstate.stroke_cs.is_none() {
+            self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color)
         } else {
             [0.0; 3]
         };
@@ -5112,6 +5129,31 @@ impl<'a> Interpreter<'a> {
             let f = v as f32;
             if f == 0.0 { 0 } else { f.to_bits() }
         }
+        let cached_text_stroke = if can_stroke_text_cache {
+            let mut ts = self.gstate.stroke.clone();
+            let t_scale = (self.gstate.ctm[0].hypot(self.gstate.ctm[1])
+                * self.gstate.ctm[2].hypot(self.gstate.ctm[3]))
+            .sqrt()
+            .max(1e-6);
+            ts.width *= t_scale;
+            let cap_bits = match ts.cap {
+                LineCap::Butt => 0u64,
+                LineCap::Round => 1,
+                LineCap::Square => 2,
+            };
+            let join_bits = match ts.join {
+                LineJoin::Miter => 0u64,
+                LineJoin::Round => 1,
+                LineJoin::Bevel => 2,
+            };
+            let style_tag = ((norm_f32_bits(ts.width) as u64) << 32)
+                ^ ((norm_f32_bits(ts.miter_limit) as u64) << 4)
+                ^ (cap_bits << 2)
+                ^ join_bits;
+            Some((ts, style_tag))
+        } else {
+            None
+        };
 
         let mut i = 0;
         while i < bytes.len() {
@@ -5201,6 +5243,136 @@ impl<'a> Interpreter<'a> {
                                 self.group_alpha.as_deref_mut(),
                                 self.group_shape.as_deref_mut(),
                             );
+                        }
+                    }
+                } else if let Some((ref text_stroke, style_tag)) = cached_text_stroke.as_ref().filter(|_| trm[4].is_finite() && trm[5].is_finite()) {
+                    let fx = trm[4].floor();
+                    let fy = trm[5].floor();
+                    let sub_x = ((trm[4] - fx) * 4.0).floor().clamp(0.0, 3.0) as u8;
+                    let sub_y = ((trm[5] - fy) * 4.0).floor().clamp(0.0, 3.0) as u8;
+                    let lin_bits = [
+                        norm_f32_bits(trm[0]),
+                        norm_f32_bits(trm[1]),
+                        norm_f32_bits(trm[2]),
+                        norm_f32_bits(trm[3]),
+                    ];
+                    let mut outline_opt: Option<Arc<Path>> = None;
+                    if trm_mode == 2 && !self.gstate.fill_cs.is_none() {
+                        let fkey: GlyphMaskKey =
+                            (font.font_id, code, adv_bytes as u8, lin_bits, sub_x, sub_y);
+                        if let Some(mask) = self.form_cache.glyph_masks.get(&fkey) {
+                            self.pixmap.blit_glyph_mask(
+                                mask,
+                                fx as i32,
+                                fy as i32,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                                eff_clip.as_deref(),
+                            );
+                        } else {
+                            let outline =
+                                font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
+                            if let Some(mask) = CachedGlyphMask::rasterize(
+                                &outline,
+                                [trm[0], trm[1], trm[2], trm[3]],
+                                sub_x,
+                                sub_y,
+                            ) {
+                                self.pixmap.blit_glyph_mask(
+                                    &mask,
+                                    fx as i32,
+                                    fy as i32,
+                                    cached_fill_rgb,
+                                    self.gstate.fill_alpha,
+                                    eff_clip.as_deref(),
+                                );
+                                let entry_bytes = mask.alpha.len() + 64;
+                                if self.form_cache.glyph_masks.len() >= 8192
+                                    || self.form_cache.glyph_masks_bytes + entry_bytes
+                                        > 12 * 1024 * 1024
+                                {
+                                    self.form_cache.glyph_masks.clear();
+                                    self.form_cache.glyph_masks_bytes = 0;
+                                }
+                                self.form_cache.glyph_masks_bytes += entry_bytes;
+                                self.form_cache.glyph_masks.insert(fkey, mask);
+                            } else if !outline.is_empty() {
+                                self.pixmap.fill_path_transformed(
+                                    &outline,
+                                    trm,
+                                    FillRule::NonZero,
+                                    cached_fill_rgb,
+                                    self.gstate.fill_alpha,
+                                    self.gstate.blend_mode,
+                                    eff_clip.as_deref(),
+                                    self.knockout,
+                                    self.group_backdrop.as_deref(),
+                                    self.group_alpha.as_deref_mut(),
+                                    self.group_shape.as_deref_mut(),
+                                );
+                            }
+                            outline_opt = Some(outline);
+                        }
+                    }
+                    if !self.gstate.stroke_cs.is_none() {
+                        let spkey: GlyphStrokePathKey =
+                            (font.font_id, code, adv_bytes as u8, lin_bits, *style_tag);
+                        let stroked_opt = if let Some((st_arc, da)) =
+                            self.form_cache.glyph_stroke_paths.get(&spkey)
+                        {
+                            Some((Arc::clone(st_arc), *da))
+                        } else {
+                            let outline = outline_opt.unwrap_or_else(|| {
+                                font.glyph_outline_with_len(code, adv_bytes, ch, self.limits)
+                            });
+                            if outline.is_empty() {
+                                let empty = Arc::new(Path::new());
+                                if self.form_cache.glyph_stroke_paths.len() < 4096 {
+                                    self.form_cache
+                                        .glyph_stroke_paths
+                                        .insert(spkey, (Arc::clone(&empty), 1.0));
+                                }
+                                Some((empty, 1.0))
+                            } else {
+                                let lin_ctm = [trm[0], trm[1], trm[2], trm[3], 0.0, 0.0];
+                                let lin_outline = outline.transform(lin_ctm);
+                                if let Ok((st, da)) = stroke_to_path(
+                                    &lin_outline,
+                                    IDENTITY_MAT,
+                                    (self.pixmap.width, self.pixmap.height),
+                                    text_stroke,
+                                    self.limits,
+                                ) {
+                                    let arc = Arc::new(st);
+                                    if self.form_cache.glyph_stroke_paths.len() >= 4096 {
+                                        self.form_cache.glyph_stroke_paths.clear();
+                                    }
+                                    self.form_cache
+                                        .glyph_stroke_paths
+                                        .insert(spkey, (Arc::clone(&arc), da));
+                                    Some((arc, da))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some((st_arc, da)) = stroked_opt {
+                            if !st_arc.is_empty() {
+                                let shift = [1.0, 0.0, 0.0, 1.0, trm[4], trm[5]];
+                                self.pixmap.fill_path_transformed(
+                                    &st_arc,
+                                    shift,
+                                    FillRule::NonZero,
+                                    cached_stroke_rgb,
+                                    self.gstate.stroke_alpha * da,
+                                    self.gstate.blend_mode,
+                                    eff_clip.as_deref(),
+                                    self.knockout,
+                                    self.group_backdrop.as_deref(),
+                                    self.group_alpha.as_deref_mut(),
+                                    self.group_shape.as_deref_mut(),
+                                );
+                            }
                         }
                     }
                 } else {

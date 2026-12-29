@@ -34,6 +34,7 @@ pub struct LoadedFont {
     pub cid_to_gid: Option<Vec<u16>>,
     pub code_byte_lens: Vec<(u32, u32, usize)>, // codespacerange (lo, hi, byte_len)
     pub code_to_char: [Option<char>; 256],
+    tricky_hinter: Option<Arc<(skrifa::outline::HintingInstance, f64)>>,
     outline_cache: Arc<Mutex<HashMap<(u16, usize), Arc<Path>>>>,
 }
 
@@ -62,9 +63,41 @@ impl Default for LoadedFont {
             cid_to_gid: None,
             code_byte_lens: Vec::new(),
             code_to_char: [None; 256],
+            tricky_hinter: None,
             outline_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+}
+
+/// Build a pure-Rust TrueType bytecode `HintingInstance` via `skrifa` for hint-reliant
+/// ("tricky") TrueType fonts such as DynaFont `DFKaiShu` / `MingLiU` whose composite stroke
+/// outlines require executing `fpgm`/`prep`/glyph instructions to position components properly.
+fn build_tricky_hinter(
+    data: &[u8],
+    face_index: u32,
+) -> Option<Arc<(skrifa::outline::HintingInstance, f64)>> {
+    use skrifa::{
+        instance::{LocationRef, Size},
+        outline::{Engine, HintingInstance, HintingOptions, Target},
+        FontRef, MetadataProvider,
+    };
+    let font = FontRef::from_index(data, face_index).ok()?;
+    let outlines = font.outline_glyphs();
+    if !outlines.require_interpreter() {
+        return None;
+    }
+    // Use classic TrueType interpreter mode (`Target::Mono`) at high ppem so hint-reliant
+    // pre-ClearType fonts (e.g. DynaFont `DFKaiShu`, `MingLiU`) execute all horizontal and
+    // vertical stroke-positioning instructions without ClearType compatibility suppression
+    // and with negligible grid-rounding quantization (1/256 em).
+    let ppem = 256.0f32;
+    let opts = HintingOptions {
+        engine: Engine::Interpreter,
+        target: Target::Mono,
+    };
+    let inst =
+        HintingInstance::new(&outlines, Size::new(ppem), LocationRef::default(), opts).ok()?;
+    Some(Arc::new((inst, 1.0 / ppem as f64)))
 }
 
 impl LoadedFont {
@@ -72,12 +105,15 @@ impl LoadedFont {
         let arc = Arc::new(data);
         let upm = ttf_parser::Face::parse(&arc, 0)
             .map(|f| f.units_per_em() as f64)
-            .unwrap_or(1000.0);
+            .unwrap_or(1000.0)
+            .max(1.0);
+        let tricky_hinter = build_tricky_hinter(&arc, 0);
         Self {
             font_data: Some(arc),
             face_index: 0,
-            units_per_em: upm.max(1.0),
+            units_per_em: upm,
             is_embedded: true,
+            tricky_hinter,
             ..Default::default()
         }
     }
@@ -469,6 +505,25 @@ impl LoadedFont {
         if let Some(ref data) = self.font_data {
             if let Ok(face) = ttf_parser::Face::parse(data, self.face_index) {
                 if let Some(gid) = self.resolve_ttf_glyph_id(&face, code, blen, ch) {
+                    if let Some(ref hinter) = self.tricky_hinter {
+                        use skrifa::{outline::DrawSettings, FontRef, GlyphId, MetadataProvider};
+                        if let Ok(sfont) = FontRef::from_index(data, self.face_index) {
+                            let outlines = sfont.outline_glyphs();
+                            if let Some(glyph) = outlines.get(GlyphId::from(gid.0)) {
+                                let mut builder = TtfPathBuilder {
+                                    path: Path::new(),
+                                    scale: hinter.1,
+                                    limits,
+                                    ops: 0,
+                                    aborted: false,
+                                };
+                                let settings = DrawSettings::hinted(&hinter.0, false);
+                                if glyph.draw(settings, &mut builder).is_ok() && !builder.aborted {
+                                    return builder.path;
+                                }
+                            }
+                        }
+                    }
                     let mut builder = TtfPathBuilder {
                         path: Path::new(),
                         scale: 1.0 / self.units_per_em,
@@ -647,6 +702,28 @@ impl ttf_parser::OutlineBuilder for TtfPathBuilder<'_> {
             return;
         }
         self.path.close();
+    }
+}
+
+impl skrifa::outline::OutlinePen for TtfPathBuilder<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        ttf_parser::OutlineBuilder::move_to(self, x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        ttf_parser::OutlineBuilder::line_to(self, x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        ttf_parser::OutlineBuilder::quad_to(self, cx0, cy0, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        ttf_parser::OutlineBuilder::curve_to(self, cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        ttf_parser::OutlineBuilder::close(self);
     }
 }
 

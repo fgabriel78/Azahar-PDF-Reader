@@ -29,9 +29,6 @@ impl CachedGlyphMask {
     /// phase `(sub_x, sub_y)` in `0..4`. Returns `None` if the glyph exceeds the cache tile size
     /// (`160x160` px or `16_384` pixels total), signaling the caller to rasterize directly.
     pub fn rasterize(outline: &Path, lin: [f64; 4], sub_x: u8, sub_y: u8) -> Option<Self> {
-        if outline.is_empty() {
-            return Some(Self::empty());
-        }
         let ctm = [
             lin[0],
             lin[1],
@@ -40,6 +37,15 @@ impl CachedGlyphMask {
             (sub_x as f64 + 0.5) * 0.25,
             (sub_y as f64 + 0.5) * 0.25,
         ];
+        Self::rasterize_ctm(outline, ctm)
+    }
+
+    /// Rasterize a path already in local pixel coordinates (e.g. a stroked glyph outline)
+    /// into a compact 8-bit coverage mask.
+    pub fn rasterize_ctm(outline: &Path, ctm: [f64; 6]) -> Option<Self> {
+        if outline.is_empty() {
+            return Some(Self::empty());
+        }
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
