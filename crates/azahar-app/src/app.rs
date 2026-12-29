@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
 use azahar_engine::{Document, Limits, PdfError};
 use azahar_i18n::{TextKey, Translator};
 use azahar_sign::verify_pdf;
+use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
 
 use crate::bottom_bar::render_bottom_bar;
 use crate::document_tab::{CacheKey, DocTab};
@@ -15,7 +15,12 @@ use crate::home::render_home;
 use crate::outline::extract_outline;
 use crate::password_dialog::{render_password_dialog, PasswordDialogAction, PasswordDialogState};
 use crate::prefs::AppPrefs;
-use crate::print::{spawn_print_dialog, PrintJobResult};
+use crate::print::{
+    render_print_options_dialog, spawn_print_dialog, PrintJobResult, PrintOptionsAction,
+    PrintOptionsDialog, PrintSettings,
+};
+#[cfg(not(target_os = "windows"))]
+use crate::print::{spawn_paper_query, spawn_printer_discovery, PrintOptionsResponse};
 use crate::recent::{paths_equal, RecentFiles};
 use crate::ribbon::{render_top_chrome, RibbonTab};
 use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
@@ -55,6 +60,7 @@ pub struct AzaharPdfApp {
     pub os_registered: bool,
     pub sign_dialog: SignDialogState,
     pub password_dialog: PasswordDialogState,
+    pub print_options: PrintOptionsDialog,
     pub sig_place_mode: bool,
     pub sig_place_drag: Option<(usize, [f32; 2], [f32; 2])>,
     pub print_in_progress: bool,
@@ -75,6 +81,10 @@ pub struct AzaharPdfApp {
     ipc_rx: Receiver<Option<PathBuf>>,
     print_tx: Sender<PrintJobResult>,
     print_rx: Receiver<PrintJobResult>,
+    #[cfg(not(target_os = "windows"))]
+    print_options_tx: Sender<PrintOptionsResponse>,
+    #[cfg(not(target_os = "windows"))]
+    print_options_rx: Receiver<PrintOptionsResponse>,
 }
 
 impl AzaharPdfApp {
@@ -115,6 +125,8 @@ impl AzaharPdfApp {
         let (req_tx, req_rx) = mpsc::channel::<RenderRequest>();
         let (res_tx, res_rx) = mpsc::channel::<RenderResponse>();
         let (print_tx, print_rx) = mpsc::channel::<PrintJobResult>();
+        #[cfg(not(target_os = "windows"))]
+        let (print_options_tx, print_options_rx) = mpsc::channel::<PrintOptionsResponse>();
 
         thread::Builder::new()
             .name("azahar-renderer".to_string())
@@ -179,6 +191,7 @@ impl AzaharPdfApp {
             os_registered: crate::os_integration::ensure_registered_if_allowed(),
             sign_dialog: SignDialogState::default(),
             password_dialog: PasswordDialogState::default(),
+            print_options: PrintOptionsDialog::default(),
             sig_place_mode: false,
             sig_place_drag: None,
             print_in_progress: false,
@@ -200,6 +213,10 @@ impl AzaharPdfApp {
             ipc_rx,
             print_tx,
             print_rx,
+            #[cfg(not(target_os = "windows"))]
+            print_options_tx,
+            #[cfg(not(target_os = "windows"))]
+            print_options_rx,
         };
 
         if let Some(path) = initial_pdf {
@@ -218,10 +235,47 @@ impl AzaharPdfApp {
     }
 
     pub fn print_active_tab(&mut self, ctx: &egui::Context) {
+        if self.print_in_progress || self.print_options.open {
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Some(tab) = self.active_tab.and_then(|idx| self.tabs.get(idx)) else {
+                return;
+            };
+            if tab.page_count == 0 {
+                return;
+            }
+            let session_id = self
+                .print_options
+                .open_for(tab.id, tab.current_page, tab.page_count);
+            if let Err(err) = spawn_printer_discovery(
+                session_id,
+                self.print_options_tx.clone(),
+                ctx.clone(),
+            ) {
+                self.print_options.set_discovery_error(session_id, err);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        self.start_print_job(ctx, None, None, PrintSettings::default());
+    }
+
+    fn start_print_job(
+        &mut self,
+        ctx: &egui::Context,
+        page_range: Option<(usize, usize)>,
+        target_tab_id: Option<u64>,
+        settings: PrintSettings,
+    ) {
         if self.print_in_progress {
             return;
         }
-        let Some(idx) = self.active_tab else { return };
+        let idx = match target_tab_id {
+            Some(id) => self.tabs.iter().position(|tab| tab.id == id),
+            None => self.active_tab,
+        };
+        let Some(idx) = idx else { return };
         let (doc, raw_bytes, title, current_page, extra_rot) = {
             let Some(tab) = self.tabs.get(idx) else { return };
             if tab.page_count == 0 {
@@ -244,6 +298,8 @@ impl AzaharPdfApp {
             title,
             current_page,
             extra_rot,
+            page_range,
+            settings,
             self.print_tx.clone(),
             ctx.clone(),
         );
@@ -547,6 +603,11 @@ impl AzaharPdfApp {
             }
         }
 
+        #[cfg(not(target_os = "windows"))]
+        while let Ok(response) = self.print_options_rx.try_recv() {
+            self.print_options.apply_response(response);
+        }
+
         let mut pending_error: Option<String> = None;
         while let Ok(resp) = self.rx.try_recv() {
             let Some(tab) = self.tabs.iter_mut().find(|t| t.id == resp.tab_id) else {
@@ -591,6 +652,10 @@ impl AzaharPdfApp {
     }
 
     fn handle_shortcuts_and_drop(&mut self, ctx: &egui::Context) {
+        if self.print_options.open {
+            return;
+        }
+
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -858,6 +923,31 @@ impl eframe::App for AzaharPdfApp {
                 self.password_dialog.close();
             }
             PasswordDialogAction::None => {}
+        }
+        match render_print_options_dialog(&mut self.print_options, &self.tr, &ctx) {
+            PrintOptionsAction::Print {
+                page_range,
+                tab_id,
+                settings,
+            } => self.start_print_job(&ctx, page_range, Some(tab_id), settings),
+            #[cfg(not(target_os = "windows"))]
+            PrintOptionsAction::QueryPaper {
+                session_id,
+                request_id,
+                printer,
+            } => {
+                if let Err(err) = spawn_paper_query(
+                    session_id,
+                    request_id,
+                    printer,
+                    self.print_options_tx.clone(),
+                    ctx.clone(),
+                ) {
+                    self.print_options
+                        .set_paper_query_error(session_id, request_id, err);
+                }
+            }
+            PrintOptionsAction::Cancel | PrintOptionsAction::None => {}
         }
         self.render_toast(&ctx, &palette);
     }
