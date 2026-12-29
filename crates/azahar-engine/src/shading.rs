@@ -13,6 +13,12 @@ pub struct MeshTriangle {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParametricTriangle {
+    pub p: [(f64, f64); 3],
+    pub c: [[f64; 4]; 3],
+}
+
+#[derive(Debug, Clone)]
 pub enum Shading {
     FunctionBased {
         domain: [f64; 4], // x0, x1, y0, y1
@@ -45,6 +51,14 @@ pub enum Shading {
         bbox: Option<[f64; 4]>,
         background: Option<[f32; 3]>,
     },
+    ParametricMesh {
+        triangles: Vec<ParametricTriangle>,
+        n_comp: usize,
+        color_space: ColorSpace,
+        function: Option<PdfFunction>,
+        bbox: Option<[f64; 4]>,
+        background: Option<[f32; 3]>,
+    },
     /// Streaming Type 5 lattice-form Gouraud mesh: renders arbitrarily large grids (e.g.
     /// 3000×3000 = 18M triangles) row-by-row in O(row) RAM with exact painter's order and
     /// single-pass group compositing (ISO 32000 §8.7.4.5.6).
@@ -68,6 +82,7 @@ impl Shading {
             | Shading::Axial { background, .. }
             | Shading::Radial { background, .. }
             | Shading::Mesh { background, .. }
+            | Shading::ParametricMesh { background, .. }
             | Shading::LatticeMesh { background, .. } => *background,
         }
     }
@@ -91,6 +106,32 @@ impl Shading {
                 fill_background(pixmap, bg, alpha, mode, clip);
             }
             render_mesh(pixmap, triangles, ctm, *bbox, alpha, mode, clip);
+            return;
+        }
+        if let Shading::ParametricMesh {
+            triangles,
+            n_comp,
+            color_space,
+            function,
+            bbox,
+            background,
+        } = self
+        {
+            if let Some(bg) = *background {
+                fill_background(pixmap, bg, alpha, mode, clip);
+            }
+            render_parametric_mesh(
+                pixmap,
+                triangles,
+                *n_comp,
+                color_space,
+                function.as_ref(),
+                ctm,
+                *bbox,
+                alpha,
+                mode,
+                clip,
+            );
             return;
         }
         if let Shading::LatticeMesh {
@@ -145,7 +186,7 @@ impl Shading {
             Shading::FunctionBased { bbox, background, .. }
             | Shading::Axial { bbox, background, .. }
             | Shading::Radial { bbox, background, .. } => (*bbox, *background),
-            Shading::Mesh { .. } | Shading::LatticeMesh { .. } => unreachable!(),
+            Shading::Mesh { .. } | Shading::ParametricMesh { .. } | Shading::LatticeMesh { .. } => unreachable!(),
         };
 
         let inv_func_mat = match self {
@@ -400,7 +441,7 @@ impl Shading {
                 let out = function.eval_with_limits(&[u], limits).ok()?;
                 Some(color_space.to_rgb(&out))
             }
-            Shading::Mesh { .. } | Shading::LatticeMesh { .. } => None,
+            Shading::Mesh { .. } | Shading::ParametricMesh { .. } | Shading::LatticeMesh { .. } => None,
         }
     }
 }
@@ -940,6 +981,188 @@ fn render_mesh(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_parametric_mesh(
+    pixmap: &mut Pixmap,
+    triangles: &[ParametricTriangle],
+    n_comp: usize,
+    cs: &ColorSpace,
+    func: Option<&PdfFunction>,
+    ctm: [f64; 6],
+    bbox: Option<[f64; 4]>,
+    alpha: f32,
+    mode: BlendMode,
+    clip: Option<&ClipMask>,
+) {
+    let w = pixmap.width as usize;
+    let h = pixmap.height as usize;
+    let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref_all());
+    let bb = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
+    let inv_ctm = if bb.is_some() {
+        match mat_invert(ctm) {
+            Some(inv) => Some(inv),
+            None => return,
+        }
+    } else {
+        None
+    };
+
+    for tri in triangles {
+        let p0 = mat_transform_point(ctm, tri.p[0].0, tri.p[0].1);
+        let p1 = mat_transform_point(ctm, tri.p[1].0, tri.p[1].1);
+        let p2 = mat_transform_point(ctm, tri.p[2].0, tri.p[2].1);
+
+        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+
+        let x0 = (p0.0.min(p1.0).min(p2.0).floor() as isize).clamp(0, w as isize) as usize;
+        let x1 = (p0.0.max(p1.0).max(p2.0).ceil() as isize).clamp(0, w as isize) as usize;
+        let y0 = (p0.1.min(p1.1).min(p2.1).floor() as isize).clamp(0, h as isize) as usize;
+        let y1 = (p0.1.max(p1.1).max(p2.1).ceil() as isize).clamp(0, h as isize) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+
+        let nc = n_comp.min(4);
+        for y in y0..y1 {
+            let py = y as f64 + 0.5;
+            let row_off = y * w;
+            for x in x0..x1 {
+                let px = x as f64 + 0.5;
+                let w0 = ((p1.0 - px) * (p2.1 - py) - (p2.0 - px) * (p1.1 - py)) * inv_area;
+                let w1 = ((p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                if let (Some(bb), Some(inv)) = (bb, inv_ctm) {
+                    let (ux, uy) = mat_transform_point(inv, px, py);
+                    if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                        continue;
+                    }
+                }
+                let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
+                if ca <= 0.0005 {
+                    continue;
+                }
+                let mut comps = [0.0f64; 4];
+                for k in 0..nc {
+                    comps[k] = w0 * tri.c[0][k] + w1 * tri.c[1][k] + w2 * tri.c[2][k];
+                }
+                let rgb = if let Some(f) = func {
+                    if let Ok(out) = f.eval(&comps[..nc]) {
+                        cs.to_rgb(&out)
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    }
+                } else {
+                    cs.to_rgb(&comps[..nc])
+                };
+                let off = (row_off + x) * 4;
+                let bd = [
+                    pixmap.data[off] as f32 / 255.0,
+                    pixmap.data[off + 1] as f32 / 255.0,
+                    pixmap.data[off + 2] as f32 / 255.0,
+                    pixmap.data[off + 3] as f32 / 255.0,
+                ];
+                let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                pixmap.data[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                pixmap.data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+pub fn parse_type4_mesh_parametric(
+    data: &[u8],
+    bp_coord: usize,
+    bp_comp: usize,
+    bp_flag: usize,
+    decode: &[(f64, f64)],
+    n_comp: usize,
+    max_tris: usize,
+) -> Vec<ParametricTriangle> {
+    if bp_coord == 0 || bp_flag == 0 || bp_coord > 32 || bp_comp > 32 || bp_flag > 8 {
+        return Vec::new();
+    }
+    let nc = n_comp.min(4);
+    let (x0, x1) = decode.first().copied().unwrap_or((0.0, 1.0));
+    let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
+    let mut r = MeshBitReader::new(data);
+    let mut tris = Vec::new();
+    let mut prev: Vec<((f64, f64), [f64; 4])> = Vec::with_capacity(3);
+    let read_comps = |r: &mut MeshBitReader<'_>| -> Option<[f64; 4]> {
+        let mut c = [0.0f64; 4];
+        for i in 0..nc {
+            let raw = r.read_bits(bp_comp)?;
+            let (d0, d1) = decode.get(2 + i).copied().unwrap_or((0.0, 1.0));
+            c[i] = decode_val(raw, bp_comp, d0, d1);
+        }
+        Some(c)
+    };
+    while tris.len() < max_tris {
+        let Some(flag) = r.read_bits(bp_flag) else { break };
+        let Some(rx) = r.read_bits(bp_coord) else { break };
+        let Some(ry) = r.read_bits(bp_coord) else { break };
+        let Some(c) = read_comps(&mut r) else { break };
+        r.align_byte();
+        let v = ((decode_val(rx, bp_coord, x0, x1), decode_val(ry, bp_coord, y0, y1)), c);
+        match flag {
+            0 => {
+                let Some(_f2) = r.read_bits(bp_flag) else { break };
+                let Some(rx2) = r.read_bits(bp_coord) else { break };
+                let Some(ry2) = r.read_bits(bp_coord) else { break };
+                let Some(c2) = read_comps(&mut r) else { break };
+                r.align_byte();
+                let v2 = ((decode_val(rx2, bp_coord, x0, x1), decode_val(ry2, bp_coord, y0, y1)), c2);
+                let Some(_f3) = r.read_bits(bp_flag) else { break };
+                let Some(rx3) = r.read_bits(bp_coord) else { break };
+                let Some(ry3) = r.read_bits(bp_coord) else { break };
+                let Some(c3) = read_comps(&mut r) else { break };
+                r.align_byte();
+                let v3 = ((decode_val(rx3, bp_coord, x0, x1), decode_val(ry3, bp_coord, y0, y1)), c3);
+                tris.push(ParametricTriangle {
+                    p: [v.0, v2.0, v3.0],
+                    c: [v.1, v2.1, v3.1],
+                });
+                prev.clear();
+                prev.push(v);
+                prev.push(v2);
+                prev.push(v3);
+            }
+            1 if prev.len() >= 3 => {
+                let va = prev[1];
+                let vb = prev[2];
+                tris.push(ParametricTriangle {
+                    p: [va.0, vb.0, v.0],
+                    c: [va.1, vb.1, v.1],
+                });
+                prev[0] = va;
+                prev[1] = vb;
+                prev[2] = v;
+            }
+            2 if prev.len() >= 3 => {
+                let va = prev[0];
+                let vb = prev[2];
+                tris.push(ParametricTriangle {
+                    p: [va.0, vb.0, v.0],
+                    c: [va.1, vb.1, v.1],
+                });
+                prev[0] = va;
+                prev[1] = vb;
+                prev[2] = v;
+            }
+            _ => break,
+        }
+    }
+    tris
 }
 
 struct MeshBitReader<'a> {

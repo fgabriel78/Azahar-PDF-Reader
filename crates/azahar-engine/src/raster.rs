@@ -2801,6 +2801,21 @@ impl Pixmap {
         if img_w == 0 || img_h == 0 || alpha <= 0.0 {
             return;
         }
+        let mut mat = mat;
+        if mat[1].abs() < 1e-6 && mat[2].abs() < 1e-6 {
+            let dw = mat[0].abs();
+            if dw > 1e-6 && dw < 0.65 {
+                let new_m0 = mat[0].signum() * 0.65;
+                mat[4] += (mat[0] - new_m0) * 0.5;
+                mat[0] = new_m0;
+            }
+            let dh = mat[3].abs();
+            if dh > 1e-6 && dh < 0.65 {
+                let new_m3 = mat[3].signum() * 0.65;
+                mat[5] += (mat[3] - new_m3) * 0.5;
+                mat[3] = new_m3;
+            }
+        }
         let Some(inv) = mat_invert(mat) else {
             return;
         };

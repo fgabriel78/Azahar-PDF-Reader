@@ -486,6 +486,16 @@ fn decode_2d_row(cur: &mut BitCursor<'_>, ref_line: &[u8], cur_line: &mut [u8], 
 
 /// Decode a CCITTFaxDecode stream into packed 1-bit-per-pixel rows (MSB first).
 pub fn decode_ccitt(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result<Vec<u8>> {
+    decode_ccitt_counted(raw, parms, limits).map(|(out, _)| out)
+}
+
+/// Like [`decode_ccitt`], but also returns how many input bytes the decoder consumed
+/// (used to find the true end of an inline image whose data may contain a fake ` EI `).
+pub fn decode_ccitt_counted(
+    raw: &[u8],
+    parms: Option<&Dict>,
+    limits: &Limits,
+) -> Result<(Vec<u8>, usize)> {
     let k = parms.and_then(|d| d.get("K")).and_then(|o| o.as_int()).unwrap_or(0);
     let cols = parms
         .and_then(|d| d.get("Columns"))
@@ -630,7 +640,8 @@ pub fn decode_ccitt(raw: &[u8], parms: Option<&Dict>, limits: &Limits) -> Result
         }
     }
 
-    Ok(out)
+    let consumed = cur.bit_pos.div_ceil(8).min(raw.len());
+    Ok((out, consumed))
 }
 
 fn find_b1(ref_line: &[u8], a0: isize, a0_color: u8, cols: usize) -> usize {

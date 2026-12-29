@@ -32,7 +32,7 @@ impl Default for Limits {
             max_pages: 2_000_000,
             max_name_len: 16 * 1024,
             max_string_len: 64 * 1024 * 1024,
-            max_dash_segments: 50_000,
+            max_dash_segments: 250_000,
             max_path_points: 16_000_000,
             max_content_ops: 10_000_000,
             max_xref_chain: 1024,

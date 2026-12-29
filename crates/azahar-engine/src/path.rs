@@ -498,7 +498,8 @@ pub fn stroke_to_path(
         if is_zero_len {
             if style.cap == LineCap::Round && (sp_closed || sp_pts.len() >= 2) {
                 let (cx, cy) = sp_pts[0];
-                append_circle(&mut out, cx, cy, half_w, limits)?;
+                let scale = ctm[0].hypot(ctm[1]).max(ctm[2].hypot(ctm[3]));
+                append_circle(&mut out, cx, cy, half_w, half_w * scale, limits)?;
             }
             continue;
         }
@@ -515,7 +516,8 @@ pub fn stroke_to_path(
         if pts.len() < 2 {
             if style.cap == LineCap::Round {
                 let (cx, cy) = sp_pts[0];
-                append_circle(&mut out, cx, cy, half_w, limits)?;
+                let scale = ctm[0].hypot(ctm[1]).max(ctm[2].hypot(ctm[3]));
+                append_circle(&mut out, cx, cy, half_w, half_w * scale, limits)?;
             }
             continue;
         }
@@ -557,10 +559,12 @@ pub fn stroke_to_path(
 
             if style.cap == LineCap::Round && !sp_closed && (i == 0 || i + 1 == seg_count) {
                 if i == 0 {
-                    append_circle(&mut out, p0.0, p0.1, half_w, limits)?;
+                    let scale = ctm[0].hypot(ctm[1]).max(ctm[2].hypot(ctm[3]));
+                    append_circle(&mut out, p0.0, p0.1, half_w, half_w * scale, limits)?;
                 }
                 if i + 1 == seg_count {
-                    append_circle(&mut out, p1.0, p1.1, half_w, limits)?;
+                    let scale = ctm[0].hypot(ctm[1]).max(ctm[2].hypot(ctm[3]));
+                    append_circle(&mut out, p1.0, p1.1, half_w, half_w * scale, limits)?;
                 }
             }
             if i + 1 < seg_count || sp_closed {
@@ -656,13 +660,17 @@ fn push_polygon_ccw(path: &mut Path, pts: &[(f64, f64)], limits: &Limits) -> Res
     Ok(())
 }
 
-fn append_circle(path: &mut Path, cx: f64, cy: f64, r: f64, limits: &Limits) -> Result<()> {
-    let segs = if r < 2.0 {
-        8
-    } else if r < 8.0 {
-        16
-    } else {
+fn append_circle(path: &mut Path, cx: f64, cy: f64, r: f64, r_dev: f64, limits: &Limits) -> Result<()> {
+    let segs = if r_dev < 2.0 {
+        12
+    } else if r_dev < 8.0 {
         24
+    } else if r_dev < 32.0 {
+        48
+    } else if r_dev < 128.0 {
+        96
+    } else {
+        128
     };
     let step = std::f64::consts::TAU / segs as f64;
     for i in 0..segs {

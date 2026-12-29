@@ -1241,10 +1241,95 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
 }
 
 /// Parsed embedded CMap tables (`codespacerange`, `cidrange`, `cidchar`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct EmbeddedCMap {
     pub code_byte_lens: Vec<(u32, u32, usize)>,
     pub cid_ranges: Vec<(usize, u16, u16, u16)>,
+}
+
+/// Look up a predefined CJK CMap (`GBK-EUC-H/V`, `ETen-B5-H/V`, `KSC-EUC-H/V`, `90ms-RKSJ-H/V`)
+/// packed from Adobe `cmap-resources` (BSD-3-Clause).
+pub fn predefined_cjk_cmap(name: &str) -> Option<EmbeddedCMap> {
+    static TABLE: OnceLock<HashMap<String, EmbeddedCMap>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        use std::io::Read;
+        const COMPRESSED: &[u8] = include_bytes!("data/predefined_cjk_cmaps.zlib");
+        let mut dec = flate2::read::ZlibDecoder::new(COMPRESSED);
+        let mut raw = Vec::with_capacity(36_000);
+        if dec.read_to_end(&mut raw).is_err() || raw.is_empty() {
+            return HashMap::new();
+        }
+        let num_cmaps = raw[0] as usize;
+        let mut pos = 1usize;
+        let mut entries: Vec<(String, u8, EmbeddedCMap)> = Vec::with_capacity(num_cmaps);
+        for _ in 0..num_cmaps {
+            if pos + 2 > raw.len() {
+                break;
+            }
+            let nlen = raw[pos] as usize;
+            pos += 1;
+            if pos + nlen + 3 > raw.len() {
+                break;
+            }
+            let cname = String::from_utf8_lossy(&raw[pos..pos + nlen]).into_owned();
+            pos += nlen;
+            let base_idx = raw[pos];
+            pos += 1;
+            let num_cs = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+            pos += 2;
+            let mut cs = Vec::with_capacity(num_cs);
+            for _ in 0..num_cs {
+                if pos + 9 > raw.len() {
+                    break;
+                }
+                let lo = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+                let hi = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]);
+                let blen = raw[pos + 8] as usize;
+                pos += 9;
+                cs.push((lo, hi, blen));
+            }
+            if pos + 2 > raw.len() {
+                break;
+            }
+            let num_r = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+            pos += 2;
+            let mut ranges = Vec::with_capacity(num_r);
+            for _ in 0..num_r {
+                if pos + 7 > raw.len() {
+                    break;
+                }
+                let blen = raw[pos] as usize;
+                let lo = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
+                let hi = u16::from_le_bytes([raw[pos + 3], raw[pos + 4]]);
+                let cid0 = u16::from_le_bytes([raw[pos + 5], raw[pos + 6]]);
+                pos += 7;
+                ranges.push((blen, lo, hi, cid0));
+            }
+            entries.push((
+                cname,
+                base_idx,
+                EmbeddedCMap {
+                    code_byte_lens: cs,
+                    cid_ranges: ranges,
+                },
+            ));
+        }
+        let mut out = HashMap::with_capacity(entries.len());
+        for (idx, (cname, base_idx, cm)) in entries.iter().enumerate() {
+            let mut resolved = cm.clone();
+            if let Some(base) = entries.get(*base_idx as usize).filter(|_| (*base_idx as usize) < idx) {
+                if resolved.code_byte_lens.is_empty() {
+                    resolved.code_byte_lens = base.2.code_byte_lens.clone();
+                }
+                // Vertical overrides must precede base horizontal ranges because
+                // `map_cid_with_len` returns the first match.
+                resolved.cid_ranges.extend_from_slice(&base.2.cid_ranges);
+            }
+            out.insert(cname.clone(), resolved);
+        }
+        out
+    });
+    map.get(name).cloned()
 }
 
 pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {

@@ -34,6 +34,7 @@ pub enum PdfFunction {
         range: Vec<(f64, f64)>,
         program: Arc<CompiledPs>,
     },
+    Array(Vec<Arc<PdfFunction>>),
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +135,45 @@ impl PdfFunction {
         *nodes += 1;
         if *nodes > 25_000 {
             return Err(PdfError::LimitExceeded("function graph node count"));
+        }
+        if let PdfObject::Array(arr) = obj {
+            let mut fns = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(r) = item.as_ref() {
+                    if let Some(c) = cache.get(&r) {
+                        fns.push(Arc::clone(c));
+                        continue;
+                    }
+                    let (ro, sd) = resolve(item).ok_or_else(|| {
+                        PdfError::FunctionError("failed to resolve function array element".to_string())
+                    })?;
+                    let sub = Arc::new(Self::from_object_resolved_inner(
+                        &ro,
+                        sd.as_deref(),
+                        limits,
+                        resolve,
+                        cache,
+                        obj_cache,
+                        nodes,
+                        depth + 1,
+                    )?);
+                    cache.insert(r, Arc::clone(&sub));
+                    fns.push(sub);
+                } else {
+                    let sub = Arc::new(Self::from_object_resolved_inner(
+                        item,
+                        None,
+                        limits,
+                        resolve,
+                        cache,
+                        obj_cache,
+                        nodes,
+                        depth + 1,
+                    )?);
+                    fns.push(sub);
+                }
+            }
+            return Ok(PdfFunction::Array(fns));
         }
         let raw_dict = obj
             .as_dict()
@@ -292,6 +332,7 @@ impl PdfFunction {
             | PdfFunction::Type2Exponential { domain, .. }
             | PdfFunction::Type3Stitching { domain, .. }
             | PdfFunction::Type4PostScript { domain, .. } => domain.len(),
+            PdfFunction::Array(fns) => fns.first().map_or(1, |f| f.input_arity()),
         }
     }
 
@@ -301,6 +342,14 @@ impl PdfFunction {
 
     pub fn eval_with_limits(&self, input: &[f64], limits: &Limits) -> Result<Vec<f64>> {
         match self {
+            PdfFunction::Array(fns) => {
+                let mut out = Vec::with_capacity(fns.len());
+                for f in fns {
+                    let v = f.eval_with_limits(input, limits)?;
+                    out.extend_from_slice(&v);
+                }
+                Ok(out)
+            }
             PdfFunction::Type2Exponential {
                 domain,
                 range,
