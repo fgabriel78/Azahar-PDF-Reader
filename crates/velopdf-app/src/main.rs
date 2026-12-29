@@ -122,11 +122,63 @@ mod tests {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
             if win_dir.join("Fonts").join("segoeui.ttf").exists() {
-                assert!(defs.font_data.contains_key("azahar_ui_regular"));
+                let data = defs
+                    .font_data
+                    .get("azahar_ui_regular")
+                    .expect("azahar_ui_regular should be loaded");
+                assert_eq!(data.tweak.hinting, Some(true));
+                assert_eq!(data.tweak.subpixel_binning, Some(false));
             }
             if win_dir.join("Fonts").join("seguisb.ttf").exists() {
-                assert!(defs.font_data.contains_key("azahar_ui_semibold"));
+                let data = defs
+                    .font_data
+                    .get("azahar_ui_semibold")
+                    .expect("azahar_ui_semibold should be loaded");
+                assert_eq!(data.tweak.hinting, Some(true));
+                assert_eq!(data.tweak.subpixel_binning, Some(false));
             }
         }
+    }
+
+    #[test]
+    fn long_tab_title_truncates_to_single_line_with_ellipsis() {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx);
+        let _ = theme::apply_theme(&ctx, false);
+
+        let mut job = egui::text::LayoutJob::single_section(
+            "Martin_Jacques_-__8203_When_China_Rules_the_World.pdf".to_string(),
+            egui::TextFormat::simple(theme::font_semibold(13.0), egui::Color32::BLACK),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: 140.0,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+
+        let mut row_count = 0;
+        let mut elided = false;
+        let mut width = 0.0_f32;
+        let mut text = String::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let galley = ui.painter().layout_job(job.clone());
+            row_count = galley.rows.len();
+            elided = galley.elided;
+            width = galley.size().x;
+            text = galley.rows[0].text().to_string();
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(row_count, 1, "tab title must stay on a single row");
+        assert!(elided, "long tab title should be elided");
+        assert!(
+            width <= 141.0,
+            "truncated tab title width {width} should fit inside 140px budget"
+        );
+        assert!(
+            text.ends_with('…'),
+            "truncated tab title should end with ellipsis, got {text:?}"
+        );
     }
 }

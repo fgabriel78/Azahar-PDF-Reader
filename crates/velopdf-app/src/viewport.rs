@@ -16,7 +16,8 @@ const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_GAP_X: f32 = 12.0;
 const CANVAS_PAD_Y: f32 = 20.0;
 
-pub fn render_viewport(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPalette) {
+pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
+    let ctx = root_ui.ctx().clone();
     let slideshow = app.slideshow;
     let bg = if slideshow {
         Color32::from_rgb(13, 15, 18)
@@ -29,7 +30,7 @@ pub fn render_viewport(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &Ap
 
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(bg).inner_margin(Margin::ZERO))
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             let Some(idx) = app.active_tab else { return };
             let Some(tab) = app.tabs.get_mut(idx) else { return };
 
@@ -70,7 +71,7 @@ pub fn render_viewport(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &Ap
                     render_continuous(
                         tab,
                         ui,
-                        ctx,
+                        &ctx,
                         palette,
                         tab.layout_mode.is_two_page(),
                         viewport_w,
@@ -85,7 +86,7 @@ pub fn render_viewport(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &Ap
         app.dispatch_render(tab_id, doc, key, max_side);
     }
     if exit_slideshow {
-        app.set_slideshow(ctx, false);
+        app.set_slideshow(&ctx, false);
     }
 }
 
@@ -163,21 +164,20 @@ fn draw_page_card(
     }
 }
 
-fn apply_hand_pan(ui: &egui::Ui, tab: &mut DocTab, rect: Rect, id_salt: impl std::hash::Hash) -> Option<egui::Vec2> {
+fn apply_hand_pan(ui: &egui::Ui, tab: &mut DocTab, rect: Rect, id_salt: impl egui::AsIdSalt) -> bool {
     if !tab.hand_tool {
-        return None;
+        return false;
     }
-    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::drag());
+    let resp = ui.interact(rect, ui.scope_id().with(id_salt), Sense::drag());
     if resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         let d = resp.drag_delta();
-        tab.scroll_offset_x = (tab.scroll_offset_x - d.x).max(0.0);
-        tab.scroll_offset_y = (tab.scroll_offset_y - d.y).max(0.0);
-        return Some(vec2(tab.scroll_offset_x, tab.scroll_offset_y));
+        ui.scroll_with_delta_animation(d, egui::style::ScrollAnimation::none());
+        return true;
     } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    None
+    false
 }
 
 fn render_single_or_two_page(
@@ -231,7 +231,7 @@ fn render_single_or_two_page(
         let content_w = ui.available_width().max(total_w + 48.0);
         let content_h = ui.available_height().max(max_h + CANVAS_PAD_Y * 2.0);
         let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
-        let pan = apply_hand_pan(ui, tab, canvas_rect, "hand_single");
+        let _ = apply_hand_pan(ui, tab, canvas_rect, "hand_single");
 
         let mut x = canvas_rect.center().x - total_w * 0.5;
         let y_center = if max_h + CANVAS_PAD_Y * 2.0 <= ui.available_height() {
@@ -247,17 +247,11 @@ fn render_single_or_two_page(
             draw_page_card(tab, ui, palette, rect, &key, true);
             x += pw + PAGE_GAP_X;
         }
-        pan
     });
 
-    if let Some(target_pan) = out.inner {
-        let mut st = out.state;
-        st.offset = target_pan;
-        st.store(ui.ctx(), out.id);
-    } else {
-        tab.scroll_offset_x = out.state.offset.x;
-        tab.scroll_offset_y = out.state.offset.y;
-    }
+    let off = out.state.clamped_offset();
+    tab.scroll_offset_x = off.x;
+    tab.scroll_offset_y = off.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,7 +349,7 @@ fn render_continuous(
 
     let out = scroll.show_viewport(ui, |ui, vis| {
         let (canvas_rect, _) = ui.allocate_exact_size(vec2(content_w, total_h), Sense::hover());
-        let pan = apply_hand_pan(ui, tab, canvas_rect, "hand_cont");
+        let _ = apply_hand_pan(ui, tab, canvas_rect, "hand_cont");
 
         let vis_top = vis.top() - 400.0;
         let vis_bottom = vis.bottom() + 400.0;
@@ -395,16 +389,12 @@ fn render_continuous(
         if forced_offset.is_none() {
             tab.sync_current_page_from_scroll(best_page);
         }
-        pan
     });
 
-    if let Some(target_pan) = out.inner {
-        let mut st = out.state;
-        st.offset = target_pan;
-        st.store(ctx, out.id);
-    } else if forced_offset.is_none() {
-        tab.scroll_offset_x = out.state.offset.x;
-        tab.scroll_offset_y = out.state.offset.y;
+    if forced_offset.is_none() {
+        let off = out.state.clamped_offset();
+        tab.scroll_offset_x = off.x;
+        tab.scroll_offset_y = off.y;
     }
 }
 

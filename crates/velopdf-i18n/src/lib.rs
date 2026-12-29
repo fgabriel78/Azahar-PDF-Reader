@@ -121,6 +121,8 @@ define_keys! {
     SignCertNone => "sign_cert_none",
     SignCertGenerateTest => "sign_cert_generate_test",
     SignPasswordLabel => "sign_password_label",
+    SignShowPassword => "sign_show_password",
+    SignHidePassword => "sign_hide_password",
     SignReasonLabel => "sign_reason_label",
     SignLocationLabel => "sign_location_label",
     SignContactLabel => "sign_contact_label",

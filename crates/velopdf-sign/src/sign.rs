@@ -13,7 +13,7 @@ use x509_cert::Certificate as X509Cert;
 use crate::pkcs12::SigningIdentity;
 use crate::{Result, SignError};
 
-const CONTENTS_RESERVED_BYTES: usize = 8192; // 16,384 hex chars
+const CONTENTS_RESERVED_BYTES: usize = 16384; // 32,768 hex chars (fits RSA-4096 + multi-cert chains)
 const BYTERANGE_PLACEHOLDER: &str = "[0 0000000000 0000000000 0000000000]";
 
 const OID_ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
@@ -219,11 +219,11 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
             w - 1.2,
             h - 1.2,
             h - 12.0,
-            pdf_string_literal(&identity.subject_cn),
+            pdf_winansi_literal(&identity.subject_cn),
             h - 22.0,
-            pdf_string_literal(reason_line),
+            pdf_winansi_literal(reason_line),
             (h - 31.0).max(4.0),
-            pdf_string_literal(&display_date),
+            pdf_winansi_literal(&display_date),
         );
         let ap_off = out.len();
         out.extend_from_slice(
@@ -560,10 +560,47 @@ fn der_tag_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Encode a PDF text string (UTF-16BE with BOM when non-ASCII, literal ASCII otherwise).
 fn pdf_string_literal(s: &str) -> String {
+    if s.is_ascii() {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for b in s.bytes() {
+            match b {
+                b'(' | b')' | b'\\' => {
+                    out.push('\\');
+                    out.push(b as char);
+                }
+                0x20..=0x7E => out.push(b as char),
+                other => out.push_str(&format!("\\{other:03o}")),
+            }
+        }
+        out.push(')');
+        out
+    } else {
+        let mut out = String::with_capacity(s.len() * 4 + 6);
+        out.push_str("<FEFF");
+        for u in s.encode_utf16() {
+            out.push_str(&format!("{u:04X}"));
+        }
+        out.push('>');
+        out
+    }
+}
+
+/// Encode a string for Type1 `/Helvetica` (WinAnsiEncoding) in visible signature stamps.
+fn pdf_winansi_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('(');
-    for b in s.bytes() {
+    for ch in s.chars() {
+        let b = match ch {
+            '\u{0020}'..='\u{007E}' => ch as u8,
+            '\u{00A0}'..='\u{00FF}' => ch as u8,
+            '€' => 0x80,
+            '–' => 0x96,
+            '—' => 0x97,
+            _ => b'?',
+        };
         match b {
             b'(' | b')' | b'\\' => {
                 out.push('\\');

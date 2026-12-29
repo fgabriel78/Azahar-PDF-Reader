@@ -56,6 +56,8 @@
   "sign_cert_none": "Ningún archivo seleccionado",
   "sign_cert_generate_test": "Generar .p12 de prueba",
   "sign_password_label": "Contraseña del certificado",
+  "sign_show_password": "Mostrar",
+  "sign_hide_password": "Ocultar",
   "sign_reason_label": "Motivo (opcional)",
   "sign_location_label": "Ubicación (opcional)",
   "sign_contact_label": "Contacto (opcional)",

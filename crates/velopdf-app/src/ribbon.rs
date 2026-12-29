@@ -8,7 +8,10 @@ use crate::app::AzaharPdfApp;
 use crate::document_tab::{LayoutMode, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
 use crate::sidebar::SidebarTab;
-use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette, ReadingMode};
+use crate::theme::{
+    font_regular, font_semibold, layout_single_line_ellipsis, rich_regular, rich_semibold,
+    AppPalette, ReadingMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
@@ -19,10 +22,11 @@ pub enum RibbonTab {
 
 const ZOOM_PRESETS: [u32; 8] = [50, 75, 100, 125, 150, 200, 300, 400];
 
-pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPalette) {
+pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
     if app.slideshow {
         return;
     }
+    let ctx = root_ui.ctx().clone();
 
     // Tier 1: Multi-document tab strip (PDFgear style)
     let mut activate_home = false;
@@ -33,15 +37,15 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
     let mut set_lang: Option<Language> = None;
     let mut enter_slideshow = false;
 
-    egui::TopBottomPanel::top("tab_strip")
-        .exact_height(36.0)
+    egui::Panel::top("tab_strip")
+        .exact_size(36.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.tab_strip_bg)
                 .inner_margin(Margin::symmetric(8, 0))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -124,7 +128,10 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                 ui.spacing_mut().item_spacing.x = 3.0;
                                 for (i, tab) in app.tabs.iter().enumerate() {
                                     let is_active = app.active_tab == Some(i);
-                                    let tab_w = 186.0_f32.min((tabs_avail / (app.tabs.len().max(1) as f32) - 4.0).max(118.0));
+                                    let tab_w = 240.0_f32.min(
+                                        (tabs_avail / (app.tabs.len().max(1) as f32) - 4.0)
+                                            .max(120.0),
+                                    );
                                     let (t_rect, t_resp) =
                                         ui.allocate_exact_size(vec2(tab_w, 28.0), Sense::click());
                                     let t_bg = if is_active {
@@ -155,6 +162,15 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                             CornerRadius::same(2),
                                             palette.accent,
                                         );
+                                        // Cover bottom seam so active tab blends cleanly into the panel below
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(
+                                                pos2(t_rect.left(), t_rect.bottom() - 1.0),
+                                                pos2(t_rect.right(), t_rect.bottom() + 4.0),
+                                            ),
+                                            CornerRadius::ZERO,
+                                            palette.tab_active_bg,
+                                        );
                                     }
 
                                     // Small PDF dot
@@ -175,27 +191,27 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                         palette.pdf_badge_fg,
                                     );
 
-                                    // Title (truncated cleanly)
+                                    // Title (single-line pixel-accurate truncation with ellipsis)
                                     let close_center = pos2(t_rect.right() - 14.0, t_rect.center().y);
-                                    let max_tx = (close_center.x - 14.0 - (dot_rect.right() + 7.0)).max(24.0);
-                                    let mut shown_title = tab.title.clone();
-                                    if shown_title.chars().count() > 22 {
-                                        shown_title = format!(
-                                            "{}…",
-                                            shown_title.chars().take(21).collect::<String>()
-                                        );
-                                    }
+                                    let title_left = (dot_rect.right() + 7.0).round();
+                                    let title_right = (close_center.x - 13.0).round();
+                                    let max_tx = (title_right - title_left).max(16.0);
                                     let t_font = if is_active { font_semibold(13.0) } else { font_regular(13.0) };
                                     let t_col = if is_active { palette.text } else { palette.text_muted };
-                                    let galley = ui.painter().layout(
-                                        shown_title,
+                                    let galley = layout_single_line_ellipsis(
+                                        ui,
+                                        tab.title.clone(),
                                         t_font,
                                         t_col,
                                         max_tx,
                                     );
-                                    ui.painter().galley(
+                                    let title_clip = Rect::from_min_max(
+                                        pos2(title_left, (t_rect.top() + 3.0).round()),
+                                        pos2(title_right, (t_rect.bottom() - 1.0).round()),
+                                    );
+                                    ui.painter().with_clip_rect(title_clip).galley(
                                         pos2(
-                                            (dot_rect.right() + 6.0).round(),
+                                            title_left,
                                             (t_rect.center().y - galley.size().y * 0.5).round(),
                                         ),
                                         galley,
@@ -312,7 +328,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
         app.tr.set_language(l);
     }
     if enter_slideshow {
-        app.set_slideshow(ctx, true);
+        app.set_slideshow(&ctx, true);
     }
 
     // Tier 2: Office / PDFgear style Ribbon (only when a document tab is active)
@@ -321,15 +337,15 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
     }
 
     // Ribbon category bar
-    egui::TopBottomPanel::top("ribbon_categories")
-        .exact_height(28.0)
+    egui::Panel::top("ribbon_categories")
+        .exact_size(28.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.surface)
                 .inner_margin(Margin::symmetric(10, 0))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (rt, key) in [
@@ -396,16 +412,16 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
     let mut ribbon_slideshow = false;
     let mut ribbon_toggle_sidebar = false;
 
-    egui::TopBottomPanel::top("ribbon_tools")
-        .exact_height(60.0)
+    egui::Panel::top("ribbon_tools")
+        .exact_size(60.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.surface)
                 .inner_margin(Margin::symmetric(10, 4))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
-            let sr = ctx.screen_rect();
+        .show(root_ui, |ui| {
+            let sr = ctx.content_rect();
             let avail_w = (sr.width() - if app.show_sidebar { 300.0 } else { 52.0 }).max(240.0);
             let avail_h = (sr.height() - 160.0).max(240.0);
 
@@ -842,7 +858,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
         app.sidebar_tab = SidebarTab::Properties;
     }
     if ribbon_slideshow {
-        app.set_slideshow(ctx, true);
+        app.set_slideshow(&ctx, true);
     }
     if ribbon_toggle_sidebar {
         app.show_sidebar = !app.show_sidebar;

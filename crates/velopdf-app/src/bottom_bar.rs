@@ -1,4 +1,4 @@
-use eframe::egui::{self, vec2, Align, CornerRadius, Layout, Margin, Sense, Stroke};
+use eframe::egui::{self, vec2, Align, Align2, CornerRadius, Layout, Margin, Sense, Stroke};
 use velopdf_i18n::TextKey;
 
 use crate::app::AzaharPdfApp;
@@ -9,24 +9,25 @@ use crate::theme::{rich_regular, rich_semibold, AppPalette, ReadingMode};
 
 const ZOOM_PRESETS: [u32; 8] = [50, 75, 100, 125, 150, 200, 300, 400];
 
-pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPalette) {
+pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
     if app.slideshow || app.active_tab.is_none() {
         return;
     }
+    let ctx = root_ui.ctx().clone();
 
     let mut toggle_sidebar = false;
     let mut open_signatures = false;
 
-    egui::TopBottomPanel::bottom("bottom_bar")
-        .exact_height(36.0)
+    egui::Panel::bottom("bottom_bar")
+        .exact_size(36.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.surface)
                 .inner_margin(Margin::symmetric(10, 0))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
-            let sr = ctx.screen_rect();
+        .show(root_ui, |ui| {
+            let sr = ctx.content_rect();
             let avail_w = (sr.width() - if app.show_sidebar { 300.0 } else { 52.0 }).max(240.0);
             let avail_h = (sr.height() - 160.0).max(240.0);
 
@@ -132,7 +133,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                         has_doc,
                         egui::TextEdit::singleline(&mut tab.page_input_buf)
                             .desired_width(36.0)
-                            .horizontal_align(Align::Center),
+                            .align(Align2::CENTER_CENTER),
                     );
                     if edit.lost_focus() && has_doc {
                         if let Ok(p) = tab.page_input_buf.trim().parse::<usize>() {
@@ -286,7 +287,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &
                                 .clicked()
                             {
                                 tab.set_reading_mode(mode);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     })

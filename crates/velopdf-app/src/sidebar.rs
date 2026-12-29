@@ -21,7 +21,7 @@ pub enum SidebarTab {
 
 pub fn render_left_rail_and_sidebar(
     app: &mut AzaharPdfApp,
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     palette: &AppPalette,
 ) {
     if app.slideshow || app.active_tab.is_none() {
@@ -38,16 +38,16 @@ pub fn render_left_rail_and_sidebar(
     });
 
     // Far-left navigation icon rail (44px wide)
-    egui::SidePanel::left("nav_rail")
+    egui::Panel::left("nav_rail")
         .resizable(false)
-        .exact_width(44.0)
+        .exact_size(44.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.surface_subtle)
                 .inner_margin(Margin::symmetric(3, 8))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 for (st, icon, tip_key, dot) in [
@@ -78,17 +78,17 @@ pub fn render_left_rail_and_sidebar(
     let mut render_requests: Vec<(u64, std::sync::Arc<velopdf_engine::Document>, CacheKey, u32)> =
         Vec::new();
 
-    egui::SidePanel::left("sidebar_drawer")
-        .default_width(248.0)
-        .min_width(190.0)
-        .max_width(380.0)
+    egui::Panel::left("sidebar_drawer")
+        .default_size(248.0)
+        .min_size(190.0)
+        .max_size(380.0)
         .frame(
             egui::Frame::default()
                 .fill(palette.surface)
                 .inner_margin(Margin::same(0))
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             let header_key = match app.sidebar_tab {
                 SidebarTab::Thumbnails => TextKey::TabThumbnails,
                 SidebarTab::Bookmarks => TextKey::TabBookmarks,

@@ -13,7 +13,16 @@ path = "src/main.rs"
 velopdf-engine = { path = "../velopdf-engine" }
 velopdf-sign = { path = "../velopdf-sign" }
 velopdf-i18n = { path = "../velopdf-i18n" }
-eframe = "0.31"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
 rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

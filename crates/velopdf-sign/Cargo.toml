@@ -20,6 +20,6 @@ signature = "2.2"
 rsa = { version = "0.9", features = ["sha2", "sha1"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-p12-keystore = "0.2"
+p12-keystore = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rand = "0.8"

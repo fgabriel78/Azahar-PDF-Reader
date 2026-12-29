@@ -373,7 +373,7 @@ impl AzaharPdfApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .filter(|p| is_pdf_path(p))
                 .collect()
         });
@@ -496,7 +496,7 @@ impl AzaharPdfApp {
         } else {
             palette.status_err
         };
-        egui::Area::new(egui::Id::new("toast_area"))
+        egui::Area::new(egui::Id::unique("toast_area"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -52.0])
             .interactable(false)
             .show(ctx, |ui| {
@@ -514,9 +514,10 @@ impl AzaharPdfApp {
 }
 
 impl eframe::App for AzaharPdfApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         if self.applied_dark_mode != Some(self.dark_mode) {
-            self.palette = apply_theme(ctx, self.dark_mode);
+            self.palette = apply_theme(&ctx, self.dark_mode);
             self.applied_dark_mode = Some(self.dark_mode);
         }
         let palette = self.palette;
@@ -532,20 +533,20 @@ impl eframe::App for AzaharPdfApp {
             self.last_window_title = desired_title;
         }
 
-        self.drain_responses(ctx);
-        self.handle_shortcuts_and_drop(ctx);
+        self.drain_responses(&ctx);
+        self.handle_shortcuts_and_drop(&ctx);
 
-        render_top_chrome(self, ctx, &palette);
+        render_top_chrome(self, ui, &palette);
         if self.active_tab.is_some() {
-            render_bottom_bar(self, ctx, &palette);
-            render_left_rail_and_sidebar(self, ctx, &palette);
-            render_viewport(self, ctx, &palette);
+            render_bottom_bar(self, ui, &palette);
+            render_left_rail_and_sidebar(self, ui, &palette);
+            render_viewport(self, ui, &palette);
         } else {
-            render_home(self, ctx, &palette);
+            render_home(self, ui, &palette);
         }
 
-        render_sign_dialog(self, ctx, &palette);
-        self.render_toast(ctx, &palette);
+        render_sign_dialog(self, &ctx, &palette);
+        self.render_toast(&ctx, &palette);
     }
 }
 

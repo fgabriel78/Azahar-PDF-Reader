@@ -9,7 +9,10 @@ use velopdf_i18n::{Language, TextKey};
 use crate::app::AzaharPdfApp;
 use crate::document_tab::format_bytes;
 use crate::icons::{icon_button, paint_icon, Icon};
-use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette};
+use crate::theme::{
+    font_regular, font_semibold, layout_single_line_ellipsis, rich_regular, rich_semibold,
+    AppPalette,
+};
 
 pub enum HomeAction {
     OpenFile,
@@ -21,12 +24,12 @@ pub enum HomeAction {
     ToggleLanguage,
 }
 
-pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPalette) {
+pub fn render_home(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
     let mut action: Option<HomeAction> = None;
 
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(palette.surface_subtle))
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -276,11 +279,12 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 palette.pdf_badge_fg,
                                             );
 
-                                            // Filename + parent path
+                                            // Filename + parent path (single-line ellipsis)
                                             let text_left = (badge_rect.right() + 12.0).round();
                                             let right_meta_w = 166.0;
                                             let text_max = (row_rect.right() - right_meta_w - text_left).max(80.0);
-                                            let name_galley = ui.painter().layout(
+                                            let name_galley = layout_single_line_ellipsis(
+                                                ui,
                                                 entry.file_name.clone(),
                                                 font_semibold(14.0),
                                                 palette.text,
@@ -296,7 +300,8 @@ pub fn render_home(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: &AppPal
                                                 .parent()
                                                 .map(|p| p.to_string_lossy().into_owned())
                                                 .unwrap_or_default();
-                                            let path_galley = ui.painter().layout(
+                                            let path_galley = layout_single_line_ellipsis(
+                                                ui,
                                                 parent_str,
                                                 font_regular(12.0),
                                                 palette.text_muted,

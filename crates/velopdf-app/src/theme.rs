@@ -2,8 +2,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
-    Shadow, Stroke, TextStyle, Visuals,
+    self,
+    epaint::{
+        text::{HintingTarget, SmoothHinting},
+        FontColorTransferFunction,
+    },
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin,
+    RichText, Shadow, Stroke, TextStyle, Visuals,
 };
 use velopdf_i18n::TextKey;
 
@@ -27,6 +32,28 @@ pub fn rich_semibold(text: impl Into<String>, size: f32, color: Color32) -> Rich
     RichText::new(text)
         .font(font_semibold(size))
         .color(color)
+}
+
+/// Lay out a single line of text that truncates cleanly with an ellipsis (`…`)
+/// according to actual glyph pixel width rather than an arbitrary character count.
+pub fn layout_single_line_ellipsis(
+    ui: &egui::Ui,
+    text: impl Into<String>,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.into(),
+        egui::TextFormat::simple(font_id, color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
 }
 
 fn try_load_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
@@ -84,11 +111,26 @@ pub fn build_font_definitions() -> FontDefinitions {
         ));
     }
 
+    // Enable full TrueType grid-fitting (vertical + horizontal) and disable
+    // fractional subpixel binning so UI glyphs snap sharply to whole pixels
+    // on standard 96 DPI Windows displays (100% scaling).
+    let ui_tweak = FontTweak {
+        hinting: Some(true),
+        hinting_target: HintingTarget::Smooth(SmoothHinting {
+            light: false,
+            symmetric_rendering: false,
+            preserve_linear_metrics: false,
+        }),
+        subpixel_binning: Some(false),
+        ..Default::default()
+    };
+
     let reg_name = if let Some(bytes) = try_load_font(&reg_candidates) {
         let name = "azahar_ui_regular".to_string();
-        fonts
-            .font_data
-            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.clone(),
+            Arc::new(FontData::from_owned(bytes).tweak(ui_tweak.clone())),
+        );
         Some(name)
     } else {
         None
@@ -96,9 +138,10 @@ pub fn build_font_definitions() -> FontDefinitions {
 
     let semi_name = if let Some(bytes) = try_load_font(&semi_candidates) {
         let name = "azahar_ui_semibold".to_string();
-        fonts
-            .font_data
-            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.clone(),
+            Arc::new(FontData::from_owned(bytes).tweak(ui_tweak.clone())),
+        );
         Some(name)
     } else {
         None
@@ -106,9 +149,10 @@ pub fn build_font_definitions() -> FontDefinitions {
 
     let sym_name = if let Some(bytes) = try_load_font(&sym_candidates) {
         let name = "azahar_ui_symbols".to_string();
-        fonts
-            .font_data
-            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.clone(),
+            Arc::new(FontData::from_owned(bytes).tweak(ui_tweak)),
+        );
         Some(name)
     } else {
         None
@@ -379,9 +423,23 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> AppPalette {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.open.corner_radius = r;
 
-    ctx.set_visuals(visuals);
+    visuals.text_options.font_hinting = true;
+    visuals.text_options.subpixel_binning = false;
+    visuals.text_options.color_transfer_function = if dark_mode {
+        FontColorTransferFunction::DARK_MODE_DEFAULT
+    } else {
+        FontColorTransferFunction::LIGHT_MODE_DEFAULT
+    };
 
-    let mut style = (*ctx.style()).clone();
+    let theme = if dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+
+    let mut style = (*ctx.style_of(theme)).clone();
+    style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(6.0, 5.0);
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
     style.spacing.window_margin = Margin::same(12);
@@ -392,7 +450,7 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> AppPalette {
     style.text_styles.insert(TextStyle::Button, font_regular(13.0));
     style.text_styles.insert(TextStyle::Small, font_regular(12.0));
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
-    ctx.set_style(style);
+    ctx.set_style_of(theme, style);
 
     ctx.tessellation_options_mut(|opts| {
         opts.round_text_to_pixels = true;

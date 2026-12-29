@@ -16,6 +16,7 @@ pub struct SignDialogState {
     pub cert_bytes_mem: Option<Vec<u8>>,
     pub cert_label: Option<String>,
     pub password: String,
+    pub show_password: bool,
     pub reason: String,
     pub location: String,
     pub contact: String,
@@ -37,6 +38,7 @@ impl Default for SignDialogState {
             cert_bytes_mem: None,
             cert_label: None,
             password: String::new(),
+            show_password: false,
             reason: String::new(),
             location: String::new(),
             contact: String::new(),
@@ -56,6 +58,7 @@ impl SignDialogState {
     pub fn open_for_page(&mut self, page_index: usize) {
         self.open = true;
         self.page_index = page_index;
+        self.show_password = false;
         self.message = None;
     }
 }
@@ -152,11 +155,22 @@ pub fn render_sign_dialog(app: &mut AzaharPdfApp, ctx: &egui::Context, palette: 
                 13.0,
                 palette.text,
             ));
-            ui.add(
-                egui::TextEdit::singleline(&mut sd.password)
-                    .password(true)
-                    .desired_width(f32::INFINITY),
-            );
+            ui.horizontal(|ui| {
+                let toggle_label = if sd.show_password {
+                    app.tr.t(TextKey::SignHidePassword)
+                } else {
+                    app.tr.t(TextKey::SignShowPassword)
+                };
+                let avail = (ui.available_width() - 72.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut sd.password)
+                        .password(!sd.show_password)
+                        .desired_width(avail),
+                );
+                if ui.add_sized([64.0, 22.0], egui::Button::new(toggle_label)).clicked() {
+                    sd.show_password = !sd.show_password;
+                }
+            });
 
             ui.add_space(6.0);
             ui.label(rich_regular(app.tr.t(TextKey::SignReasonLabel), 13.0, palette.text));
