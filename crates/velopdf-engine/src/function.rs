@@ -309,7 +309,7 @@ impl PdfFunction {
                 n,
             } => {
                 let (d0, d1) = domain.first().copied().unwrap_or((0.0, 1.0));
-                let x = input.first().copied().unwrap_or(0.0).clamp(d0, d1);
+                let x = safe_clamp(input.first().copied().unwrap_or(0.0), d0, d1);
                 let xn = if *n == 1.0 { x } else { x.powf(*n) };
                 let out_len = c0.len().max(c1.len());
                 let mut out = Vec::with_capacity(out_len);
@@ -318,7 +318,7 @@ impl PdfFunction {
                     let b = c1.get(i).copied().unwrap_or(1.0);
                     let mut v = a + xn * (b - a);
                     if let Some(r) = range.as_ref().and_then(|rv| rv.get(i)) {
-                        v = v.clamp(r.0, r.1);
+                        v = safe_clamp(v, r.0, r.1);
                     }
                     out.push(v);
                 }
@@ -335,7 +335,7 @@ impl PdfFunction {
                     return Ok(Vec::new());
                 }
                 let (d0, d1) = domain.first().copied().unwrap_or((0.0, 1.0));
-                let x = input.first().copied().unwrap_or(0.0).clamp(d0, d1);
+                let x = safe_clamp(input.first().copied().unwrap_or(0.0), d0, d1);
                 let mut idx = 0usize;
                 while idx < bounds.len() && idx + 1 < functions.len() && x >= bounds[idx] {
                     idx += 1;
@@ -374,7 +374,7 @@ impl PdfFunction {
                 let mut coords = Vec::with_capacity(m);
                 for i in 0..m {
                     let (d0, d1) = domain[i];
-                    let x = input.get(i).copied().unwrap_or(d0).clamp(d0, d1);
+                    let x = safe_clamp(input.get(i).copied().unwrap_or(d0), d0, d1);
                     let (e0, e1) = encode.get(i).copied().unwrap_or((0.0, (size[i] - 1) as f64));
                     let denom = d1 - d0;
                     let t = if denom.abs() > 1e-18 {
@@ -382,10 +382,10 @@ impl PdfFunction {
                     } else {
                         e0
                     };
-                    coords.push(t.clamp(0.0, (size[i].saturating_sub(1)) as f64));
+                    coords.push(safe_clamp(t, 0.0, (size[i].saturating_sub(1)) as f64));
                 }
 
-                // 1D linear interpolation fast path; nearest-neighbor for multi-D fallback
+                // 1D linear interpolation fast path; multilinear for multi-D
                 if m == 1 {
                     let s0 = size[0];
                     let i0 = (coords[0].floor() as usize).min(s0.saturating_sub(1));
@@ -398,7 +398,7 @@ impl PdfFunction {
                         let max_val = ((1u64 << (*bits_per_sample).min(32)) - 1) as f64;
                         let v = (v0 * (1.0 - frac) + v1 * frac) / max_val.max(1.0);
                         let (dec0, dec1) = decode.get(j).copied().unwrap_or(range[j]);
-                        let mapped = (dec0 + v * (dec1 - dec0)).clamp(range[j].0, range[j].1);
+                        let mapped = safe_clamp(dec0 + v * (dec1 - dec0), range[j].0, range[j].1);
                         out.push(mapped);
                     }
                     return Ok(out);
@@ -444,7 +444,7 @@ impl PdfFunction {
                 for j in 0..n_out {
                     let v = acc[j] / max_val.max(1.0);
                     let (dec0, dec1) = decode.get(j).copied().unwrap_or(range[j]);
-                    out.push((dec0 + v * (dec1 - dec0)).clamp(range[j].0, range[j].1));
+                    out.push(safe_clamp(dec0 + v * (dec1 - dec0), range[j].0, range[j].1));
                 }
                 Ok(out)
             }
@@ -515,6 +515,15 @@ impl PdfFunction {
     }
 }
 
+#[inline]
+fn safe_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if lo <= hi {
+        v.clamp(lo, hi)
+    } else {
+        v.clamp(hi, lo)
+    }
+}
+
 fn read_sample(samples: &[u8], idx: usize, bps: usize) -> f64 {
     match bps {
         8 => samples.get(idx).copied().unwrap_or(0) as f64,
@@ -522,6 +531,14 @@ fn read_sample(samples: &[u8], idx: usize, bps: usize) -> f64 {
             let b = idx * 2;
             if b + 1 < samples.len() {
                 u16::from_be_bytes([samples[b], samples[b + 1]]) as f64
+            } else {
+                0.0
+            }
+        }
+        24 => {
+            let b = idx * 3;
+            if b + 2 < samples.len() {
+                (((samples[b] as u32) << 16) | ((samples[b + 1] as u32) << 8) | (samples[b + 2] as u32)) as f64
             } else {
                 0.0
             }
@@ -543,6 +560,32 @@ fn read_sample(samples: &[u8], idx: usize, bps: usize) -> f64 {
             let shift = 8 - bps - (bit_pos % 8);
             let mask = (1u8 << bps) - 1;
             ((byte >> shift) & mask) as f64
+        }
+        12 => {
+            let bit_pos = idx * 12;
+            let byte_idx = bit_pos / 8;
+            if byte_idx + 1 >= samples.len() {
+                return 0.0;
+            }
+            let b0 = samples[byte_idx] as u32;
+            let b1 = samples[byte_idx + 1] as u32;
+            let val = if (bit_pos & 7) == 0 {
+                (b0 << 4) | (b1 >> 4)
+            } else {
+                ((b0 & 0x0F) << 8) | b1
+            };
+            val as f64
+        }
+        n if n > 0 && n <= 32 => {
+            let bit_pos = idx * n;
+            let mut val = 0u64;
+            for k in 0..n {
+                let bp = bit_pos + k;
+                let bi = bp / 8;
+                let bit = samples.get(bi).map(|&b| (b >> (7 - (bp & 7))) & 1).unwrap_or(0);
+                val = (val << 1) | bit as u64;
+            }
+            val as f64
         }
         _ => samples.get(idx).copied().unwrap_or(0) as f64,
     }
@@ -3380,7 +3423,7 @@ impl CompiledPs {
     ) -> Result<()> {
         vm.vals.clear();
         for (i, &(d0, d1)) in domain.iter().enumerate() {
-            let x = input.get(i).copied().unwrap_or(d0).clamp(d0, d1);
+            let x = safe_clamp(input.get(i).copied().unwrap_or(d0), d0, d1);
             vm.vals.push(PsVal::Num(x));
         }
         self.eval_from_pc(0, range, out, vm, limits)
@@ -3731,7 +3774,7 @@ impl CompiledPs {
                 Some(PsVal::Bool(b)) => if b { 1.0 } else { 0.0 },
                 None => 0.0,
             };
-            out[i] = v.clamp(r0, r1);
+            out[i] = safe_clamp(v, r0, r1);
         }
         Ok(())
     }
@@ -3767,8 +3810,8 @@ impl CompiledPs {
             let n = (total - offset).min(max_b);
             let mut sp = 2usize;
             for l in 0..n {
-                fstack[0][l] = xs[offset + l].clamp(dx0, dx1);
-                fstack[1][l] = ys[offset + l].clamp(dy0, dy1);
+                fstack[0][l] = safe_clamp(xs[offset + l], dx0, dx1);
+                fstack[1][l] = safe_clamp(ys[offset + l], dy0, dy1);
             }
 
             let code = &self.code;
@@ -4224,7 +4267,7 @@ impl CompiledPs {
                         sp -= 1;
                         for l in 0..n {
                             let v = fstack[sp][l];
-                            out[offset + l][i] = if v.is_finite() { v.clamp(r0, r1) } else { r0 };
+                            out[offset + l][i] = if v.is_finite() { safe_clamp(v, r0, r1) } else { r0 };
                         }
                     } else {
                         for l in 0..n {

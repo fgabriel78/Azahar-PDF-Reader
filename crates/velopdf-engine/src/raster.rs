@@ -2489,6 +2489,15 @@ impl ClipMask {
         let ry1_f = iy1 as f64;
         let mut any_edge_in_box = false;
         for e in &edges {
+            if e.y1 <= ry0_f || e.y0 >= ry1_f {
+                continue;
+            }
+            // Any edge starting/ending strictly inside (ry0_f, ry1_f) implies a vertex/horizontal
+            // boundary inside this box (e.g. vertically separated clip rectangles).
+            if (e.y0 > ry0_f && e.y0 < ry1_f) || (e.y1 > ry0_f && e.y1 < ry1_f) {
+                any_edge_in_box = true;
+                break;
+            }
             let x_at_y0 = e.x0;
             let x_at_y1 = e.x0 + (e.y1 - e.y0) * e.inv_slope;
             if x_at_y0.max(x_at_y1) <= rx0_f || x_at_y0.min(x_at_y1) >= rx1_f {
@@ -3487,6 +3496,10 @@ fn process_clip_strip(
                     if e.y1 <= ry0_f {
                         continue;
                     }
+                    if (e.y0 > ry0_f && e.y0 < ry1_f) || (e.y1 > ry0_f && e.y1 < ry1_f) {
+                        any_edge_in_box = true;
+                        break;
+                    }
                     let cy0 = e.y0.max(ry0_f);
                     let cy1 = e.y1.min(ry1_f);
                     let cx0 = e.x0 + (cy0 - e.y0) * e.inv_slope;
@@ -4292,14 +4305,24 @@ pub(crate) fn path_covers_rect_transformed(
         rx1 = rx1.max(p.0);
         ry1 = ry1.max(p.1);
     }
+    let mut area2 = 0.0f64;
     for i in 0..m {
         let (ax, ay) = tp[i];
         let (bx, by) = tp[(i + 1) & 3];
         if (ax - bx).abs() > 1e-6 && (ay - by).abs() > 1e-6 {
             return false;
         }
+        area2 += ax * by - bx * ay;
     }
-    rx0 <= x0 + 1e-6 && ry0 <= y0 + 1e-6 && rx1 >= x1 - 1e-6 && ry1 >= y1 - 1e-6
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    rw > 1e-6
+        && rh > 1e-6
+        && area2.abs() >= rw * rh * 1.99
+        && rx0 <= x0 + 1e-6
+        && ry0 <= y0 + 1e-6
+        && rx1 >= x1 - 1e-6
+        && ry1 >= y1 - 1e-6
 }
 
 pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
@@ -4308,7 +4331,7 @@ pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) 
     }
     let pts = &path.subpaths[0].points;
     let n = pts.len();
-    // Accept 4-point (or 5-point closed) axis-aligned rectangle.
+    // Accept 4-point (or 5-point closed) axis-aligned non-degenerate rectangle.
     let m = if n == 5 && (pts[0].0 - pts[4].0).abs() < 1e-6 && (pts[0].1 - pts[4].1).abs() < 1e-6 {
         4
     } else if n == 4 {
@@ -4320,6 +4343,7 @@ pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) 
     let mut ry0 = f64::INFINITY;
     let mut rx1 = f64::NEG_INFINITY;
     let mut ry1 = f64::NEG_INFINITY;
+    let mut area2 = 0.0f64;
     for i in 0..m {
         let (ax, ay) = pts[i];
         let (bx, by) = pts[(i + 1) % m];
@@ -4330,8 +4354,17 @@ pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) 
         ry0 = ry0.min(ay);
         rx1 = rx1.max(ax);
         ry1 = ry1.max(ay);
+        area2 += ax * by - bx * ay;
     }
-    rx0 <= x0 + 1e-6 && ry0 <= y0 + 1e-6 && rx1 >= x1 - 1e-6 && ry1 >= y1 - 1e-6
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    rw > 1e-6
+        && rh > 1e-6
+        && area2.abs() >= rw * rh * 1.99
+        && rx0 <= x0 + 1e-6
+        && ry0 <= y0 + 1e-6
+        && rx1 >= x1 - 1e-6
+        && ry1 >= y1 - 1e-6
 }
 
 fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {

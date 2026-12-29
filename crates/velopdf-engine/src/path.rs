@@ -114,8 +114,22 @@ impl Path {
             return Err(PdfError::LimitExceeded("path point count"));
         }
         if let Some(last) = self.subpaths.last_mut() {
-            last.points.push((x, y));
-            self.total_points += 1;
+            if last.closed {
+                // ISO 32000 §8.5.2.1: `h` closes the current subpath and sets the current point
+                // to its starting point; a subsequent `l` without `m` starts a new subpath there.
+                if let Some(&start) = last.points.first() {
+                    self.subpaths.push(Subpath {
+                        points: vec![start, (x, y)],
+                        closed: false,
+                    });
+                    self.total_points += 2;
+                } else {
+                    self.move_to(x, y);
+                }
+            } else {
+                last.points.push((x, y));
+                self.total_points += 1;
+            }
         } else {
             self.move_to(x, y);
         }
@@ -320,7 +334,7 @@ pub fn stroke_to_path(
         if dev_w < 0.5 {
             (0.5 / scale, (dev_w / 0.5).clamp(0.1, 1.0) as f32)
         } else {
-            (style.width.min(2000.0 / scale), 1.0f32)
+            (style.width.min(16_000.0 / scale), 1.0f32)
         }
     };
     let half_w = user_width * 0.5;
@@ -392,13 +406,14 @@ pub fn stroke_to_path(
             continue;
         }
         // Zero-length subpath handling (ISO 32000 §8.5.3.2 & PDF-Arena `helipuerto`/`punto_remate`):
-        // Round cap paints a disk of diameter `width`. Square and Butt caps paint nothing.
+        // A bare `x y m S` (unclosed single point) paints nothing; `x y m h S` or `x y m x y l S`
+        // with Round cap paints a disk of diameter `width`. Square and Butt caps paint nothing.
         let is_zero_len = sp.points.len() == 1
             || sp.points
                 .iter()
                 .all(|&(x, y)| (x - sp.points[0].0).hypot(y - sp.points[0].1) < 1e-9);
         if is_zero_len {
-            if style.cap == LineCap::Round {
+            if style.cap == LineCap::Round && (sp.closed || sp.points.len() >= 2) {
                 let (cx, cy) = sp.points[0];
                 append_circle(&mut out, cx, cy, half_w, limits)?;
             }

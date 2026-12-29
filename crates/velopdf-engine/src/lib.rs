@@ -247,4 +247,163 @@ mod tests {
         assert_eq!((wpt, hpt), (200.0, 400.0));
         assert_eq!((pix.width, pix.height), (100, 200));
     }
+
+    #[test]
+    fn two_rect_vertical_clip_preserves_both_rects() {
+        // Two vertically separated clip rectangles must keep both regions visible (not drop both
+        // by testing only the empty midpoint between them).
+        let stream = b"0 0 100 30 re 0 70 100 30 re W n 1 0 0 rg 0 0 100 100 re f";
+        let pdf = build_simple_pdf(100.0, 100.0, stream);
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        // Top rect (PDF y=70..100 -> device y=0..30) and bottom rect (PDF y=0..30 -> device y=70..100) are red.
+        assert_eq!(pix.get_pixel(50, 15), [255, 0, 0, 255]);
+        assert_eq!(pix.get_pixel(50, 85), [255, 0, 0, 255]);
+        // Middle gap (y=50) stays unpainted (transparent before white paper composite).
+        assert_eq!(pix.get_pixel(50, 50), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn zero_area_polygon_does_not_fill_clip_box() {
+        // A degenerate 4-point zero-area polygon spanning the clip bbox must NOT trigger
+        // the full-clip opaque fill fast path.
+        let stream = b"10 10 80 80 re W n 1 0 0 rg 0 0 m 100 0 l 100 100 l 100 0 l h f";
+        let pdf = build_simple_pdf(100.0, 100.0, stream);
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        assert_eq!(pix.get_pixel(50, 50), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn bare_moveto_stroke_paints_nothing() {
+        // ISO 32000 §8.5.3.2: bare `x y m S` with round cap paints nothing; `x y m h S` paints a disk.
+        let stream = b"1 J 20 w 1 0 0 RG 30 50 m S 70 50 m h S";
+        let pdf = build_simple_pdf(100.0, 100.0, stream);
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        assert_eq!(pix.get_pixel(30, 50), [0, 0, 0, 0]);
+        assert_eq!(pix.get_pixel(70, 50), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn tolerates_stray_operator_inside_tj_array() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.3\n");
+        let mut offs = vec![0usize; 6];
+        offs[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offs[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offs[3] = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+        let stream = b"BT /F1 40 Tf 0 g 10 30 Td [(AB) 0.0 Tc -100 (CD)] TJ ET";
+        offs[4] = out.len();
+        out.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", stream.len()).as_bytes());
+        out.extend_from_slice(stream);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        offs[5] = out.len();
+        out.extend_from_slice(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for o in &offs[1..6] {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        let doc = Document::from_bytes(Arc::new(out)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 200).unwrap();
+        let non_white = pix.data.chunks_exact(4).filter(|p| p[0] < 200).count();
+        assert!(non_white > 100, "expected rendered TJ text, got {non_white} dark pixels");
+    }
+
+    #[test]
+    fn type0_12bit_and_inverted_range_do_not_panic() {
+        let mut dict = object::Dict::new();
+        dict.insert("FunctionType".to_string(), object::PdfObject::Int(0));
+        dict.insert(
+            "Domain".to_string(),
+            object::PdfObject::Array(vec![object::PdfObject::Real(0.0), object::PdfObject::Real(1.0)]),
+        );
+        // Intentionally inverted /Range [1 0] must not panic.
+        dict.insert(
+            "Range".to_string(),
+            object::PdfObject::Array(vec![object::PdfObject::Real(1.0), object::PdfObject::Real(0.0)]),
+        );
+        dict.insert(
+            "Size".to_string(),
+            object::PdfObject::Array(vec![object::PdfObject::Int(2)]),
+        );
+        dict.insert("BitsPerSample".to_string(), object::PdfObject::Int(12));
+        // Two 12-bit samples: 0x000 (0) and 0xFFF (4095) -> bytes [0x00, 0x0F, 0xFF].
+        let samples = vec![0x00u8, 0x0F, 0xFF];
+        let func = function::PdfFunction::from_object(
+            &object::PdfObject::Dict(dict),
+            Some(&samples),
+            &Limits::default(),
+        )
+        .unwrap();
+        // Inverted /Range [1, 0] also sets default /Decode [1, 0]: 0x000 -> 1.0, 0xFFF -> 0.0, no panic.
+        let v0 = func.eval(&[0.0]).unwrap()[0];
+        let v1 = func.eval(&[1.0]).unwrap()[0];
+        assert!((v0 - 1.0).abs() < 1e-3, "expected ~1.0, got {v0}");
+        assert!(v1.abs() < 1e-3, "expected ~0.0, got {v1}");
+    }
+
+    #[test]
+    fn non_isolated_group_preserves_type3_and_tiled_pattern() {
+        // Non-isolated transparency group with /ca 0.5 containing a Type 3 glyph AND a
+        // rotated fractional-step tiling pattern: both must update group_alpha and remain visible.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut offs = vec![0usize; 10];
+        offs[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offs[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offs[3] = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /G1 << /ca 0.5 >> >> /XObject << /Fm 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+        let page_stm = b"0 0 1 rg 0 0 100 100 re f /G1 gs /Fm Do";
+        offs[4] = out.len();
+        out.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", page_stm.len()).as_bytes());
+        out.extend_from_slice(page_stm);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        // Form 5: non-isolated transparency group (/I false) drawing Type 3 glyph on left & rotated tiling pattern on right.
+        let form_stm = b"1 0 0 rg BT /T3 40 Tf 5 30 Td (A) Tj ET /Pattern cs /P1 scn 55 10 40 80 re f";
+        offs[5] = out.len();
+        out.extend_from_slice(format!(
+            "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I false >> /Resources << /Font << /T3 6 0 R >> /Pattern << /P1 8 0 R >> >> /Length {} >>\nstream\n",
+            form_stm.len()
+        ).as_bytes());
+        out.extend_from_slice(form_stm);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        offs[6] = out.len();
+        out.extend_from_slice(b"6 0 obj\n<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 7 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >>\nendobj\n");
+        let glyph_stm = b"1000 0 d0 0 0 1000 1000 re f";
+        offs[7] = out.len();
+        out.extend_from_slice(format!("7 0 obj\n<< /Length {} >>\nstream\n", glyph_stm.len()).as_bytes());
+        out.extend_from_slice(glyph_stm);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let pat_stm = b"0 1 0 rg 0 0 10 10 re f";
+        offs[8] = out.len();
+        out.extend_from_slice(format!(
+            "8 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [0.35 0.15 -0.15 0.35 0 0] /Length {} >>\nstream\n",
+            pat_stm.len()
+        ).as_bytes());
+        out.extend_from_slice(pat_stm);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+        for o in &offs[1..9] {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+
+        let doc = Document::from_bytes(Arc::new(out)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        // Left side (Type 3 red at ca=0.5 over blue backdrop) must have strong red component (~128).
+        let t3_px = pix.get_pixel(25, 50);
+        assert!(t3_px[0] > 90 && t3_px[2] > 90, "Type 3 glyph vanished in non-isolated group: {t3_px:?}");
+        // Right side (rotated green tiling pattern at ca=0.5 over blue backdrop) must have strong green (~128).
+        let pat_px = pix.get_pixel(75, 50);
+        assert!(pat_px[1] > 90 && pat_px[2] > 90, "Tiled pattern vanished in non-isolated group: {pat_px:?}");
+    }
 }

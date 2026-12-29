@@ -639,10 +639,32 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Execute a page's `/Contents` stream(s). Small streams are concatenated as usual so
-    /// split tokens across `/Contents [...]` work seamlessly; large pure-`FlateDecode` streams
-    /// (>= 2 MiB compressed, e.g. `abismo` 519 MiB or `helipuerto` 876 MiB) are streamed in
-    /// 4 MiB sliding windows using O(1) RAM while enforcing zip-bomb ratio limits.
+    fn is_streamable_content(&self, stm: &PdfStream) -> bool {
+        let rd = self.doc.resolve_stream_filter_dict(&stm.dict);
+        let (filters, parms) = extract_filters(&rd);
+        if filters.is_empty() {
+            return true;
+        }
+        let last_pred = parms
+            .last()
+            .and_then(|p| *p)
+            .and_then(|d| d.get("Predictor"))
+            .and_then(|o| o.as_int())
+            .unwrap_or(1);
+        if last_pred != 1 {
+            return false;
+        }
+        match filters.as_slice() {
+            ["FlateDecode" | "Fl"] => true,
+            ["ASCII85Decode" | "A85" | "ASCIIHexDecode" | "AHx", "FlateDecode" | "Fl"] => true,
+            _ => false,
+        }
+    }
+
+    /// Execute a page's `/Contents` stream(s) (or a large Form XObject stream). Small streams
+    /// are concatenated so split tokens across `/Contents [...]` work seamlessly; large
+    /// `FlateDecode` / `[ASCII85|ASCIIHex, FlateDecode]` streams (>= 16 MiB compressed) are
+    /// streamed in 4 MiB sliding windows using O(1) RAM while enforcing zip-bomb ratio limits.
     fn execute_page_contents(
         &mut self,
         streams: &[(PdfStream, Option<ObjRef>)],
@@ -650,20 +672,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<()> {
         let total_raw: usize = streams.iter().map(|(s, _)| s.data_len).sum();
         let can_stream_direct = total_raw >= 16 * 1024 * 1024
-            && streams.iter().all(|(s, _)| {
-                let rd = self.doc.resolve_stream_filter_dict(&s.dict);
-                let (filters, parms) = extract_filters(&rd);
-                let is_plain_flate = filters.len() == 1
-                    && (filters[0] == "FlateDecode" || filters[0] == "Fl")
-                    && parms
-                        .first()
-                        .and_then(|p| *p)
-                        .and_then(|d| d.get("Predictor"))
-                        .and_then(|o| o.as_int())
-                        .unwrap_or(1)
-                        == 1;
-                is_plain_flate || filters.is_empty()
-            });
+            && streams.iter().all(|(s, _)| self.is_streamable_content(s));
 
         if can_stream_direct {
             let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
@@ -680,11 +689,23 @@ impl<'a> Interpreter<'a> {
                 let (filters, _) = extract_filters(&rd);
                 let is_last_stream = idx + 1 == streams.len();
                 let owned_raw;
-                let raw_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
+                let base_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
                     s
                 } else {
                     owned_raw = self.doc.raw_stream_bytes(stm, *obj_ref);
                     &owned_raw
+                };
+                let pre_decoded: Vec<u8>;
+                let raw_slice: &[u8] = match filters.as_slice() {
+                    ["ASCII85Decode" | "A85", "FlateDecode" | "Fl"] => {
+                        pre_decoded = crate::filter::decode_ascii85(base_slice, self.limits)?;
+                        &pre_decoded
+                    }
+                    ["ASCIIHexDecode" | "AHx", "FlateDecode" | "Fl"] => {
+                        pre_decoded = crate::filter::decode_ascii_hex(base_slice, self.limits)?;
+                        &pre_decoded
+                    }
+                    _ => base_slice,
                 };
 
                 if filters.is_empty() {
@@ -1050,12 +1071,6 @@ impl<'a> Interpreter<'a> {
                     self.op_count += 1;
                     if self.depth > 0 {
                         self.form_op_count += 1;
-                        if self.form_op_count > 2_000_000 {
-                            self.flush_pending_clip_fill();
-                            return Err(PdfError::LimitExceeded(
-                                "form content stream operator count",
-                            ));
-                        }
                     }
                     if self.op_count > op_limit {
                         self.flush_pending_clip_fill();
@@ -1185,10 +1200,6 @@ impl<'a> Interpreter<'a> {
                     self.op_count += 1;
                     if self.depth > 0 {
                         self.form_op_count += 1;
-                        if self.form_op_count > 2_000_000 {
-                            self.flush_pending_clip_fill();
-                            return Err(PdfError::LimitExceeded("form content stream operator count"));
-                        }
                     }
                     if self.op_count > op_limit {
                         self.flush_pending_clip_fill();
@@ -1875,7 +1886,7 @@ impl<'a> Interpreter<'a> {
                 let scale = (sx * sy).sqrt();
                 let short_thresh = 0.05 / scale;
                 let all_tiny_dots = self.current_path.subpaths.iter().all(|sp| {
-                    sp.points.len() == 1
+                    (sp.points.len() == 1 && sp.closed)
                         || (sp.points.len() == 2
                             && (sp.points[0].0 - sp.points[1].0).abs() <= short_thresh
                             && (sp.points[0].1 - sp.points[1].1).abs() <= short_thresh)
@@ -1888,7 +1899,7 @@ impl<'a> Interpreter<'a> {
                         if dw < 0.5 {
                             (0.5, (dw / 0.5).clamp(0.1, 1.0) as f32)
                         } else {
-                            (dw.min(2000.0), 1.0f32)
+                            (dw.min(16_000.0), 1.0f32)
                         }
                     };
                     let r_dev = dev_w * 0.5;
@@ -2026,7 +2037,7 @@ impl<'a> Interpreter<'a> {
                         if dw < 0.5 {
                             (0.5 / scale, (dw / 0.5).clamp(0.1, 1.0) as f32)
                         } else {
-                            (self.gstate.stroke.width.min(2000.0 / scale), 1.0f32)
+                            (self.gstate.stroke.width.min(16_000.0 / scale), 1.0f32)
                         }
                     };
                     let dash_alpha_opt: Option<f32> = if self.gstate.stroke.dash_array.is_empty()
@@ -2126,7 +2137,7 @@ impl<'a> Interpreter<'a> {
                 if dw < 0.5 {
                     (0.5 / scale, (dw / 0.5).clamp(0.1, 1.0) as f32)
                 } else {
-                    (self.gstate.stroke.width.min(2000.0 / scale), 1.0f32)
+                    (self.gstate.stroke.width.min(16_000.0 / scale), 1.0f32)
                 }
             };
             let dash_alpha_opt: Option<f32> = if self.gstate.stroke.dash_array.is_empty()
@@ -2771,6 +2782,8 @@ impl<'a> Interpreter<'a> {
         let tr_func = sm_dict.get("TR").and_then(|o| self.load_function(o));
         let n = (w as usize) * (h as usize);
         let mut mask = Vec::with_capacity(n);
+        // Match MuPDF/PDFium/pdf.js (`issue14200`): omitted /BC in a DeviceCMYK luminosity soft
+        // mask defaults to all-zeros [0 0 0 0] (white), whereas RGB/Gray all-zeros is black.
         let bc = bc_rgb.unwrap_or_else(|| {
             if is_lum && matches!(group_cs, ColorSpace::DeviceCMYK) {
                 [1.0, 1.0, 1.0]
@@ -3089,12 +3102,41 @@ impl<'a> Interpreter<'a> {
                                 }
                                 computed
                             };
-                            self.pixmap.fill_mask_solid(
-                                mask,
-                                [mean_rgba[0], mean_rgba[1], mean_rgba[2]],
-                                paint_alpha * mean_rgba[3],
-                                self.gstate.blend_mode,
-                            );
+                            if self.knockout
+                                || self.group_alpha.is_some()
+                                || self.group_shape.is_some()
+                            {
+                                if let Some(mut tmp) =
+                                    Pixmap::new_transparent(self.pixmap.width, self.pixmap.height)
+                                {
+                                    tmp.fill_mask_solid(
+                                        mask,
+                                        [mean_rgba[0], mean_rgba[1], mean_rgba[2]],
+                                        mean_rgba[3],
+                                        BlendMode::Normal,
+                                    );
+                                    self.pixmap.composite_over_at_ex(
+                                        &tmp,
+                                        0,
+                                        0,
+                                        paint_alpha,
+                                        self.gstate.blend_mode,
+                                        None,
+                                        self.knockout,
+                                        self.group_backdrop.as_deref(),
+                                        None,
+                                        self.group_alpha.as_deref_mut(),
+                                        self.group_shape.as_deref_mut(),
+                                    );
+                                }
+                            } else {
+                                self.pixmap.fill_mask_solid(
+                                    mask,
+                                    [mean_rgba[0], mean_rgba[1], mean_rgba[2]],
+                                    paint_alpha * mean_rgba[3],
+                                    self.gstate.blend_mode,
+                                );
+                            }
                             if pat_ref.is_some() {
                                 self.active_patterns.pop();
                             }
@@ -3375,16 +3417,50 @@ impl<'a> Interpreter<'a> {
                                 None
                             };
                             if let Some(tile_pix) = tile_arc {
-                                self.pixmap.draw_tiled_pixmap(
-                                    &tile_pix,
-                                    [bb_x0, bb_y0, bb_x1, bb_y1],
-                                    x_step,
-                                    y_step,
-                                    base_ctm,
-                                    paint_alpha,
-                                    self.gstate.blend_mode,
-                                    mask,
-                                );
+                                if self.knockout
+                                    || self.group_alpha.is_some()
+                                    || self.group_shape.is_some()
+                                {
+                                    if let Some(mut tmp) = Pixmap::new_transparent(
+                                        self.pixmap.width,
+                                        self.pixmap.height,
+                                    ) {
+                                        tmp.draw_tiled_pixmap(
+                                            &tile_pix,
+                                            [bb_x0, bb_y0, bb_x1, bb_y1],
+                                            x_step,
+                                            y_step,
+                                            base_ctm,
+                                            1.0,
+                                            BlendMode::Normal,
+                                            mask,
+                                        );
+                                        self.pixmap.composite_over_at_ex(
+                                            &tmp,
+                                            0,
+                                            0,
+                                            paint_alpha,
+                                            self.gstate.blend_mode,
+                                            None,
+                                            self.knockout,
+                                            self.group_backdrop.as_deref(),
+                                            None,
+                                            self.group_alpha.as_deref_mut(),
+                                            self.group_shape.as_deref_mut(),
+                                        );
+                                    }
+                                } else {
+                                    self.pixmap.draw_tiled_pixmap(
+                                        &tile_pix,
+                                        [bb_x0, bb_y0, bb_x1, bb_y1],
+                                        x_step,
+                                        y_step,
+                                        base_ctm,
+                                        paint_alpha,
+                                        self.gstate.blend_mode,
+                                        mask,
+                                    );
+                                }
                                 if pat_ref.is_some() {
                                     self.active_patterns.pop();
                                 }
@@ -4683,8 +4759,8 @@ impl<'a> Interpreter<'a> {
                                     type3_wx: None,
                                     knockout: self.knockout,
                                     group_backdrop: self.group_backdrop.clone(),
-                                    group_alpha: None,
-                                    group_shape: None,
+                                    group_alpha: self.group_alpha.take(),
+                                    group_shape: self.group_shape.take(),
                                     active_forms: self.active_forms.clone(),
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
@@ -4696,6 +4772,8 @@ impl<'a> Interpreter<'a> {
                                 self.form_calls = sub.form_calls;
                                 self.smask_calls = sub.smask_calls;
                                 self.glyph_draws = sub.glyph_draws;
+                                self.group_alpha = sub.group_alpha;
+                                self.group_shape = sub.group_shape;
                                 self.active_type3.pop();
                             }
                         }
@@ -5017,14 +5095,23 @@ impl<'a> Interpreter<'a> {
         let saved_pending_clip = self.pending_clip.take();
         let saved_initial_ctm = self.initial_ctm;
         let saved_scope = self.res_scope;
-        let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope) = if let Some(r) = obj_ref {
+        let stream_large_form =
+            stm.data_len >= 16 * 1024 * 1024 && self.is_streamable_content(stm);
+        let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope): (
+            [f64; 6],
+            Option<[f64; 4]>,
+            Option<Arc<Dict>>,
+            Option<Dict>,
+            Option<Vec<u8>>,
+            u64,
+        ) = if let Some(r) = obj_ref {
             if let Some(cached) = self.form_cache.forms.get(&r) {
                 (
                     cached.matrix,
                     cached.bbox,
                     cached.resources.clone(),
                     cached.group.clone(),
-                    cached.data.clone(),
+                    Some(cached.data.clone()),
                     cached.scope,
                 )
             } else {
@@ -5057,21 +5144,25 @@ impl<'a> Interpreter<'a> {
                 } else {
                     saved_scope
                 };
-                let decoded = self.doc.decode_stream(stm, Some(r))?;
-                if self.form_cache.forms.len() < 1024 && decoded.len() <= 256 * 1024 {
-                    self.form_cache.forms.insert(
-                        r,
-                        CachedForm {
-                            data: decoded.clone(),
-                            bbox: bb,
-                            matrix: fm,
-                            resources: fr.clone(),
-                            group: gd.clone(),
-                            scope: fs,
-                        },
-                    );
+                if stream_large_form {
+                    (fm, bb, fr, gd, None, fs)
+                } else {
+                    let decoded = self.doc.decode_stream(stm, Some(r))?;
+                    if self.form_cache.forms.len() < 1024 && decoded.len() <= 256 * 1024 {
+                        self.form_cache.forms.insert(
+                            r,
+                            CachedForm {
+                                data: decoded.clone(),
+                                bbox: bb,
+                                matrix: fm,
+                                resources: fr.clone(),
+                                group: gd.clone(),
+                                scope: fs,
+                            },
+                        );
+                    }
+                    (fm, bb, fr, gd, Some(decoded), fs)
                 }
-                (fm, bb, fr, gd, decoded, fs)
             }
         } else {
             let fm = stm
@@ -5103,8 +5194,12 @@ impl<'a> Interpreter<'a> {
             } else {
                 saved_scope
             };
-            let decoded = self.doc.decode_stream(stm, None)?;
-            (fm, bb, fr, gd, decoded, fs)
+            if stream_large_form {
+                (fm, bb, fr, gd, None, fs)
+            } else {
+                let decoded = self.doc.decode_stream(stm, None)?;
+                (fm, bb, fr, gd, Some(decoded), fs)
+            }
         };
 
         self.gstate.ctm = mat_mul(form_mat, self.gstate.ctm);
@@ -5169,6 +5264,7 @@ impl<'a> Interpreter<'a> {
             && self.group_alpha.is_none()
             && self.group_shape.is_none()
             && form_res_owned.is_some()
+            && data.is_some()
         {
             if let (Some(r), Some(bbox)) = (obj_ref, bbox_opt) {
                 let bx0 = bbox[0].min(bbox[2]);
@@ -5258,7 +5354,9 @@ impl<'a> Interpreter<'a> {
                                 active_patterns: self.active_patterns.clone(),
                                 active_type3: self.active_type3.clone(),
                             };
-                            let _ = group_interp.execute_stream(&data, form_res);
+                            if let Some(ref bytes) = data {
+                                let _ = group_interp.execute_stream(bytes, form_res);
+                            }
                             self.op_count = group_interp.op_count;
                             self.form_op_count = group_interp.form_op_count;
                             self.form_calls = group_interp.form_calls;
@@ -5410,7 +5508,12 @@ impl<'a> Interpreter<'a> {
                         active_patterns: self.active_patterns.clone(),
                         active_type3: self.active_type3.clone(),
                     };
-                    let _ = group_interp.execute_stream(&data, form_res);
+                    if let Some(ref bytes) = data {
+                        let _ = group_interp.execute_stream(bytes, form_res);
+                    } else {
+                        let _ = group_interp
+                            .execute_page_contents(&[(stm.clone(), obj_ref)], form_res);
+                    }
                     self.op_count = group_interp.op_count;
                     self.form_op_count = group_interp.form_op_count;
                     self.form_calls = group_interp.form_calls;
@@ -5445,7 +5548,11 @@ impl<'a> Interpreter<'a> {
                 self.gstate.stroke_alpha = 1.0;
                 self.gstate.blend_mode = BlendMode::Normal;
             }
-            let _ = self.execute_stream(&data, form_res);
+            if let Some(ref bytes) = data {
+                let _ = self.execute_stream(bytes, form_res);
+            } else {
+                let _ = self.execute_page_contents(&[(stm.clone(), obj_ref)], form_res);
+            }
         }
         self.depth -= 1;
         if obj_ref.is_some() {

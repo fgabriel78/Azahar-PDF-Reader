@@ -8,12 +8,12 @@ Lector de PDF ligero y multiplataforma (Windows, macOS, Linux) escrito en **Rust
   - Escrito en Rust puro y 100 % seguro en memoria (sin código inseguro ni dependencias como MuPDF o PDFium).
   - Aritmética verificada y límites defensivos frente a PDFs malformados/hostiles (ciclos de árbol `/Pages`, cadenas `/Prev` cíclicas, bombas de descompresión, anidamientos profundos).
   - Parser de tablas `xref` clásicas, híbridas (`/XRefStm`), flujos `xref` (PDF 1.5+) y `ObjStm`.
-  - Filtros: `FlateDecode` (con predictores TIFF y PNG), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (G3 1-D y G4 2-D propios), `JBIG2Decode` (vía `hayro-jbig2`, MIT/Apache-2.0) y `DCTDecode` (JPEG).
+  - Filtros: `FlateDecode` (vía `flate2`/`zlib-rs`, con predictores TIFF y PNG), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (G3 1-D y G4 2-D propios), `JBIG2Decode` (vía `hayro-jbig2`), `JPXDecode` (vía `hayro-jpeg2000`) y `DCTDecode` (JPEG).
   - Descifrado estándar RC4-40/128 y AES-128-CBC (V1–V4 / R2–R4).
-  - Geometría en `f64`, curvas Bézier adaptativas, trazos de longitud cero con remate redondo (`helipuerto`), proporción de tinta en guiones subpíxel (`guiones`), máscaras de recorte encadenadas (`ClipMask`), grupos de transparencia aislados y modos de mezcla PDF.
+  - Geometría en `f64`, curvas Bézier adaptativas, trazos de longitud cero con remate redondo (`helipuerto`), proporción de tinta en guiones subpíxel (`guiones`), máscaras de recorte encadenadas en lotes paralelos (`ClipMask`), grupos de transparencia aislados y no aislados (incluyendo knockout anidado) y modos de mezcla PDF.
   - Rasterizador analítico con supersampling vertical 4× y renderizado paralelo por bandas con `rayon`.
-  - Sombreados Type 1 (Function-based), Type 2 (Axial) y Type 3 (Radial) y máquina virtual PostScript Type 4 acotada.
-  - Fuentes TrueType/OpenType/CFF embebidas (`ttf-parser`), sustitución de fuentes del sistema en Windows/macOS/Linux y pintado de apariencias de anotaciones (`/AP /N`, incluyendo sellos de firma visible).
+  - Sombreados Type 1–7 (Function-based, Axial, Radial, Free-Form, Lattice, Coons y Tensor-Product) y compilador/VM PostScript Type 4 acotado.
+  - Fuentes TrueType/OpenType/CFF/Type 1/Type 3 embebidas (`ttf-parser`), 14 fuentes estándar (`pdf-standard-fonts`, derivadas de PDFium), sustitución de fuentes del sistema y pintado de apariencias de anotaciones (`/AP /N`, incluyendo sellos de firma visible).
 
 - **Adaptador para PDF-Arena (`velopdf-arena`)**
   - Implementa exactamente el protocolo de `medir/adaptadores/comun.h` (`motor`, `abrir`, `pagina`, salida PPM `P6` fuera del temporizador).
@@ -62,6 +62,6 @@ cargo build --release -p velopdf-arena -p velopdf-app
 - `crates/velopdf-app` — Interfaz de escritorio ligera (`egui`/`eframe`)
 - `arena/` — metadatos de Azahar y guía de envío a PDF-Arena
 
-## Licencia
+## Licencia y avisos de terceros
 
-[MIT](LICENSE)
+[MIT](LICENSE) — Ver [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para los avisos de licencia de componentes de terceros (`hayro-jbig2`, `hayro-jpeg2000`, `pdf-standard-fonts`/PDFium, `zlib-rs`, etc.).

@@ -411,7 +411,9 @@ impl<'a> Lexer<'a> {
                     if matches!(next, Token::ArrayEnd) {
                         break;
                     }
-                    if matches!(next, Token::Keyword(ref k) if k == "-" || k == "+") {
+                    // Tolerate stray operators / standalone signs embedded inside malformed arrays
+                    // (e.g. `[(text) 0.0 Tc -250.0 (more)] TJ` in `operator-in-TJ-array`).
+                    if matches!(next, Token::Keyword(_)) {
                         continue;
                     }
                     arr.push(self.parse_object_from_token(next, depth + 1)?);
