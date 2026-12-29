@@ -30,7 +30,7 @@ pub struct StrokeStyle {
     pub cap: LineCap,
     pub join: LineJoin,
     pub miter_limit: f64,
-    pub dash_array: Vec<f64>,
+    pub dash_array: std::sync::Arc<Vec<f64>>,
     pub dash_phase: f64,
 }
 
@@ -41,7 +41,7 @@ impl Default for StrokeStyle {
             cap: LineCap::Butt,
             join: LineJoin::Miter,
             miter_limit: 10.0,
-            dash_array: Vec::new(),
+            dash_array: std::sync::Arc::new(Vec::new()),
             dash_phase: 0.0,
         }
     }

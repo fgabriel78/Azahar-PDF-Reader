@@ -68,6 +68,8 @@ pub(crate) struct RenderCache {
     glyph_pixels: u64,
     wide_stroke_draws: usize,
     wide_stroke_pixels: u64,
+    icc_cache: HashMap<ObjRef, ColorSpace>,
+    clip_bytes: usize,
 }
 
 pub(crate) struct DecodedSMask {
@@ -282,6 +284,7 @@ pub(crate) fn render_page_internal(
             form_calls: 0,
             form_pixels: 0,
             smask_calls: 0,
+            smask_depth: 0,
             glyph_draws: 0,
             text_steps: 0,
             image_pixels_decoded: 0,
@@ -367,6 +370,7 @@ pub(crate) fn extract_page_text_internal(
             form_calls: 0,
             form_pixels: 0,
             smask_calls: 0,
+            smask_depth: 0,
             glyph_draws: 0,
             text_steps: 0,
             image_pixels_decoded: 0,
@@ -616,6 +620,7 @@ fn render_annotations(
                         form_calls: 0,
                         form_pixels: 0,
                         smask_calls: 0,
+            smask_depth: 0,
                         glyph_draws: 0,
                         text_steps: 0,
                         image_pixels_decoded: 0,
@@ -681,6 +686,7 @@ fn render_annotations(
             form_calls: 0,
             form_pixels: 0,
             smask_calls: 0,
+            smask_depth: 0,
             glyph_draws: 0,
             text_steps: 0,
             image_pixels_decoded: 0,
@@ -747,6 +753,7 @@ struct Interpreter<'a> {
     form_calls: usize,
     form_pixels: u64,
     smask_calls: usize,
+    smask_depth: usize,
     glyph_draws: usize,
     text_steps: usize,
     image_pixels_decoded: u64,
@@ -794,7 +801,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn load_default_cs(&self, resources: &Dict) -> Option<Arc<[Option<ColorSpace>; 3]>> {
+    fn load_default_cs(&mut self, resources: &Dict) -> Option<Arc<[Option<ColorSpace>; 3]>> {
         let csd = resources
             .get("ColorSpace")
             .and_then(|o| self.doc.resolve(o).ok())?;
@@ -1699,7 +1706,19 @@ impl<'a> Interpreter<'a> {
         }
         let ops = std::mem::take(&mut self.clip_batch);
         if let Some(ref mut clip_arc) = self.gstate.clip {
+            let shared = Arc::strong_count(clip_arc) > 1;
+            if shared
+                && self.gstate_stack.len() >= 1024
+                && self.form_cache.clip_bytes >= 512 * 1024 * 1024
+            {
+                self.pending_clip_fill = None;
+                return;
+            }
             let mask = Arc::make_mut(clip_arc);
+            if shared {
+                self.form_cache.clip_bytes =
+                    self.form_cache.clip_bytes.saturating_add(mask.alpha.len());
+            }
             mask.apply_clip_batch(
                 self.pixmap,
                 &ops,
@@ -1826,7 +1845,7 @@ impl<'a> Interpreter<'a> {
                 if args.len() >= 2 {
                     if let Some(arr) = args[0].as_array() {
                         self.gstate.stroke.dash_array =
-                            arr.iter().filter_map(|o| o.as_f64()).collect();
+                            Arc::new(arr.iter().filter_map(|o| o.as_f64()).collect());
                     }
                     if let Some(phase) = args[1].as_f64() {
                         self.gstate.stroke.dash_phase = phase;
@@ -2017,9 +2036,9 @@ impl<'a> Interpreter<'a> {
                             self.gstate.stroke_pattern = None;
                         } else {
                             let cs = match cs_obj.as_name() {
-                                Some("DeviceGray") | Some("G") => self.device_cs(0, resources),
-                                Some("DeviceRGB") | Some("RGB") => self.device_cs(1, resources),
-                                Some("DeviceCMYK") | Some("CMYK") => self.device_cs(2, resources),
+                                Some("DeviceGray") => self.device_cs(0, resources),
+                                Some("DeviceRGB") => self.device_cs(1, resources),
+                                Some("DeviceCMYK") => self.device_cs(2, resources),
                                 _ => self.resolve_colorspace(cs_obj, resources, 0),
                             };
                             self.gstate.stroke_color = cs.default_color();
@@ -2040,9 +2059,9 @@ impl<'a> Interpreter<'a> {
                             self.gstate.fill_pattern = None;
                         } else {
                             let cs = match cs_obj.as_name() {
-                                Some("DeviceGray") | Some("G") => self.device_cs(0, resources),
-                                Some("DeviceRGB") | Some("RGB") => self.device_cs(1, resources),
-                                Some("DeviceCMYK") | Some("CMYK") => self.device_cs(2, resources),
+                                Some("DeviceGray") => self.device_cs(0, resources),
+                                Some("DeviceRGB") => self.device_cs(1, resources),
+                                Some("DeviceCMYK") => self.device_cs(2, resources),
                                 _ => self.resolve_colorspace(cs_obj, resources, 0),
                             };
                             self.gstate.fill_color = cs.default_color();
@@ -2304,7 +2323,22 @@ impl<'a> Interpreter<'a> {
                 if cx1 > cx0 && cy1 > cy0 {
                     path_dev_area = ((cx1 - cx0) * (cy1 - cy0)).ceil() as u64;
                     if self.depth > 0 {
-                        self.form_pixels = self.form_pixels.saturating_add(path_dev_area.max(1));
+                        let (fx0, fy0, fx1, fy1) = if let Some(ref c) = self.gstate.clip {
+                            (
+                                cx0.max(c.bx0 as f64),
+                                cy0.max(c.by0 as f64),
+                                cx1.min(c.bx1 as f64),
+                                cy1.min(c.by1 as f64),
+                            )
+                        } else {
+                            (cx0, cy0, cx1, cy1)
+                        };
+                        let clipped_area = if fx1 > fx0 && fy1 > fy0 {
+                            ((fx1 - fx0) * (fy1 - fy0)).ceil() as u64
+                        } else {
+                            0
+                        };
+                        self.form_pixels = self.form_pixels.saturating_add(clipped_area.max(1));
                     }
                 }
             }
@@ -2519,7 +2553,7 @@ impl<'a> Interpreter<'a> {
                     } else {
                         let mut pat_sum = 0.0;
                         let odd = self.gstate.stroke.dash_array.len() % 2 == 1;
-                        for &d in &self.gstate.stroke.dash_array {
+                        for &d in self.gstate.stroke.dash_array.iter() {
                             pat_sum += d.max(0.0);
                         }
                         let period_u = if odd { pat_sum * 2.0 } else { pat_sum };
@@ -3214,7 +3248,7 @@ impl<'a> Interpreter<'a> {
             if dash.len() >= 2 {
                 if let Some(arr) = dash[0].as_array() {
                     self.gstate.stroke.dash_array =
-                        arr.iter().filter_map(|o| o.as_f64()).collect();
+                        Arc::new(arr.iter().filter_map(|o| o.as_f64()).collect());
                 }
                 if let Some(phase) = dash[1].as_f64() {
                     self.gstate.stroke.dash_phase = phase;
@@ -3303,7 +3337,10 @@ impl<'a> Interpreter<'a> {
                 return Some(Arc::clone(cached));
             }
         }
-        if self.depth >= MAX_FORM_DEPTH || self.smask_calls >= MAX_SMASK_CALLS {
+        if self.depth >= MAX_FORM_DEPTH
+            || self.smask_calls >= MAX_SMASK_CALLS
+            || self.smask_depth >= 16
+        {
             return None;
         }
         self.smask_calls += 1;
@@ -3471,6 +3508,7 @@ impl<'a> Interpreter<'a> {
             form_calls: self.form_calls,
             form_pixels: self.form_pixels,
             smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
             glyph_draws: self.glyph_draws,
             text_steps: self.text_steps,
             image_pixels_decoded: self.image_pixels_decoded,
@@ -3492,6 +3530,7 @@ impl<'a> Interpreter<'a> {
             active_type3: self.active_type3.clone(),
             text_collector: None,
         };
+        sub.smask_depth += 1;
         let _ = sub.execute_stream(&g_data, &g_res);
         self.op_count = sub.op_count;
         self.form_op_count = sub.form_op_count;
@@ -3805,6 +3844,7 @@ impl<'a> Interpreter<'a> {
                                                 form_calls: self.form_calls,
                                                 form_pixels: self.form_pixels,
                                                 smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                                 glyph_draws: self.glyph_draws,
                                                 text_steps: self.text_steps,
                                                 image_pixels_decoded: self.image_pixels_decoded,
@@ -4003,6 +4043,7 @@ impl<'a> Interpreter<'a> {
                                         form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                                         smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                         glyph_draws: self.glyph_draws,
                                         text_steps: self.text_steps,
                                         image_pixels_decoded: self.image_pixels_decoded,
@@ -4265,6 +4306,7 @@ form_pixels: self.form_pixels,
                                     form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                                     smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                     glyph_draws: self.glyph_draws,
                                     text_steps: self.text_steps,
                                     image_pixels_decoded: self.image_pixels_decoded,
@@ -4510,6 +4552,7 @@ form_pixels: self.form_pixels,
                                             form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                                             smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                             glyph_draws: self.glyph_draws,
                                             text_steps: self.text_steps,
                                             image_pixels_decoded: self.image_pixels_decoded,
@@ -4575,7 +4618,7 @@ form_pixels: self.form_pixels,
     /// If `cs_obj` refers to a `/Pattern` color space (directly or via `/Resources /ColorSpace`),
     /// returns `Some(Some(base_cs))` for `[/Pattern /BaseCS]` or `Some(None)` for unparameterized `/Pattern`.
     fn resolve_pattern_cs(
-        &self,
+        &mut self,
         cs_obj: &PdfObject,
         resources: &Dict,
     ) -> Option<Option<ColorSpace>> {
@@ -4604,7 +4647,7 @@ form_pixels: self.form_pixels,
         None
     }
 
-    fn resolve_colorspace(&self, obj: &PdfObject, resources: &Dict, depth: usize) -> ColorSpace {
+    fn resolve_colorspace(&mut self, obj: &PdfObject, resources: &Dict, depth: usize) -> ColorSpace {
         if depth > self.limits.max_recursion_depth {
             return ColorSpace::DeviceRGB;
         }
@@ -4649,24 +4692,36 @@ form_pixels: self.form_pixels,
                 "ICCBased" => {
                     if let Some(stm_obj) = arr.get(1) {
                         let stm_ref = stm_obj.as_ref();
+                        if let Some(r) = stm_ref {
+                            if let Some(cached) = self.form_cache.icc_cache.get(&r) {
+                                return cached.clone();
+                            }
+                        }
                         if let Ok(stm) = self.doc.resolve(stm_obj) {
                             let n = stm.dict_get("N").and_then(|o| o.as_int()).unwrap_or(3);
+                            let mut out_cs = None;
                             if (n == 1 || n == 3) && stm.as_stream().is_some() {
                                 if let Some(s) = stm.as_stream() {
                                     if let Ok(icc_bytes) = self.doc.decode_stream(s, stm_ref) {
                                         if let Some(icc_cs) =
                                             crate::color::parse_icc_profile(&icc_bytes, n)
                                         {
-                                            return icc_cs;
+                                            out_cs = Some(icc_cs);
                                         }
                                     }
                                 }
                             }
-                            return match n {
+                            let res_cs = out_cs.unwrap_or_else(|| match n {
                                 1 => ColorSpace::DeviceGray,
                                 4 => ColorSpace::DeviceCMYK,
                                 _ => ColorSpace::DeviceRGB,
-                            };
+                            });
+                            if let Some(r) = stm_ref {
+                                if self.form_cache.icc_cache.len() < 64 {
+                                    self.form_cache.icc_cache.insert(r, res_cs.clone());
+                                }
+                            }
+                            return res_cs;
                         }
                     }
                     return ColorSpace::DeviceRGB;
@@ -5827,7 +5882,7 @@ form_pixels: self.form_pixels,
                             .min((glyph_px_est * glyph_px_est) as u64);
                         self.form_cache.glyph_pixels =
                             self.form_cache.glyph_pixels.saturating_add(px_est);
-                        self.glyph_draws >= 500 && self.form_cache.glyph_pixels >= 150_000_000
+                        self.glyph_draws >= 100 && self.form_cache.glyph_pixels >= 50_000_000
                     } else {
                         false
                     };
@@ -6082,8 +6137,10 @@ form_pixels: self.form_pixels,
                                 };
                                 let mut t3_stroke = self.gstate.stroke.clone();
                                 t3_stroke.width *= inv_scale;
-                                for d in &mut t3_stroke.dash_array {
-                                    *d *= inv_scale;
+                                if !t3_stroke.dash_array.is_empty() {
+                                    let scaled: Vec<f64> =
+                                        t3_stroke.dash_array.iter().map(|d| d * inv_scale).collect();
+                                    t3_stroke.dash_array = Arc::new(scaled);
                                 }
                                 t3_stroke.dash_phase *= inv_scale;
                                 let mut sub = Interpreter {
@@ -6124,6 +6181,7 @@ form_pixels: self.form_pixels,
                                     form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                                     smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                     glyph_draws: self.glyph_draws,
                                     text_steps: self.text_steps,
                                     image_pixels_decoded: self.image_pixels_decoded,
@@ -6230,16 +6288,17 @@ form_pixels: self.form_pixels,
     }
 
     fn parse_shading(
-        &self,
+        &mut self,
         dict: &Dict,
         obj_ref: Option<ObjRef>,
         resources: &Dict,
     ) -> Option<Shading> {
         let stype = dict.get("ShadingType")?.as_int()?;
-        let cs = dict
-            .get("ColorSpace")
-            .map(|o| self.resolve_colorspace(o, resources, 0))
-            .unwrap_or(ColorSpace::DeviceRGB);
+        let cs = if let Some(o) = dict.get("ColorSpace") {
+            self.resolve_colorspace(o, resources, 0)
+        } else {
+            ColorSpace::DeviceRGB
+        };
         let bbox = dict
             .get("BBox")
             .and_then(|o| self.doc.resolve(o).ok())
@@ -6826,6 +6885,7 @@ form_pixels: self.form_pixels,
                                 form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                                 smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                                 glyph_draws: self.glyph_draws,
                                 text_steps: self.text_steps,
                                 image_pixels_decoded: self.image_pixels_decoded,
@@ -7095,6 +7155,7 @@ form_pixels: self.form_pixels,
                         form_calls: self.form_calls,
 form_pixels: self.form_pixels,
                         smask_calls: self.smask_calls,
+            smask_depth: self.smask_depth,
                         glyph_draws: self.glyph_draws,
                         text_steps: self.text_steps,
                         image_pixels_decoded: self.image_pixels_decoded,

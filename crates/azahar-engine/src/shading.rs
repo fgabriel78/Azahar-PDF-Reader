@@ -281,6 +281,124 @@ impl Shading {
             }
         }
 
+        // Fast parallel 1D LUT path for Axial and Radial shadings: samples the function
+        // 512 times across [0, 1] in parallel instead of calling eval_with_limits per pixel
+        // (prevents timeouts on 1008x1008 pages with 80,000-op Type 4 functions like `ps4_larga`).
+        if let Shading::Axial {
+            coords,
+            domain,
+            extend,
+            color_space,
+            function,
+            ..
+        } = self
+        {
+            let dx = coords[2] - coords[0];
+            let dy = coords[3] - coords[1];
+            let denom = dx * dx + dy * dy;
+            if denom < 1e-18 {
+                return;
+            }
+            const LUT_N: usize = 512;
+            let lut: Vec<Option<[f32; 3]>> = (0..=LUT_N)
+                .into_par_iter()
+                .map(|i| {
+                    let t = i as f64 / LUT_N as f64;
+                    let u = domain[0] + t * (domain[1] - domain[0]);
+                    let out = function.eval_with_limits(&[u], limits).ok()?;
+                    Some(color_space.to_rgb(&out))
+                })
+                .collect();
+            pixmap.data[ry0 * w * 4..ry1 * w * 4]
+                .par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(dy_i, row)| {
+                    let y = ry0 + dy_i;
+                    let py = y as f64 + 0.5;
+                    let row_off = y * w;
+                    for x in rx0..rx1 {
+                        let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
+                        if ca <= 0.0005 {
+                            continue;
+                        }
+                        let px = x as f64 + 0.5;
+                        let (ux, uy) = mat_transform_point(inv_ctm, px, py);
+                        let mut rgb = if let Some(bb) = bbox {
+                            if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                                None
+                            } else {
+                                let t = ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
+                                if t < 0.0 {
+                                    if !extend[0] { None } else { Some(0.0) }
+                                } else if t > 1.0 {
+                                    if !extend[1] { None } else { Some(1.0) }
+                                } else {
+                                    Some(t)
+                                }
+                                .and_then(|t| {
+                                    let f = t * LUT_N as f64;
+                                    let i0 = (f.floor() as usize).min(LUT_N);
+                                    let i1 = (i0 + 1).min(LUT_N);
+                                    let frac = (f - i0 as f64) as f32;
+                                    match (lut[i0], lut[i1]) {
+                                        (Some(c0), Some(c1)) => Some([
+                                            c0[0] + (c1[0] - c0[0]) * frac,
+                                            c0[1] + (c1[1] - c0[1]) * frac,
+                                            c0[2] + (c1[2] - c0[2]) * frac,
+                                        ]),
+                                        (Some(c0), None) => Some(c0),
+                                        _ => None,
+                                    }
+                                })
+                            }
+                        } else {
+                            let t = ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
+                            if t < 0.0 {
+                                if !extend[0] { None } else { Some(0.0) }
+                            } else if t > 1.0 {
+                                if !extend[1] { None } else { Some(1.0) }
+                            } else {
+                                Some(t)
+                            }
+                            .and_then(|t| {
+                                let f = t * LUT_N as f64;
+                                let i0 = (f.floor() as usize).min(LUT_N);
+                                let i1 = (i0 + 1).min(LUT_N);
+                                let frac = (f - i0 as f64) as f32;
+                                match (lut[i0], lut[i1]) {
+                                    (Some(c0), Some(c1)) => Some([
+                                        c0[0] + (c1[0] - c0[0]) * frac,
+                                        c0[1] + (c1[1] - c0[1]) * frac,
+                                        c0[2] + (c1[2] - c0[2]) * frac,
+                                    ]),
+                                    (Some(c0), None) => Some(c0),
+                                    _ => None,
+                                }
+                            })
+                        };
+                        if rgb.is_none() {
+                            rgb = background;
+                        }
+                        let Some(rgb) = rgb else {
+                            continue;
+                        };
+                        let off = x * 4;
+                        let bd = [
+                            row[off] as f32 / 255.0,
+                            row[off + 1] as f32 / 255.0,
+                            row[off + 2] as f32 / 255.0,
+                            row[off + 3] as f32 / 255.0,
+                        ];
+                        let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                        row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                });
+            return;
+        }
+
         pixmap.data[ry0 * w * 4..ry1 * w * 4]
             .par_chunks_mut(w * 4)
             .enumerate()
