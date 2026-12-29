@@ -34,7 +34,7 @@ pub fn is_delimiter(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_ws_or_delim(b: u8) -> bool {
+pub fn is_ws_or_delim(b: u8) -> bool {
     CHAR_CLASS[b as usize] != 0
 }
 
@@ -450,10 +450,17 @@ impl<'a> Lexer<'a> {
     }
 
     /// Parse an indirect object body right after `N G obj`. Handles streams lazily.
-    pub fn parse_indirect_object_body(
+    /// When `total_source_len` is `Some(n)`, stream length bounds are checked against `n`
+    /// (allowing `self.data` to be a small header window starting at `base_offset` in a file).
+    pub fn parse_indirect_object_body_with_len<F>(
         &mut self,
-        declared_length: Option<usize>,
-    ) -> Result<PdfObject> {
+        base_offset: usize,
+        total_source_len: usize,
+        resolve_len: F,
+    ) -> Result<Option<PdfObject>>
+    where
+        F: FnOnce(ObjRef) -> Option<usize>,
+    {
         let obj = self.parse_object(0)?;
         if let PdfObject::Dict(dict) = obj {
             let saved = self.pos;
@@ -468,31 +475,107 @@ impl<'a> Lexer<'a> {
                     } else if self.data.get(self.pos) == Some(&b'\n') {
                         self.pos += 1;
                     }
-                    let data_offset = self.pos;
-                    let data_len = if let Some(len) = declared_length {
-                        len.min(self.data.len().saturating_sub(data_offset))
-                    } else {
-                        find_endstream(&self.data[data_offset..])
+                    let local_data_offset = self.pos;
+                    let abs_data_offset = base_offset.saturating_add(local_data_offset);
+                    let avail = total_source_len.saturating_sub(abs_data_offset);
+                    let declared = match dict.get("Length") {
+                        Some(PdfObject::Int(n)) if *n >= 0 => Some((*n as usize).min(avail)),
+                        Some(PdfObject::Ref(r)) => resolve_len(*r).map(|n| n.min(avail)),
+                        _ => None,
                     };
-                    self.pos = data_offset.saturating_add(data_len).min(self.data.len());
-                    return Ok(PdfObject::Stream(PdfStream {
+                    let data_len = if let Some(len) = declared {
+                        if base_offset == 0 && self.data.len() == total_source_len {
+                            let after = local_data_offset.saturating_add(len);
+                            if endstream_follows(self.data, after) {
+                                len
+                            } else {
+                                find_endstream(&self.data[local_data_offset..])
+                            }
+                        } else {
+                            len
+                        }
+                    } else if base_offset == 0 && self.data.len() == total_source_len {
+                        find_endstream(&self.data[local_data_offset..])
+                    } else {
+                        // Signal caller to scan file for `endstream` (missing /Length on file source).
+                        return Ok(Some(PdfObject::Stream(PdfStream {
+                            dict,
+                            data_offset: abs_data_offset,
+                            data_len: usize::MAX,
+                            inline_data: None,
+                        })));
+                    };
+                    self.pos = local_data_offset
+                        .saturating_add(data_len)
+                        .min(self.data.len());
+                    return Ok(Some(PdfObject::Stream(PdfStream {
                         dict,
-                        data_offset,
+                        data_offset: abs_data_offset,
                         data_len,
                         inline_data: None,
-                    }));
+                    })));
                 }
             }
             self.pos = saved;
-            return Ok(PdfObject::Dict(dict));
+            return Ok(Some(PdfObject::Dict(dict)));
         }
-        Ok(obj)
+        Ok(Some(obj))
+    }
+
+    /// Parse an indirect object body right after `N G obj`. Handles streams lazily.
+    pub fn parse_indirect_object_body(
+        &mut self,
+        declared_length: Option<usize>,
+    ) -> Result<PdfObject> {
+        let total = self.data.len();
+        if let Some(len) = declared_length {
+            let obj = self.parse_object(0)?;
+            if let PdfObject::Dict(dict) = obj {
+                let saved = self.pos;
+                if let Ok(Some(Token::Keyword(k))) = self.read_token() {
+                    if k == "stream" {
+                        if self.data.get(self.pos) == Some(&b'\r') {
+                            self.pos += 1;
+                            if self.data.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        } else if self.data.get(self.pos) == Some(&b'\n') {
+                            self.pos += 1;
+                        }
+                        let data_offset = self.pos;
+                        let data_len = len.min(total.saturating_sub(data_offset));
+                        self.pos = data_offset.saturating_add(data_len).min(total);
+                        return Ok(PdfObject::Stream(PdfStream {
+                            dict,
+                            data_offset,
+                            data_len,
+                            inline_data: None,
+                        }));
+                    }
+                }
+                self.pos = saved;
+                return Ok(PdfObject::Dict(dict));
+            }
+            return Ok(obj);
+        }
+        Ok(self
+            .parse_indirect_object_body_with_len(0, total, |_| None)?
+            .unwrap_or(PdfObject::Null))
     }
 
     /// Skip ahead to `endstream` (used when /Length is missing or invalid).
     pub fn find_endstream_from(data: &[u8], offset: usize) -> usize {
         find_endstream(&data[offset.min(data.len())..])
     }
+}
+
+fn endstream_follows(data: &[u8], pos: usize) -> bool {
+    let mut p = pos;
+    let limit = pos.saturating_add(16).min(data.len());
+    while p < limit && matches!(data[p], b' ' | b'\t' | b'\r' | b'\n' | 0) {
+        p += 1;
+    }
+    data.get(p..p + 9) == Some(b"endstream")
 }
 
 fn find_endstream(slice: &[u8]) -> usize {
@@ -526,7 +609,7 @@ pub fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-const POW10: [f64; 16] = [
+pub const POW10: [f64; 16] = [
     1.0,
     10.0,
     100.0,

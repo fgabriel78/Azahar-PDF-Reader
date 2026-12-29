@@ -10,14 +10,14 @@ use crate::font::{
     zapf_dingbats_name, LoadedFont,
 };
 use crate::function::PdfFunction;
-use crate::lexer::{ContentToken, Lexer, Token};
+use crate::lexer::{is_whitespace, is_ws_or_delim, ContentToken, Lexer, Token, POW10};
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{
     mat_invert, mat_mul, mat_transform_point, parse_matrix, parse_rect, Dict, ObjRef, PdfObject,
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{ClipBatchOp, ClipMask, Pixmap};
+use crate::raster::{ClipBatchOp, ClipMask, ClipRef, Pixmap};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, Shading};
 
 const MAX_FORM_CALLS: usize = 50_000;
@@ -78,6 +78,63 @@ impl Default for SessionRenderCache {
             next_scope: 1,
         }
     }
+}
+
+/// Returns `true` if every PDF `/Name` token in `bytes` is a built-in Device color space
+/// (`/DeviceRGB`, `/DeviceGray`, `/DeviceCMYK`), guaranteeing the form does not depend on
+/// caller `/Resources` (fonts, `ExtGState`, XObjects, patterns, shadings).
+fn form_uses_only_builtin_names(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        if b == b'%' {
+            i += 1;
+            while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            // Skip literal string
+            i += 1;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' {
+            let start = i + 1;
+            let mut j = start;
+            while j < n
+                && !matches!(
+                    bytes[j],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | 0
+                        | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                )
+            {
+                j += 1;
+            }
+            let name = &bytes[start..j];
+            if !matches!(name, b"DeviceRGB" | b"DeviceGray" | b"DeviceCMYK") {
+                return false;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn hash_f64_slice(vals: &[f64], seed: u64) -> u64 {
@@ -546,28 +603,18 @@ fn render_annotations(
     }
 }
 
-#[derive(Clone, Copy)]
-enum FastArg {
-    Int(i64),
-    Real(f64),
-}
-
-impl FastArg {
-    #[inline]
-    fn as_f64(self) -> f64 {
-        match self {
-            FastArg::Int(v) => v as f64,
-            FastArg::Real(v) => v,
-        }
-    }
-}
-
-#[inline]
-fn spill_fast_args(fast_args: &[FastArg; 8], fast_len: usize, operands: &mut Vec<PdfObject>) {
-    for &arg in &fast_args[..fast_len] {
-        match arg {
-            FastArg::Int(v) => operands.push(PdfObject::Int(v)),
-            FastArg::Real(v) => operands.push(PdfObject::Real(v)),
+#[inline(never)]
+fn spill_fast_nums(
+    fast_nums: &[f64; 8],
+    fast_int_mask: u8,
+    fast_len: usize,
+    operands: &mut Vec<PdfObject>,
+) {
+    for i in 0..fast_len {
+        if (fast_int_mask & (1u8 << i)) != 0 {
+            operands.push(PdfObject::Int(fast_nums[i] as i64));
+        } else {
+            operands.push(PdfObject::Real(fast_nums[i]));
         }
     }
 }
@@ -688,6 +735,118 @@ impl<'a> Interpreter<'a> {
                 let rd = self.doc.resolve_stream_filter_dict(&stm.dict);
                 let (filters, _) = extract_filters(&rd);
                 let is_last_stream = idx + 1 == streams.len();
+
+                // Fast zero-copy streaming directly from File for single-FlateDecode >= 1 MiB streams
+                // (`abismo` 129.5 MB, `helipuerto` 140 MB) — avoids copying 100+ MB into heap RAM.
+                if matches!(filters.as_slice(), ["FlateDecode" | "Fl"])
+                    && stm.data_len >= 1_000_000
+                {
+                    if let Some(file_reader) = self.doc.raw_stream_file_reader(stm) {
+                        use std::io::Read;
+                        const CHUNK: usize = 2 * 1024 * 1024;
+                        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(3);
+                        let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+                        for _ in 0..4 {
+                            let _ = ret_tx.send(vec![0u8; CHUNK]);
+                        }
+                        let mut stream_err: Option<PdfError> = None;
+                        let mut hit_decode_cap = false;
+                        std::thread::scope(|scope| {
+                            let producer = scope.spawn(move || -> bool {
+                                let buffered =
+                                    std::io::BufReader::with_capacity(256 * 1024, file_reader);
+                                let mut dec = flate2::read::ZlibDecoder::new(buffered);
+                                let mut prod_total = total_decoded;
+                                loop {
+                                    let mut chunk = match ret_rx.recv() {
+                                        Ok(c) => c,
+                                        Err(_) => return false,
+                                    };
+                                    let mut filled = 0usize;
+                                    let mut eof = false;
+                                    while filled < CHUNK {
+                                        match dec.read(&mut chunk[filled..]) {
+                                            Ok(0) => {
+                                                eof = true;
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                filled += n;
+                                                prod_total = prod_total.saturating_add(n);
+                                                if prod_total > decode_cap {
+                                                    return true;
+                                                }
+                                            }
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::Interrupted =>
+                                            {
+                                                continue
+                                            }
+                                            Err(_) => {
+                                                eof = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if filled > 0 && tx.send((chunk, filled)).is_err() {
+                                        return false;
+                                    }
+                                    if eof {
+                                        return false;
+                                    }
+                                }
+                            });
+                            while let Ok((chunk, filled)) = rx.recv() {
+                                total_decoded = total_decoded.saturating_add(filled);
+                                buf.extend_from_slice(&chunk[..filled]);
+                                let _ = ret_tx.send(chunk);
+                                if buf.len() >= target_fill {
+                                    let before_len = buf.len();
+                                    if let Err(e) = self.drain_stream_buffer(
+                                        &mut buf,
+                                        &mut operands,
+                                        resources,
+                                        false,
+                                    ) {
+                                        stream_err = Some(e);
+                                        break;
+                                    }
+                                    if buf.len() == before_len {
+                                        if target_fill >= 32 * 1024 * 1024 {
+                                            stream_err = Some(PdfError::LimitExceeded(
+                                                "oversized content token",
+                                            ));
+                                            break;
+                                        }
+                                        target_fill = (target_fill * 2).min(32 * 1024 * 1024);
+                                    } else {
+                                        target_fill = 4 * 1024 * 1024;
+                                    }
+                                }
+                            }
+                            drop(rx);
+                            drop(ret_tx);
+                            hit_decode_cap = producer.join().unwrap_or(false);
+                        });
+                        if let Some(e) = stream_err {
+                            self.flush_pending_clip_fill();
+                            return Err(e);
+                        }
+                        if hit_decode_cap {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
+                        }
+                        buf.push(b'\n');
+                        self.drain_stream_buffer(
+                            &mut buf,
+                            &mut operands,
+                            resources,
+                            is_last_stream,
+                        )?;
+                        continue;
+                    }
+                }
+
                 let owned_raw;
                 let base_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
                     s
@@ -895,154 +1054,6 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    #[inline]
-    fn try_exec_fast_op(
-        &mut self,
-        op_bytes: &[u8],
-        fast_args: &[FastArg; 8],
-        fast_len: usize,
-        resources: &Dict,
-    ) -> Result<bool> {
-        match op_bytes {
-            b"m" => {
-                if fast_len >= 2 {
-                    self.current_path
-                        .move_to(fast_args[0].as_f64(), fast_args[1].as_f64());
-                }
-                Ok(true)
-            }
-            b"l" => {
-                if fast_len >= 2 {
-                    self.current_path.line_to(
-                        fast_args[0].as_f64(),
-                        fast_args[1].as_f64(),
-                        self.limits,
-                    )?;
-                }
-                Ok(true)
-            }
-            b"h" => {
-                self.current_path.close();
-                Ok(true)
-            }
-            b"re" => {
-                if fast_len >= 4 {
-                    self.current_path.rect(
-                        fast_args[0].as_f64(),
-                        fast_args[1].as_f64(),
-                        fast_args[2].as_f64(),
-                        fast_args[3].as_f64(),
-                        self.limits,
-                    )?;
-                }
-                Ok(true)
-            }
-            b"c" => {
-                if fast_len >= 6 {
-                    let x1 = fast_args[0].as_f64();
-                    let y1 = fast_args[1].as_f64();
-                    let x2 = fast_args[2].as_f64();
-                    let y2 = fast_args[3].as_f64();
-                    let x3 = fast_args[4].as_f64();
-                    let y3 = fast_args[5].as_f64();
-                    if let Some((x0, y0)) = self.current_path.current_point() {
-                        if (x1 - x0).abs() < 1e-12
-                            && (y1 - y0).abs() < 1e-12
-                            && (x2 - x3).abs() < 1e-12
-                            && (y2 - y3).abs() < 1e-12
-                        {
-                            self.current_path.line_to(x3, y3, self.limits)?;
-                            return Ok(true);
-                        }
-                    }
-                    let tol = self.curve_tolerance();
-                    self.current_path
-                        .cubic_to(x1, y1, x2, y2, x3, y3, tol, self.limits)?;
-                }
-                Ok(true)
-            }
-            b"W" => {
-                self.pending_clip = Some(FillRule::NonZero);
-                Ok(true)
-            }
-            b"W*" => {
-                self.pending_clip = Some(FillRule::EvenOdd);
-                Ok(true)
-            }
-            b"n" => {
-                if let Some(clip_rule) = self.pending_clip.take() {
-                    if !self.current_path.is_empty() {
-                        self.apply_clip_path_transformed(clip_rule);
-                    }
-                }
-                self.current_path.clear();
-                Ok(true)
-            }
-            b"f" | b"F" => {
-                self.paint_path(true, false, FillRule::NonZero, resources)?;
-                Ok(true)
-            }
-            b"f*" => {
-                self.paint_path(true, false, FillRule::EvenOdd, resources)?;
-                Ok(true)
-            }
-            b"S" => {
-                self.paint_path(false, true, FillRule::NonZero, resources)?;
-                Ok(true)
-            }
-            b"s" => {
-                self.current_path.close();
-                self.paint_path(false, true, FillRule::NonZero, resources)?;
-                Ok(true)
-            }
-            b"rg" => {
-                if !self.type3_d0_mode && fast_len >= 3 {
-                    self.gstate.fill_cs = ColorSpace::DeviceRGB;
-                    self.gstate.fill_color.clear();
-                    self.gstate.fill_color.extend_from_slice(&[
-                        fast_args[0].as_f64(),
-                        fast_args[1].as_f64(),
-                        fast_args[2].as_f64(),
-                    ]);
-                    self.gstate.fill_pattern = None;
-                }
-                Ok(true)
-            }
-            b"RG" => {
-                if !self.type3_d0_mode && fast_len >= 3 {
-                    self.gstate.stroke_cs = ColorSpace::DeviceRGB;
-                    self.gstate.stroke_color.clear();
-                    self.gstate.stroke_color.extend_from_slice(&[
-                        fast_args[0].as_f64(),
-                        fast_args[1].as_f64(),
-                        fast_args[2].as_f64(),
-                    ]);
-                    self.gstate.stroke_pattern = None;
-                }
-                Ok(true)
-            }
-            b"g" => {
-                if !self.type3_d0_mode && fast_len >= 1 {
-                    self.gstate.fill_cs = ColorSpace::DeviceGray;
-                    self.gstate.fill_color.clear();
-                    self.gstate.fill_color.push(fast_args[fast_len - 1].as_f64());
-                    self.gstate.fill_pattern = None;
-                }
-                Ok(true)
-            }
-            b"G" => {
-                if !self.type3_d0_mode && fast_len >= 1 {
-                    self.gstate.stroke_cs = ColorSpace::DeviceGray;
-                    self.gstate.stroke_color.clear();
-                    self.gstate.stroke_color.push(fast_args[fast_len - 1].as_f64());
-                    self.gstate.stroke_pattern = None;
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
     fn drain_stream_buffer(
         &mut self,
         buf: &mut Vec<u8>,
@@ -1050,17 +1061,358 @@ impl<'a> Interpreter<'a> {
         resources: &Dict,
         eof: bool,
     ) -> Result<()> {
+        let consumed = self.exec_stream_slice(buf, operands, resources, eof)?;
+        if consumed > 0 {
+            buf.drain(..consumed);
+        }
+        Ok(())
+    }
+
+    fn execute_stream(&mut self, data: &[u8], resources: &Dict) -> Result<()> {
+        if self.depth > self.limits.max_recursion_depth {
+            return Err(PdfError::LimitExceeded("content stream recursion depth"));
+        }
+        let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
+        self.exec_stream_slice(data, &mut operands, resources, true)?;
+        self.flush_pending_clip_fill();
+        Ok(())
+    }
+
+    /// Unified single-pass content stream executor with inline fast path for numeric
+    /// operands and high-frequency path/color/state operators. Returns the number of
+    /// bytes safely consumed from `data`.
+    fn exec_stream_slice(
+        &mut self,
+        data: &[u8],
+        operands: &mut Vec<PdfObject>,
+        resources: &Dict,
+        eof: bool,
+    ) -> Result<usize> {
         let op_limit = 200_000_000usize;
-        let mut lex = Lexer::new(buf, 0, self.limits);
-        let safe_margin = if eof { 0 } else { 65_536 };
+        let len = data.len();
+        let limit_pos = if eof { len } else { len.saturating_sub(65_536) };
+        let mut pos = 0usize;
         let mut last_safe_pos = 0usize;
-        let mut fast_args = [FastArg::Int(0); 8];
+        let mut fast_nums = [0.0f64; 8];
+        let mut fast_int_mask: u8 = 0;
         let mut fast_len = 0usize;
 
-        loop {
-            if !eof && buf.len().saturating_sub(lex.pos) < safe_margin {
+        while pos < limit_pos {
+            while pos < limit_pos && is_whitespace(data[pos]) {
+                pos += 1;
+            }
+            if pos >= limit_pos {
+                last_safe_pos = pos;
                 break;
             }
+            let b = data[pos];
+            if operands.is_empty() {
+                if b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'+' {
+                    if fast_len < 8 {
+                        let mut p = pos;
+                        let neg = if b == b'-' {
+                            p += 1;
+                            true
+                        } else {
+                            if b == b'+' {
+                                p += 1;
+                            }
+                            false
+                        };
+                        let mut mantissa: u64 = 0;
+                        let mut sig_digits: u32 = 0;
+                        let mut frac_digits: usize = 0;
+                        let mut has_dot = false;
+                        let mut has_digit = false;
+                        let mut ok = true;
+                        while p < len {
+                            let c = data[p];
+                            let d = c.wrapping_sub(b'0');
+                            if d < 10 {
+                                has_digit = true;
+                                if sig_digits < 15 {
+                                    mantissa = mantissa * 10 + d as u64;
+                                    if mantissa != 0 {
+                                        sig_digits += 1;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                if has_dot {
+                                    frac_digits += 1;
+                                }
+                            } else if c == b'.' && !has_dot {
+                                has_dot = true;
+                            } else if is_ws_or_delim(c) {
+                                break;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                            p += 1;
+                        }
+                        if ok && has_digit && frac_digits < POW10.len() {
+                            let f = if !has_dot {
+                                fast_int_mask |= 1u8 << fast_len;
+                                mantissa as f64
+                            } else if frac_digits == 0 {
+                                mantissa as f64
+                            } else {
+                                (mantissa as f64) / POW10[frac_digits]
+                            };
+                            fast_nums[fast_len] = if neg { -f } else { f };
+                            fast_len += 1;
+                            pos = p;
+                            last_safe_pos = pos;
+                            continue;
+                        }
+                    }
+                } else if b.is_ascii_alphabetic() {
+                    let b1 = if pos + 1 < len { data[pos + 1] } else { b' ' };
+                    if is_ws_or_delim(b1) {
+                        let handled = match b {
+                            b'm' => {
+                                if fast_len >= 2 {
+                                    self.current_path.move_to(fast_nums[0], fast_nums[1]);
+                                }
+                                true
+                            }
+                            b'l' => {
+                                if fast_len >= 2 {
+                                    self.current_path.line_to(
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        self.limits,
+                                    )?;
+                                }
+                                true
+                            }
+                            b'h' => {
+                                self.current_path.close();
+                                true
+                            }
+                            b'c' => {
+                                if fast_len >= 6 {
+                                    let x1 = fast_nums[0];
+                                    let y1 = fast_nums[1];
+                                    let x2 = fast_nums[2];
+                                    let y2 = fast_nums[3];
+                                    let x3 = fast_nums[4];
+                                    let y3 = fast_nums[5];
+                                    if let Some((x0, y0)) = self.current_path.current_point() {
+                                        if (x1 - x0).abs() < 1e-12
+                                            && (y1 - y0).abs() < 1e-12
+                                            && (x2 - x3).abs() < 1e-12
+                                            && (y2 - y3).abs() < 1e-12
+                                        {
+                                            self.current_path.line_to(x3, y3, self.limits)?;
+                                        } else {
+                                            let tol = self.curve_tolerance();
+                                            self.current_path.cubic_to(
+                                                x1,
+                                                y1,
+                                                x2,
+                                                y2,
+                                                x3,
+                                                y3,
+                                                tol,
+                                                self.limits,
+                                            )?;
+                                        }
+                                    } else {
+                                        let tol = self.curve_tolerance();
+                                        self.current_path.cubic_to(
+                                            x1,
+                                            y1,
+                                            x2,
+                                            y2,
+                                            x3,
+                                            y3,
+                                            tol,
+                                            self.limits,
+                                        )?;
+                                    }
+                                }
+                                true
+                            }
+                            b'S' => {
+                                self.paint_path(false, true, FillRule::NonZero, resources)?;
+                                true
+                            }
+                            b's' => {
+                                self.current_path.close();
+                                self.paint_path(false, true, FillRule::NonZero, resources)?;
+                                true
+                            }
+                            b'f' | b'F' => {
+                                self.paint_path(true, false, FillRule::NonZero, resources)?;
+                                true
+                            }
+                            b'n' => {
+                                if let Some(clip_rule) = self.pending_clip.take() {
+                                    if !self.current_path.is_empty() {
+                                        self.apply_clip_path_transformed(clip_rule);
+                                    }
+                                }
+                                self.current_path.clear();
+                                true
+                            }
+                            b'W' => {
+                                self.pending_clip = Some(FillRule::NonZero);
+                                true
+                            }
+                            b'g' => {
+                                if !self.type3_d0_mode && fast_len >= 1 {
+                                    self.gstate.fill_cs = ColorSpace::DeviceGray;
+                                    self.gstate.fill_color.clear();
+                                    self.gstate.fill_color.push(fast_nums[fast_len - 1]);
+                                    self.gstate.fill_pattern = None;
+                                }
+                                true
+                            }
+                            b'G' => {
+                                if !self.type3_d0_mode && fast_len >= 1 {
+                                    self.gstate.stroke_cs = ColorSpace::DeviceGray;
+                                    self.gstate.stroke_color.clear();
+                                    self.gstate.stroke_color.push(fast_nums[fast_len - 1]);
+                                    self.gstate.stroke_pattern = None;
+                                }
+                                true
+                            }
+                            b'w' => {
+                                if fast_len >= 1 {
+                                    self.gstate.stroke.width = fast_nums[fast_len - 1].max(0.0);
+                                }
+                                true
+                            }
+                            b'q' => {
+                                self.flush_pending_clip_fill();
+                                if self.gstate_stack.len() >= self.limits.max_gstate_depth {
+                                    return Err(PdfError::LimitExceeded(
+                                        "graphics state stack depth",
+                                    ));
+                                }
+                                self.gstate_stack.push(self.gstate.clone());
+                                true
+                            }
+                            b'Q' => {
+                                self.flush_pending_clip_fill();
+                                if let Some(prev) = self.gstate_stack.pop() {
+                                    self.gstate = prev;
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            self.op_count += 1;
+                            if self.depth > 0 {
+                                self.form_op_count += 1;
+                            }
+                            if self.op_count > op_limit {
+                                self.flush_pending_clip_fill();
+                                return Err(PdfError::LimitExceeded(
+                                    "content stream operator count",
+                                ));
+                            }
+                            fast_len = 0;
+                            fast_int_mask = 0;
+                            pos += 1;
+                            last_safe_pos = pos;
+                            continue;
+                        }
+                    } else if pos + 2 <= len
+                        && (pos + 2 == len || is_ws_or_delim(data[pos + 2]))
+                    {
+                        let handled = match (b, b1) {
+                            (b'r', b'e') => {
+                                if fast_len >= 4 {
+                                    self.current_path.rect(
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        fast_nums[2],
+                                        fast_nums[3],
+                                        self.limits,
+                                    )?;
+                                }
+                                true
+                            }
+                            (b'r', b'g') => {
+                                if !self.type3_d0_mode && fast_len >= 3 {
+                                    self.gstate.fill_cs = ColorSpace::DeviceRGB;
+                                    self.gstate.fill_color.clear();
+                                    self.gstate.fill_color.extend_from_slice(&[
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        fast_nums[2],
+                                    ]);
+                                    self.gstate.fill_pattern = None;
+                                }
+                                true
+                            }
+                            (b'R', b'G') => {
+                                if !self.type3_d0_mode && fast_len >= 3 {
+                                    self.gstate.stroke_cs = ColorSpace::DeviceRGB;
+                                    self.gstate.stroke_color.clear();
+                                    self.gstate.stroke_color.extend_from_slice(&[
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        fast_nums[2],
+                                    ]);
+                                    self.gstate.stroke_pattern = None;
+                                }
+                                true
+                            }
+                            (b'f', b'*') => {
+                                self.paint_path(true, false, FillRule::EvenOdd, resources)?;
+                                true
+                            }
+                            (b'W', b'*') => {
+                                self.pending_clip = Some(FillRule::EvenOdd);
+                                true
+                            }
+                            (b'c', b'm') => {
+                                if fast_len >= 6 {
+                                    let m = [
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        fast_nums[2],
+                                        fast_nums[3],
+                                        fast_nums[4],
+                                        fast_nums[5],
+                                    ];
+                                    if m.iter().all(|v| v.is_finite()) {
+                                        self.gstate.ctm = mat_mul(m, self.gstate.ctm);
+                                    }
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            self.op_count += 1;
+                            if self.depth > 0 {
+                                self.form_op_count += 1;
+                            }
+                            if self.op_count > op_limit {
+                                self.flush_pending_clip_fill();
+                                return Err(PdfError::LimitExceeded(
+                                    "content stream operator count",
+                                ));
+                            }
+                            fast_len = 0;
+                            fast_int_mask = 0;
+                            pos += 2;
+                            last_safe_pos = pos;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Slow path: general PDF token (strings, arrays, dicts, names, comments, other ops)
+            let mut lex = Lexer::new(data, pos, self.limits);
             let pos_before = lex.pos;
             let Some(tok) = lex.read_content_token()? else {
                 last_safe_pos = lex.pos;
@@ -1081,68 +1433,61 @@ impl<'a> Interpreter<'a> {
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
                         fast_len = 0;
-                        last_safe_pos = lex.pos;
-                        continue;
-                    }
-                    if operands.is_empty()
-                        && self.try_exec_fast_op(op_bytes, &fast_args, fast_len, resources)?
-                    {
-                        fast_len = 0;
-                        last_safe_pos = lex.pos;
+                        fast_int_mask = 0;
+                        pos = lex.pos;
+                        last_safe_pos = pos;
                         continue;
                     }
                     if fast_len > 0 {
-                        spill_fast_args(&fast_args, fast_len, operands);
+                        spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
                         fast_len = 0;
+                        fast_int_mask = 0;
                     }
                     if let Ok(op) = std::str::from_utf8(op_bytes) {
                         self.exec_op(op, operands, resources)?;
                     }
                     operands.clear();
-                    last_safe_pos = lex.pos;
+                    pos = lex.pos;
+                    last_safe_pos = pos;
                 }
                 ContentToken::Int(v) => {
-                    if operands.is_empty() && fast_len < 8 {
-                        fast_args[fast_len] = FastArg::Int(v);
-                        fast_len += 1;
-                    } else {
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, operands);
-                            fast_len = 0;
-                        }
-                        operands.push(PdfObject::Int(v));
-                        if operands.len() > 4096 {
-                            operands.drain(..2048);
-                        }
+                    if fast_len > 0 {
+                        spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
+                        fast_len = 0;
+                        fast_int_mask = 0;
                     }
-                    last_safe_pos = lex.pos;
+                    operands.push(PdfObject::Int(v));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                    pos = lex.pos;
+                    last_safe_pos = pos;
                 }
                 ContentToken::Real(v) => {
-                    if operands.is_empty() && fast_len < 8 {
-                        fast_args[fast_len] = FastArg::Real(v);
-                        fast_len += 1;
-                    } else {
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, operands);
-                            fast_len = 0;
-                        }
-                        operands.push(PdfObject::Real(v));
-                        if operands.len() > 4096 {
-                            operands.drain(..2048);
-                        }
+                    if fast_len > 0 {
+                        spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
+                        fast_len = 0;
+                        fast_int_mask = 0;
                     }
-                    last_safe_pos = lex.pos;
+                    operands.push(PdfObject::Real(v));
+                    if operands.len() > 4096 {
+                        operands.drain(..2048);
+                    }
+                    pos = lex.pos;
+                    last_safe_pos = pos;
                 }
                 ContentToken::SimpleName(s) => {
                     if fast_len > 0 {
-                        spill_fast_args(&fast_args, fast_len, operands);
+                        spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
                         fast_len = 0;
+                        fast_int_mask = 0;
                     }
                     operands.push(PdfObject::Name(s.to_owned()));
                     if operands.len() > 4096 {
                         operands.drain(..2048);
                     }
-                    last_safe_pos = lex.pos;
+                    pos = lex.pos;
+                    last_safe_pos = pos;
                 }
                 ContentToken::Token(other) => {
                     if let Token::Keyword(op) = other {
@@ -1152,149 +1497,40 @@ impl<'a> Interpreter<'a> {
                             return Err(PdfError::LimitExceeded("content stream operator count"));
                         }
                         if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, operands);
+                            spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
                             fast_len = 0;
+                            fast_int_mask = 0;
                         }
                         self.exec_op(&op, operands, resources)?;
                         operands.clear();
-                        last_safe_pos = lex.pos;
+                        pos = lex.pos;
+                        last_safe_pos = pos;
                     } else if let Ok(obj) = lex.parse_object_from_token(other, 0) {
                         if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, operands);
+                            spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
                             fast_len = 0;
+                            fast_int_mask = 0;
                         }
                         operands.push(obj);
                         if operands.len() > 4096 {
                             operands.drain(..2048);
                         }
-                        last_safe_pos = lex.pos;
-                    } else {
+                        pos = lex.pos;
+                        last_safe_pos = pos;
+                    } else if !eof {
                         last_safe_pos = pos_before;
                         break;
+                    } else {
+                        pos = lex.pos;
+                        last_safe_pos = pos;
                     }
                 }
             }
         }
         if fast_len > 0 {
-            spill_fast_args(&fast_args, fast_len, operands);
+            spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
         }
-        if last_safe_pos > 0 {
-            buf.drain(..last_safe_pos);
-        }
-        Ok(())
-    }
-
-    fn execute_stream(&mut self, data: &[u8], resources: &Dict) -> Result<()> {
-        if self.depth > self.limits.max_recursion_depth {
-            return Err(PdfError::LimitExceeded("content stream recursion depth"));
-        }
-        let op_limit = 200_000_000usize;
-        let mut lex = Lexer::new(data, 0, self.limits);
-        let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
-        let mut fast_args = [FastArg::Int(0); 8];
-        let mut fast_len = 0usize;
-
-        while let Some(tok) = lex.read_content_token()? {
-            match tok {
-                ContentToken::Keyword(op_bytes) => {
-                    self.op_count += 1;
-                    if self.depth > 0 {
-                        self.form_op_count += 1;
-                    }
-                    if self.op_count > op_limit {
-                        self.flush_pending_clip_fill();
-                        return Err(PdfError::LimitExceeded("content stream operator count"));
-                    }
-                    if op_bytes == b"BI" {
-                        self.flush_pending_clip_fill();
-                        self.handle_inline_image(&mut lex, resources)?;
-                        operands.clear();
-                        fast_len = 0;
-                        continue;
-                    }
-                    if operands.is_empty()
-                        && self.try_exec_fast_op(op_bytes, &fast_args, fast_len, resources)?
-                    {
-                        fast_len = 0;
-                        continue;
-                    }
-                    if fast_len > 0 {
-                        spill_fast_args(&fast_args, fast_len, &mut operands);
-                        fast_len = 0;
-                    }
-                    if let Ok(op) = std::str::from_utf8(op_bytes) {
-                        self.exec_op(op, &operands, resources)?;
-                    }
-                    operands.clear();
-                }
-                ContentToken::Int(v) => {
-                    if operands.is_empty() && fast_len < 8 {
-                        fast_args[fast_len] = FastArg::Int(v);
-                        fast_len += 1;
-                    } else {
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, &mut operands);
-                            fast_len = 0;
-                        }
-                        operands.push(PdfObject::Int(v));
-                        if operands.len() > 4096 {
-                            operands.drain(..2048);
-                        }
-                    }
-                }
-                ContentToken::Real(v) => {
-                    if operands.is_empty() && fast_len < 8 {
-                        fast_args[fast_len] = FastArg::Real(v);
-                        fast_len += 1;
-                    } else {
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, &mut operands);
-                            fast_len = 0;
-                        }
-                        operands.push(PdfObject::Real(v));
-                        if operands.len() > 4096 {
-                            operands.drain(..2048);
-                        }
-                    }
-                }
-                ContentToken::SimpleName(s) => {
-                    if fast_len > 0 {
-                        spill_fast_args(&fast_args, fast_len, &mut operands);
-                        fast_len = 0;
-                    }
-                    operands.push(PdfObject::Name(s.to_owned()));
-                    if operands.len() > 4096 {
-                        operands.drain(..2048);
-                    }
-                }
-                ContentToken::Token(other) => {
-                    if let Token::Keyword(op) = other {
-                        self.op_count += 1;
-                        if self.op_count > op_limit {
-                            self.flush_pending_clip_fill();
-                            return Err(PdfError::LimitExceeded("content stream operator count"));
-                        }
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, &mut operands);
-                            fast_len = 0;
-                        }
-                        self.exec_op(&op, &operands, resources)?;
-                        operands.clear();
-                    } else if let Ok(obj) = lex.parse_object_from_token(other, 0) {
-                        if fast_len > 0 {
-                            spill_fast_args(&fast_args, fast_len, &mut operands);
-                            fast_len = 0;
-                        }
-                        operands.push(obj);
-                        if operands.len() > 4096 {
-                            operands.drain(..2048);
-                        }
-                    }
-                }
-            }
-        }
-        self.flush_pending_clip_fill();
-        Ok(())
+        Ok(last_safe_pos)
     }
 
     #[inline]
@@ -1873,7 +2109,7 @@ impl<'a> Interpreter<'a> {
             && self.gstate.stroke.cap == LineCap::Round
             && self.gstate.stroke.dash_array.is_empty()
             && self.gstate.smask.is_none()
-            && self.current_path.subpaths.len() <= 8
+            && self.current_path.subpath_count() <= 8
         {
             let ctm = self.gstate.ctm;
             let sx = ctm[0].hypot(ctm[1]);
@@ -1885,11 +2121,11 @@ impl<'a> Interpreter<'a> {
             if min_s > 1e-12 && max_s <= min_s * 1.05 && dot <= 1e-3 * sx * sy {
                 let scale = (sx * sy).sqrt();
                 let short_thresh = 0.05 / scale;
-                let all_tiny_dots = self.current_path.subpaths.iter().all(|sp| {
-                    (sp.points.len() == 1 && sp.closed)
-                        || (sp.points.len() == 2
-                            && (sp.points[0].0 - sp.points[1].0).abs() <= short_thresh
-                            && (sp.points[0].1 - sp.points[1].1).abs() <= short_thresh)
+                let all_tiny_dots = self.current_path.iter_subpaths().all(|(pts, closed)| {
+                    (pts.len() == 1 && closed)
+                        || (pts.len() == 2
+                            && (pts[0].0 - pts[1].0).abs() <= short_thresh
+                            && (pts[0].1 - pts[1].1).abs() <= short_thresh)
                 });
                 if all_tiny_dots {
                     let (dev_w, subpx_alpha) = if self.gstate.stroke.width <= 0.0 {
@@ -1908,14 +2144,11 @@ impl<'a> Interpreter<'a> {
                         let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
                         let eff_alpha = self.gstate.stroke_alpha * subpx_alpha;
                         let clip_ref = self.gstate.clip.as_deref();
-                        for sp in &self.current_path.subpaths {
-                            let (ux, uy) = if sp.points.len() == 2 {
-                                (
-                                    (sp.points[0].0 + sp.points[1].0) * 0.5,
-                                    (sp.points[0].1 + sp.points[1].1) * 0.5,
-                                )
+                        for (pts, _) in self.current_path.iter_subpaths() {
+                            let (ux, uy) = if pts.len() == 2 {
+                                ((pts[0].0 + pts[1].0) * 0.5, (pts[0].1 + pts[1].1) * 0.5)
                             } else {
-                                sp.points[0]
+                                pts[0]
                             };
                             let (cx, cy) = mat_transform_point(ctm, ux, uy);
                             self.pixmap.splat_round_dot(
@@ -1947,13 +2180,13 @@ impl<'a> Interpreter<'a> {
             && self.gstate.fill_pattern.is_none()
             && !self.gstate.fill_cs.is_none()
             && self.gstate.smask.is_none()
-            && self.current_path.subpaths.len() == 1
+            && self.current_path.subpath_count() == 1
         {
             let ctm = self.gstate.ctm;
             let axis_aligned = (ctm[1].abs() < 1e-9 && ctm[2].abs() < 1e-9)
                 || (ctm[0].abs() < 1e-9 && ctm[3].abs() < 1e-9);
             if axis_aligned {
-                let pts = &self.current_path.subpaths[0].points;
+                let pts = self.current_path.subpath_points(0);
                 let m = if pts.len() == 4 {
                     4
                 } else if pts.len() == 5
@@ -2016,12 +2249,12 @@ impl<'a> Interpreter<'a> {
             && !self.gstate.stroke_cs.is_none()
             && self.gstate.smask.is_none()
             && self.gstate.stroke.cap != LineCap::Round
-            && self.current_path.subpaths.len() == 1
+            && self.current_path.subpath_count() == 1
         {
-            let sp = &self.current_path.subpaths[0];
-            if !sp.closed && sp.points.len() == 2 {
-                let p0 = sp.points[0];
-                let p1 = sp.points[1];
+            let sp_pts = self.current_path.subpath_points(0);
+            if !self.current_path.subpath_closed(0) && sp_pts.len() == 2 {
+                let p0 = sp_pts[0];
+                let p1 = sp_pts[1];
                 let ux = p1.0 - p0.0;
                 let uy = p1.1 - p0.1;
                 let ulen = ux.hypot(uy);
@@ -2124,7 +2357,7 @@ impl<'a> Interpreter<'a> {
             && !self.gstate.stroke_cs.is_none()
             && self.group_alpha.is_none()
             && self.group_shape.is_none()
-            && self.current_path.subpaths.len() >= 10_000
+            && self.current_path.subpath_count() >= 10_000
         {
             let ctm = self.gstate.ctm;
             let sx = ctm[0].hypot(ctm[1]);
@@ -2270,13 +2503,13 @@ impl<'a> Interpreter<'a> {
             && self.gstate.fill_pattern.is_none()
             && !self.gstate.fill_cs.is_none()
             && self.gstate.smask.is_none()
-            && self.current_path.subpaths.len() == 1
-            && self.current_path.subpaths[0].points.len() <= 32
+            && self.current_path.subpath_count() == 1
+            && self.current_path.subpath_points(0).len() <= 32
         {
             self.flush_pending_clip_fill();
             let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
             if self.pixmap.splat_small_poly(
-                &self.current_path.subpaths[0].points,
+                self.current_path.subpath_points(0),
                 self.gstate.ctm,
                 rule,
                 rgb,
@@ -2287,6 +2520,37 @@ impl<'a> Interpreter<'a> {
                 self.current_path.clear();
                 return Ok(());
             }
+        }
+
+        // Fast zero-`dev_path`-alloc path for large solid fills (`abismo`, `ovillo` with
+        // thousands/millions of vertices): builds clipped device-space edges directly.
+        if !hidden
+            && do_fill
+            && !do_stroke
+            && self.pending_clip.is_none()
+            && self.gstate.fill_pattern.is_none()
+            && !self.gstate.fill_cs.is_none()
+            && self.gstate.smask.is_none()
+            && self.current_path.total_points() >= 512
+        {
+            self.flush_pending_clip_fill();
+            let eff_clip = self.effective_clip();
+            let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+            self.pixmap.fill_path_transformed(
+                &self.current_path,
+                self.gstate.ctm,
+                rule,
+                rgb,
+                self.gstate.fill_alpha,
+                self.gstate.blend_mode,
+                eff_clip.as_deref(),
+                self.knockout,
+                self.group_backdrop.as_deref(),
+                self.group_alpha.as_deref_mut(),
+                self.group_shape.as_deref_mut(),
+            );
+            self.current_path.clear();
+            return Ok(());
         }
 
         let dev_path = self.current_path.transform(self.gstate.ctm);
@@ -2435,6 +2699,35 @@ impl<'a> Interpreter<'a> {
     fn apply_clip_path_transformed(&mut self, rule: FillRule) {
         let w = self.pixmap.width as usize;
         let h = self.pixmap.height as usize;
+        if self.clip_batch.is_empty() {
+            if let Some([rx0, ry0, rx1, ry1]) =
+                path_as_axis_rect_transformed(&self.current_path, self.gstate.ctm)
+            {
+                if self.gstate.clip.is_none() {
+                    if rx0 <= 0.0 && ry0 <= 0.0 && rx1 >= w as f64 && ry1 >= h as f64 {
+                        return;
+                    }
+                    let mask = ClipMask::from_rect(
+                        self.pixmap.width,
+                        self.pixmap.height,
+                        rx0,
+                        ry0,
+                        rx1,
+                        ry1,
+                    );
+                    self.clip_batch_bbox = [mask.bx0, mask.by0, mask.bx1, mask.by1];
+                    self.gstate.clip = Some(Arc::new(mask));
+                    return;
+                } else if self.gstate.clip.as_ref().is_some_and(|c| c.is_rect_only()) {
+                    if let Some(ref mut clip_arc) = self.gstate.clip {
+                        let mask = Arc::make_mut(clip_arc);
+                        mask.intersect_axis_rect(rx0, ry0, rx1, ry1);
+                        self.clip_batch_bbox = [mask.bx0, mask.by0, mask.bx1, mask.by1];
+                        return;
+                    }
+                }
+            }
+        }
         if self.gstate.clip.is_none() {
             let Some(mask) = ClipMask::full(self.pixmap.width, self.pixmap.height) else {
                 return;
@@ -2496,6 +2789,35 @@ impl<'a> Interpreter<'a> {
     fn apply_clip_path(&mut self, dev_path: &Path, rule: FillRule) {
         let w = self.pixmap.width as usize;
         let h = self.pixmap.height as usize;
+        if self.clip_batch.is_empty() {
+            if let Some([rx0, ry0, rx1, ry1]) =
+                path_as_axis_rect_transformed(dev_path, IDENTITY_MAT)
+            {
+                if self.gstate.clip.is_none() {
+                    if rx0 <= 0.0 && ry0 <= 0.0 && rx1 >= w as f64 && ry1 >= h as f64 {
+                        return;
+                    }
+                    let mask = ClipMask::from_rect(
+                        self.pixmap.width,
+                        self.pixmap.height,
+                        rx0,
+                        ry0,
+                        rx1,
+                        ry1,
+                    );
+                    self.clip_batch_bbox = [mask.bx0, mask.by0, mask.bx1, mask.by1];
+                    self.gstate.clip = Some(Arc::new(mask));
+                    return;
+                } else if self.gstate.clip.as_ref().is_some_and(|c| c.is_rect_only()) {
+                    if let Some(ref mut clip_arc) = self.gstate.clip {
+                        let mask = Arc::make_mut(clip_arc);
+                        mask.intersect_axis_rect(rx0, ry0, rx1, ry1);
+                        self.clip_batch_bbox = [mask.bx0, mask.by0, mask.bx1, mask.by1];
+                        return;
+                    }
+                }
+            }
+        }
         if self.gstate.clip.is_none() {
             let Some(mask) = ClipMask::full(self.pixmap.width, self.pixmap.height) else {
                 return;
@@ -2689,7 +3011,6 @@ impl<'a> Interpreter<'a> {
 
         let w = self.pixmap.width;
         let h = self.pixmap.height;
-        let mut group_pix = Pixmap::new_transparent(w, h)?;
 
         let group_cs = g_stm
             .dict
@@ -2710,25 +3031,93 @@ impl<'a> Interpreter<'a> {
             });
 
         let ctm = mat_mul(g_mat, self.gstate.ctm);
-        let bbox_clip = g_stm
+        let bbox_opt = g_stm
             .dict
             .get("BBox")
             .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| parse_rect(&o))
-            .and_then(|bb| {
-                let mut mask = ClipMask::full(w, h)?;
-                let mut bp = Path::new();
-                let _ = bp.rect(bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1], self.limits);
-                mask.intersect_path(&bp.transform(ctm), FillRule::NonZero);
-                Some(mask)
-            });
+            .and_then(|o| parse_rect(&o));
+
+        // Bound the temporary SMask group pixmap to the transformed /BBox ROI so small soft masks
+        // on 4000px pages (`1811795`) don't allocate and scan a 47 MB full-page buffer.
+        let (gx0, gy0, gx1, gy1) = if let Some(bb) = bbox_opt {
+            let corners = [
+                mat_transform_point(ctm, bb[0], bb[1]),
+                mat_transform_point(ctm, bb[2], bb[1]),
+                mat_transform_point(ctm, bb[2], bb[3]),
+                mat_transform_point(ctm, bb[0], bb[3]),
+            ];
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for (cx, cy) in corners {
+                min_x = min_x.min(cx);
+                min_y = min_y.min(cy);
+                max_x = max_x.max(cx);
+                max_y = max_y.max(cy);
+            }
+            let x0 = (min_x.floor() as isize).clamp(0, w as isize) as u32;
+            let y0 = (min_y.floor() as isize).clamp(0, h as isize) as u32;
+            let x1 = (max_x.ceil() as isize).clamp(x0 as isize, w as isize) as u32;
+            let y1 = (max_y.ceil() as isize).clamp(y0 as isize, h as isize) as u32;
+            (x0, y0, x1, y1)
+        } else {
+            (0, 0, w, h)
+        };
+        let gw = gx1 - gx0;
+        let gh = gy1 - gy0;
+
+        let tr_func = sm_dict.get("TR").and_then(|o| self.load_function(o));
+        let bc = bc_rgb.unwrap_or_else(|| {
+            if is_lum && matches!(group_cs, ColorSpace::DeviceCMYK) {
+                [1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        });
+        let bg_m = {
+            let mut m = if is_lum { lum(bc) } else { 0.0 };
+            if let Some(ref f) = tr_func {
+                if let Ok(out) = f.eval_with_limits(&[m as f64], self.limits) {
+                    if let Some(&v) = out.first() {
+                        m = v.clamp(0.0, 1.0) as f32;
+                    }
+                }
+            }
+            (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+        };
+        let n = (w as usize) * (h as usize);
+        let mut mask = vec![bg_m; n];
+        if gw == 0 || gh == 0 {
+            return Some(mask);
+        }
+
+        let mut group_pix = Pixmap::new_transparent(gw, gh)?;
+        let shift = [1.0, 0.0, 0.0, 1.0, -(gx0 as f64), -(gy0 as f64)];
+        let shifted_ctm = mat_mul(ctm, shift);
+        let bbox_clip = bbox_opt.and_then(|bb| {
+            let mut bp = Path::new();
+            let _ = bp.rect(bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1], self.limits);
+            let dev_bp = bp.transform(shifted_ctm);
+            if let Some([rx0, ry0, rx1, ry1]) =
+                path_as_axis_rect_transformed(&dev_bp, IDENTITY_MAT)
+            {
+                if rx0 <= 0.0 && ry0 <= 0.0 && rx1 >= gw as f64 && ry1 >= gh as f64 {
+                    return None;
+                }
+                return Some(ClipMask::from_rect(gw, gh, rx0, ry0, rx1, ry1));
+            }
+            let mut cm = ClipMask::full(gw, gh)?;
+            cm.intersect_path(&dev_bp, FillRule::NonZero);
+            Some(cm)
+        });
         self.depth += 1;
         let mut sub = Interpreter {
             doc: self.doc,
             pixmap: &mut group_pix,
-            initial_ctm: self.initial_ctm,
+            initial_ctm: mat_mul(self.initial_ctm, shift),
             gstate: GraphicsState {
-                ctm,
+                ctm: shifted_ctm,
                 clip: bbox_clip.map(Arc::new),
                 ..Default::default()
             },
@@ -2779,36 +3168,35 @@ impl<'a> Interpreter<'a> {
         self.glyph_draws = sub.glyph_draws;
         self.depth -= 1;
 
-        let tr_func = sm_dict.get("TR").and_then(|o| self.load_function(o));
-        let n = (w as usize) * (h as usize);
-        let mut mask = Vec::with_capacity(n);
-        // Match MuPDF/PDFium/pdf.js (`issue14200`): omitted /BC in a DeviceCMYK luminosity soft
-        // mask defaults to all-zeros [0 0 0 0] (white), whereas RGB/Gray all-zeros is black.
-        let bc = bc_rgb.unwrap_or_else(|| {
-            if is_lum && matches!(group_cs, ColorSpace::DeviceCMYK) {
-                [1.0, 1.0, 1.0]
-            } else {
-                [0.0, 0.0, 0.0]
-            }
-        });
-        for px in group_pix.data.chunks_exact(4) {
-            let a = px[3] as f32 / 255.0;
-            let mut m = if is_lum {
-                let r = (px[0] as f32 / 255.0) * a + bc[0] * (1.0 - a);
-                let g = (px[1] as f32 / 255.0) * a + bc[1] * (1.0 - a);
-                let b = (px[2] as f32 / 255.0) * a + bc[2] * (1.0 - a);
-                lum([r, g, b])
-            } else {
-                a
-            };
-            if let Some(ref f) = tr_func {
-                if let Ok(out) = f.eval_with_limits(&[m as f64], self.limits) {
-                    if let Some(&v) = out.first() {
-                        m = v.clamp(0.0, 1.0) as f32;
+        let w_u = w as usize;
+        let gw_u = gw as usize;
+        let gx0_u = gx0 as usize;
+        let gy0_u = gy0 as usize;
+        for dy in 0..gh as usize {
+            let src_row = &group_pix.data[dy * gw_u * 4..(dy + 1) * gw_u * 4];
+            let dst_row = &mut mask[(gy0_u + dy) * w_u + gx0_u..(gy0_u + dy) * w_u + gx0_u + gw_u];
+            for (dx, px) in src_row.chunks_exact(4).enumerate() {
+                let a = px[3] as f32 / 255.0;
+                if a == 0.0 {
+                    continue;
+                }
+                let mut m = if is_lum {
+                    let r = (px[0] as f32 / 255.0) * a + bc[0] * (1.0 - a);
+                    let g = (px[1] as f32 / 255.0) * a + bc[1] * (1.0 - a);
+                    let b = (px[2] as f32 / 255.0) * a + bc[2] * (1.0 - a);
+                    lum([r, g, b])
+                } else {
+                    a
+                };
+                if let Some(ref f) = tr_func {
+                    if let Ok(out) = f.eval_with_limits(&[m as f64], self.limits) {
+                        if let Some(&v) = out.first() {
+                            m = v.clamp(0.0, 1.0) as f32;
+                        }
                     }
                 }
+                dst_row[dx] = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-            mask.push((m * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
         }
         Some(mask)
     }
@@ -3680,6 +4068,10 @@ impl<'a> Interpreter<'a> {
             other => self.doc.resolve(other).unwrap_or(PdfObject::Null),
         };
 
+        if let PdfObject::Name(_) = &resolved {
+            return self.resolve_colorspace(&resolved, resources, depth + 1);
+        }
+
         if let Some(arr) = resolved.as_array() {
             let cs_name = arr.first().and_then(|o| o.as_name()).unwrap_or("");
             match cs_name {
@@ -3688,8 +4080,20 @@ impl<'a> Interpreter<'a> {
                 "DeviceCMYK" | "CMYK" => return ColorSpace::DeviceCMYK,
                 "ICCBased" => {
                     if let Some(stm_obj) = arr.get(1) {
+                        let stm_ref = stm_obj.as_ref();
                         if let Ok(stm) = self.doc.resolve(stm_obj) {
                             let n = stm.dict_get("N").and_then(|o| o.as_int()).unwrap_or(3);
+                            if (n == 1 || n == 3) && stm.as_stream().is_some() {
+                                if let Some(s) = stm.as_stream() {
+                                    if let Ok(icc_bytes) = self.doc.decode_stream(s, stm_ref) {
+                                        if let Some(icc_cs) =
+                                            crate::color::parse_icc_profile(&icc_bytes, n)
+                                        {
+                                            return icc_cs;
+                                        }
+                                    }
+                                }
+                            }
                             return match n {
                                 1 => ColorSpace::DeviceGray,
                                 4 => ColorSpace::DeviceCMYK,
@@ -4174,6 +4578,7 @@ impl<'a> Interpreter<'a> {
 
         let mut is_vert = false;
         let mut is_shift_jis = false;
+        let mut is_adobe_uni_cmap = false;
         let mut embedded_cmap = None;
         if let Some(enc_obj) = fdict.get("Encoding") {
             match self.doc.resolve(enc_obj) {
@@ -4181,6 +4586,13 @@ impl<'a> Interpreter<'a> {
                     is_vert = n.ends_with("-V");
                     if n.contains("RKSJ") {
                         is_shift_jis = true;
+                    }
+                    if n.starts_with("UniJIS-")
+                        || n.starts_with("UniKS-")
+                        || n.starts_with("UniGB-")
+                        || n.starts_with("UniCNS-")
+                    {
+                        is_adobe_uni_cmap = true;
                     }
                 }
                 Ok(PdfObject::Stream(ref stm)) => {
@@ -4394,6 +4806,7 @@ impl<'a> Interpreter<'a> {
         }
         font.is_vertical = is_vert;
         font.is_shift_jis = is_shift_jis;
+        font.is_adobe_uni_cmap = is_adobe_uni_cmap;
         if let Some(cm) = embedded_cmap {
             font.code_byte_lens = cm.code_byte_lens;
             font.cid_cmap = cm.cid_ranges;
@@ -4568,7 +4981,13 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
-            let space_adj = if code == 0x20 { self.gstate.word_space } else { 0.0 };
+            // ISO 32000 §9.3.3: word spacing (`Tw`) applies ONLY to single-byte code 0x20,
+            // never to multi-byte character codes (e.g. 0x0020 in composite Type0 fonts).
+            let space_adj = if adv_bytes == 1 && code == 0x20 {
+                self.gstate.word_space
+            } else {
+                0.0
+            };
             let advance = if is_vert {
                 let ty = (font.dw2[1] / 1000.0) * tfs + self.gstate.char_space + space_adj;
                 [1.0, 0.0, 0.0, 1.0, 0.0, ty]
@@ -5257,15 +5676,27 @@ impl<'a> Interpreter<'a> {
         // an isolated Form XObject with its own `/Resources` and `/BBox` depends only on its
         // own contents (and inherited stroke/fill defaults), never on the caller's backdrop,
         // blend mode, alpha, or soft mask. Caching its rasterized Pixmap turns exponential
-        // DAGs (`5^N` in `fractal`) into O(depth) linear work with exact compositing.
-        if has_group
-            && is_isolated
+        // Fast cached pixmap path:
+        // 1) Isolated transparency groups (e.g. `fractal` 5^N DAGs), OR
+        // 2) Non-group Normal-blend self-contained Form XObjects (e.g. `pergamino` shared border
+        //    `/nf`, repeated page headers/logos in `internet`), since Porter-Duff SrcOver is
+        //    associative when no non-Normal blend modes or SMasks are used inside the form.
+        let non_group_cacheable = !has_group
+            && saved.blend_mode == BlendMode::Normal
+            && saved.fill_alpha >= 0.999
+            && saved.stroke_alpha >= 0.999
+            && saved.smask.is_none()
+            && data
+                .as_ref()
+                .is_some_and(|b| b.len() >= 1024 && form_uses_only_builtin_names(b))
+            && form_res_owned.is_none();
+        let can_cache_form = ((has_group && is_isolated && form_res_owned.is_some())
+            || non_group_cacheable)
             && !self.knockout
             && self.group_alpha.is_none()
             && self.group_shape.is_none()
-            && form_res_owned.is_some()
-            && data.is_some()
-        {
+            && data.is_some();
+        if can_cache_form {
             if let (Some(r), Some(bbox)) = (obj_ref, bbox_opt) {
                 let bx0 = bbox[0].min(bbox[2]);
                 let by0 = bbox[1].min(bbox[3]);
@@ -5276,13 +5707,22 @@ impl<'a> Interpreter<'a> {
                 if bw > 1e-6 && bh > 1e-6 {
                     let sx = self.gstate.ctm[0].hypot(self.gstate.ctm[1]) * bw;
                     let sy = self.gstate.ctm[2].hypot(self.gstate.ctm[3]) * bh;
-                    if sx <= 1024.0 && sy <= 1024.0 {
+                    let max_dim = if non_group_cacheable { 1536.0 } else { 1024.0 };
+                    if sx <= max_dim && sy <= max_dim {
+                        let axis_aligned_pos = self.gstate.ctm[1].abs() < 1e-6
+                            && self.gstate.ctm[2].abs() < 1e-6
+                            && self.gstate.ctm[0] > 0.0
+                            && self.gstate.ctm[3] < 0.0;
                         let quant = |v: f64| -> u32 {
-                            let q = v.ceil().clamp(2.0, 1024.0) as u32;
-                            if q <= 32 {
-                                q
+                            if non_group_cacheable && axis_aligned_pos {
+                                v.round().clamp(2.0, max_dim) as u32
                             } else {
-                                ((q + 7) & !7).min(1024)
+                                let q = v.ceil().clamp(2.0, max_dim) as u32;
+                                if q <= 32 {
+                                    q
+                                } else {
+                                    ((q + 7) & !7).min(max_dim as u32)
+                                }
                             }
                         };
                         let tw = quant(sx);
@@ -5411,7 +5851,8 @@ impl<'a> Interpreter<'a> {
                 || is_knockout
                 || self.knockout
                 || saved.fill_alpha < 0.999
-                || saved.blend_mode != BlendMode::Normal)
+                || saved.blend_mode != BlendMode::Normal
+                || saved.smask.is_some())
         {
             let comp_clip = self.effective_clip();
             let roi = if let Some(ref cc) = comp_clip {
@@ -5804,6 +6245,10 @@ impl<'a> Interpreter<'a> {
                 &["DCTDecode", "DCT"],
                 self.limits,
             );
+            let pdf_cs = stm
+                .dict
+                .get("ColorSpace")
+                .map(|o| self.resolve_colorspace(o, resources, 0));
             let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
             let Ok(jpeg) = decode_jpeg_with_options(&pre_jpeg, color_transform, self.limits) else {
                 return Ok(());
@@ -5814,6 +6259,7 @@ impl<'a> Interpreter<'a> {
             }
             jpeg_to_rgba(
                 &jpeg,
+                pdf_cs.as_ref(),
                 decode_arr.as_deref(),
                 color_key_mask.as_deref(),
                 smask_matte,
@@ -5980,6 +6426,9 @@ impl<'a> Interpreter<'a> {
                     let downscale = (src_dx > 1.15 || src_dy > 1.15) && iw > 1 && ih > 1;
                     let half_du = 0.5 * (inv_ctm[0].abs() + inv_ctm[2].abs());
                     let half_dv = 0.5 * (inv_ctm[1].abs() + inv_ctm[3].abs());
+                    let clip_ref = eff_clip
+                        .as_deref()
+                        .map_or(ClipRef::None, |c| c.clip_ref(rx0, ry0, rx1, ry1));
                     for y in ry0..ry1 {
                         let py = y as f64 + 0.5;
                         for x in rx0..rx1 {
@@ -6013,10 +6462,7 @@ impl<'a> Interpreter<'a> {
                                     rgba[(iy * iw + ix) * 4 + 3]
                                 };
                                 if ma > 0 {
-                                    let ca = eff_clip
-                                        .as_ref()
-                                        .map(|c| c.alpha[y * pw + x])
-                                        .unwrap_or(255);
+                                    let ca = clip_ref.at(y * pw, x, y);
                                     mask_buf[y * pw + x] =
                                         ((ma as u16 * ca as u16) / 255) as u8;
                                 }
@@ -6428,6 +6874,33 @@ fn jpx_to_rgba(
         t
     };
     let is_indexed = matches!(pdf_cs, Some(ColorSpace::Indexed { .. }));
+    let lut_1ch: Option<[[u8; 3]; 256]> = if j.channels == 1 {
+        if let Some(cs) = pdf_cs {
+            if !matches!(cs, ColorSpace::DeviceGray | ColorSpace::Indexed { .. }) {
+                let mut lut = [[0u8; 3]; 256];
+                for v in 0..256usize {
+                    let t = apply_dec(v as u8, 0);
+                    let rgb = cs.to_rgb(&[t]);
+                    lut[v] = [
+                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                    ];
+                }
+                Some(lut)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let custom_3ch = j.channels == 3
+        && pdf_cs.is_some_and(|cs| {
+            cs.n_components() == 3 && !matches!(cs, ColorSpace::DeviceRGB)
+        });
 
     for px in j.data.chunks_exact(stride) {
         let a = if j.has_alpha {
@@ -6453,12 +6926,32 @@ fn jpx_to_rgba(
                 continue;
             }
         }
+        if let Some(ref lut) = lut_1ch {
+            let rgb = lut[px[0] as usize];
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+            continue;
+        }
         match j.channels {
             1 => {
                 let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 out.extend_from_slice(&[v, v, v, a]);
             }
             3 => {
+                if custom_3ch {
+                    if let Some(cs) = pdf_cs {
+                        let c0 = apply_dec(px[0], 0);
+                        let c1 = apply_dec(px[1], 1);
+                        let c2 = apply_dec(px[2], 2);
+                        let rgb = cs.to_rgb(&[c0, c1, c2]);
+                        out.extend_from_slice(&[
+                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            a,
+                        ]);
+                        continue;
+                    }
+                }
                 out.extend_from_slice(&[
                     (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     (apply_dec(px[1], 1).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -6491,6 +6984,7 @@ fn jpx_to_rgba(
 
 fn jpeg_to_rgba(
     j: &crate::filter::DecodedJpeg,
+    pdf_cs: Option<&ColorSpace>,
     decode: Option<&[f64]>,
     color_key_mask: Option<&[f64]>,
     smask_matte: Option<(&[f64], u32, u32, &[u8])>,
@@ -6533,6 +7027,31 @@ fn jpeg_to_rgba(
 
     match j.channels {
         1 => {
+            let custom_cs = pdf_cs.filter(|cs| {
+                cs.n_components() == 1 && !matches!(cs, ColorSpace::DeviceGray)
+            });
+            let is_indexed = matches!(custom_cs, Some(ColorSpace::Indexed { .. }));
+            let lut_1ch: Option<[[u8; 3]; 256]> = if smask_matte.is_none() {
+                custom_cs.map(|cs| {
+                    let mut lut = [[0u8; 3]; 256];
+                    for v in 0..256usize {
+                        let sample = if is_indexed && decode.is_none() {
+                            v as f64
+                        } else {
+                            apply_dec(v as u8, 0)
+                        };
+                        let rgb = cs.to_rgb(&[sample]);
+                        lut[v] = [
+                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        ];
+                    }
+                    lut
+                })
+            } else {
+                None
+            };
             for (idx, &g) in j.data.iter().enumerate() {
                 if let Some(mk) = color_key_mask {
                     if mk.len() >= 2 && (g as f64) >= mk[0] && (g as f64) <= mk[1] {
@@ -6540,12 +7059,35 @@ fn jpeg_to_rgba(
                         continue;
                     }
                 }
+                if let Some(ref lut) = lut_1ch {
+                    let rgb = lut[g as usize];
+                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    continue;
+                }
                 let ma = sample_matte_alpha(idx);
-                let v = (unmatte(apply_dec(g, 0), 0, ma) * 255.0 + 0.5) as u8;
-                out.extend_from_slice(&[v, v, v, 255]);
+                if let Some(cs) = custom_cs {
+                    let sample = if is_indexed && decode.is_none() {
+                        g as f64
+                    } else {
+                        unmatte(apply_dec(g, 0), 0, ma)
+                    };
+                    let rgb = cs.to_rgb(&[sample]);
+                    out.extend_from_slice(&[
+                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        255,
+                    ]);
+                } else {
+                    let v = (unmatte(apply_dec(g, 0), 0, ma) * 255.0 + 0.5) as u8;
+                    out.extend_from_slice(&[v, v, v, 255]);
+                }
             }
         }
         3 => {
+            let custom_cs = pdf_cs.filter(|cs| {
+                cs.n_components() == 3 && !matches!(cs, ColorSpace::DeviceRGB)
+            });
             for (idx, c) in j.data.chunks_exact(3).enumerate() {
                 if let Some(mk) = color_key_mask {
                     if mk.len() >= 6
@@ -6561,12 +7103,25 @@ fn jpeg_to_rgba(
                     }
                 }
                 let ma = sample_matte_alpha(idx);
-                out.extend_from_slice(&[
-                    (unmatte(apply_dec(c[0], 0), 0, ma) * 255.0 + 0.5) as u8,
-                    (unmatte(apply_dec(c[1], 1), 1, ma) * 255.0 + 0.5) as u8,
-                    (unmatte(apply_dec(c[2], 2), 2, ma) * 255.0 + 0.5) as u8,
-                    255,
-                ]);
+                let v0 = unmatte(apply_dec(c[0], 0), 0, ma);
+                let v1 = unmatte(apply_dec(c[1], 1), 1, ma);
+                let v2 = unmatte(apply_dec(c[2], 2), 2, ma);
+                if let Some(cs) = custom_cs {
+                    let rgb = cs.to_rgb(&[v0, v1, v2]);
+                    out.extend_from_slice(&[
+                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        255,
+                    ]);
+                } else {
+                    out.extend_from_slice(&[
+                        (v0 * 255.0 + 0.5) as u8,
+                        (v1 * 255.0 + 0.5) as u8,
+                        (v2 * 255.0 + 0.5) as u8,
+                        255,
+                    ]);
+                }
             }
         }
         4 => {
@@ -6623,6 +7178,67 @@ fn decode_raw_image_to_rgba(
     smask_matte: Option<(&[f64], u32, u32, &[u8])>,
 ) -> Vec<u8> {
     let n = (w as usize) * (h as usize);
+    // Fast path for 1-bit DeviceGray (e.g. 2848x4047 CCITT scans in `internet` ampliar):
+    if !is_mask
+        && bpc == 1
+        && matches!(cs, ColorSpace::DeviceGray)
+        && color_key_mask.is_none()
+        && smask_matte.is_none()
+    {
+        use rayon::prelude::*;
+        let (d0, d1) = decode
+            .filter(|d| d.len() >= 2)
+            .map(|d| (d[0], d[1]))
+            .unwrap_or((0.0, 1.0));
+        let v0 = (d0.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let v1 = (d1.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let c0 = [v0, v0, v0, 255u8];
+        let c1 = [v1, v1, v1, 255u8];
+        let w_u = w as usize;
+        let row_bytes = (w_u + 7) / 8;
+        let mut out = vec![0u8; n * 4];
+        out.par_chunks_mut(w_u * 4)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let row_start = y * row_bytes;
+                let full_bytes = w_u / 8;
+                for bx in 0..full_bytes {
+                    let byte = pixels.get(row_start + bx).copied().unwrap_or(0);
+                    let base = bx * 32;
+                    for bit in 0..8 {
+                        let px = if (byte >> (7 - bit)) & 1 != 0 { c1 } else { c0 };
+                        dst_row[base + bit * 4..base + bit * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+                let rem_start = full_bytes * 8;
+                if rem_start < w_u {
+                    let byte = pixels.get(row_start + full_bytes).copied().unwrap_or(0);
+                    for x in rem_start..w_u {
+                        let bit = x - rem_start;
+                        let px = if (byte >> (7 - bit)) & 1 != 0 { c1 } else { c0 };
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+            });
+        return out;
+    }
+    // Fast path for 8-bit DeviceRGB without decode/mask/matte:
+    if !is_mask
+        && bpc == 8
+        && matches!(cs, ColorSpace::DeviceRGB)
+        && decode.is_none()
+        && color_key_mask.is_none()
+        && smask_matte.is_none()
+        && pixels.len() >= n * 3
+    {
+        let mut out = vec![255u8; n * 4];
+        for (dst, src) in out.chunks_exact_mut(4).zip(pixels.chunks_exact(3)) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        return out;
+    }
     let mut out = Vec::with_capacity(n * 4);
     if is_mask {
         let row_bytes = (w as usize + 7) / 8;
@@ -6737,6 +7353,72 @@ fn decode_raw_image_to_rgba(
         }
     }
     out
+}
+
+/// Detect if `path` transformed by `ctm` is a single axis-aligned device-space rectangle.
+/// Returns `Some([min_x, min_y, max_x, max_y])` in device pixels.
+fn path_as_axis_rect_transformed(path: &Path, ctm: [f64; 6]) -> Option<[f64; 4]> {
+    if path.subpath_count() != 1 {
+        return None;
+    }
+    let pts = path.subpath_points(0);
+    let n = pts.len();
+    if n < 4 || n > 5 {
+        return None;
+    }
+    let mut dp = [(0.0f64, 0.0f64); 5];
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        dp[i] = mat_transform_point(ctm, x, y);
+    }
+    let count = if n == 5 {
+        if (dp[4].0 - dp[0].0).abs() > 1e-4 || (dp[4].1 - dp[0].1).abs() > 1e-4 {
+            return None;
+        }
+        4
+    } else {
+        4
+    };
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &dp[..count] {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return None;
+    }
+    // Every consecutive edge must be strictly horizontal or vertical, and all 4 vertices
+    // must lie on the bounding box corners (forming a non-degenerate rectangle).
+    for i in 0..count {
+        let a = dp[i];
+        let b = dp[(i + 1) % count];
+        let dx = (b.0 - a.0).abs();
+        let dy = (b.1 - a.1).abs();
+        if dx > 1e-4 && dy > 1e-4 {
+            return None;
+        }
+        let on_x = (a.0 - min_x).abs() <= 1e-4 || (a.0 - max_x).abs() <= 1e-4;
+        let on_y = (a.1 - min_y).abs() <= 1e-4 || (a.1 - max_y).abs() <= 1e-4;
+        if !(on_x && on_y) {
+            return None;
+        }
+    }
+    // Check signed area != 0 (rules out bowtie/collapsed 2-point figures).
+    let mut area2 = 0.0;
+    for i in 0..count {
+        let a = dp[i];
+        let b = dp[(i + 1) % count];
+        area2 += a.0 * b.1 - b.0 * a.1;
+    }
+    let rect_area = (max_x - min_x) * (max_y - min_y);
+    if rect_area <= 0.0 || (area2.abs() * 0.5 - rect_area).abs() > rect_area * 1e-3 + 1e-3 {
+        return None;
+    }
+    Some([min_x, min_y, max_x, max_y])
 }
 
 #[inline]

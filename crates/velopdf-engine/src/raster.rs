@@ -98,7 +98,9 @@ impl Pixmap {
         let r_in2 = r_in * r_in;
         let r_out = r + 0.7072;
         let r_out2 = r_out * r_out;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| {
+            c.clip_ref(x0 as usize, y0 as usize, x1 as usize, y1 as usize)
+        });
         let fast_opaque = blend_mode == BlendMode::Normal && alpha >= 0.999;
         let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
@@ -109,10 +111,7 @@ impl Pixmap {
             let py_c = y as f64 + 0.5 - cy;
             let py_c2 = py_c * py_c;
             for x in x0 as usize..x1 as usize {
-                let ca_u8 = match clip_slice {
-                    Some(cs) => cs[row_off + x],
-                    None => 255,
-                };
+                let ca_u8 = clip_ref.at(row_off, x, y);
                 if ca_u8 == 0 {
                     continue;
                 }
@@ -222,7 +221,9 @@ impl Pixmap {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| {
+            c.clip_ref(x0 as usize, y0 as usize, x1 as usize, y1 as usize)
+        });
         let fast_opaque = blend_mode == BlendMode::Normal && alpha >= 0.999;
         let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
@@ -251,10 +252,7 @@ impl Pixmap {
                 let base_a = (cov_y * alpha * 255.0 + 0.5) as u32;
                 let paint_range = |pixmap_data: &mut [u8], r_start: usize, r_end: usize| {
                     for x in r_start..r_end {
-                        let ca_u8 = match clip_slice {
-                            Some(cs) => cs[row_off + x],
-                            None => 255,
-                        };
+                        let ca_u8 = clip_ref.at(row_off, x, y);
                         if ca_u8 == 0 {
                             continue;
                         }
@@ -309,12 +307,12 @@ impl Pixmap {
                     paint_range(&mut self.data, x0_u, ix0);
                 }
                 if base_a > 0 {
-                    if clip_slice.is_none() && base_a >= 255 {
+                    if clip_ref.is_none() && base_a >= 255 {
                         let rgba = [sr, sg, sb, 255];
                         for px in self.data[(row_off + ix0) * 4..(row_off + ix1) * 4].chunks_exact_mut(4) {
                             px.copy_from_slice(&rgba);
                         }
-                    } else if clip_slice.is_none() {
+                    } else if clip_ref.is_none() {
                         let inv = 255 - base_a;
                         let sr_a = sr_u32 * base_a + 127;
                         let sg_a = sg_u32 * base_a + 127;
@@ -341,9 +339,8 @@ impl Pixmap {
                             }
                         }
                     } else {
-                        let cs = clip_slice.unwrap();
                         for x in ix0..ix1 {
-                            let ca_u8 = cs[row_off + x];
+                            let ca_u8 = clip_ref.at(row_off, x, y);
                             if ca_u8 == 0 {
                                 continue;
                             }
@@ -388,10 +385,7 @@ impl Pixmap {
                 continue;
             }
             for x in x0_u..x1_u {
-                let ca_u8 = match clip_slice {
-                    Some(cs) => cs[row_off + x],
-                    None => 255,
-                };
+                let ca_u8 = clip_ref.at(row_off, x, y);
                 if ca_u8 == 0 {
                     continue;
                 }
@@ -543,7 +537,7 @@ impl Pixmap {
             return true;
         }
 
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x0, y0, x1, y1));
         let mut cov = [0.0f32; 16];
         let mut xings = [(0.0f64, 0i32); 32];
 
@@ -622,7 +616,253 @@ impl Pixmap {
         let y0_f = y_min as f64;
         let y1_f = y_max as f64;
 
-        let mut edges: Vec<Edge> = Vec::with_capacity(user_path.subpaths.len().saturating_mul(8).min(8_000_000));
+        // Ultra-fast parallel 4×4 subpixel bitmask rasterizer (`u16` per pixel = 2 MB for
+        // 1008×1008): because every thin-stroke quad has positive orientation, NonZero union
+        // is mathematically identical to bitwise OR on the 4×4 subpixel grid, completely
+        // eliminating multi-gigabyte `Vec<Edge>` allocations on `abismo` (millions of rects).
+        let sw = x_max - x_min;
+        let sh = y_max - y_min;
+        if sw * sh <= 4_000_000 && user_path.subpath_count() >= 10_000 {
+            let axis_ctm = (ctm[1].abs() < 1e-12 && ctm[2].abs() < 1e-12)
+                || (ctm[0].abs() < 1e-12 && ctm[3].abs() < 1e-12);
+            let hw_x = if ctm[1].abs() < 1e-12 && ctm[2].abs() < 1e-12 {
+                half_w * ctm[0].abs()
+            } else {
+                half_w * ctm[2].abs()
+            };
+            let hw_y = if ctm[1].abs() < 1e-12 && ctm[2].abs() < 1e-12 {
+                half_w * ctm[3].abs()
+            } else {
+                half_w * ctm[1].abs()
+            };
+            let pts_all = &user_path.points;
+            let spans = &user_path.spans;
+            let x_min_f = x_min as f64;
+            let y_min_f = y_min as f64;
+            let max_sx = (sw * 4) as i32;
+            let max_sy = (sh * 4) as i32;
+            let n_px = sw * sh;
+            let chunk_size = (spans.len() / (rayon::current_num_threads() * 2).max(1)).max(4096);
+
+            let stamp_aabb = |mask: &mut [u16], ax0: f64, ay0: f64, ax1: f64, ay1: f64| {
+                let sy0 = ((ay0 - y_min_f) * 4.0 - 0.5).ceil() as i32;
+                let sy1 = ((ay1 - y_min_f) * 4.0 - 0.5).ceil() as i32;
+                if sy1 <= 0 || sy0 >= max_sy {
+                    return;
+                }
+                let sx0 = ((ax0 - x_min_f) * 4.0 - 0.5).ceil() as i32;
+                let sx1 = ((ax1 - x_min_f) * 4.0 - 0.5).ceil() as i32;
+                if sx1 <= 0 || sx0 >= max_sx {
+                    return;
+                }
+                let sy0 = sy0.max(0) as usize;
+                let sy1 = sy1.min(max_sy) as usize;
+                let sx0 = sx0.max(0) as usize;
+                let sx1 = sx1.min(max_sx) as usize;
+                if sy0 >= sy1 || sx0 >= sx1 {
+                    return;
+                }
+                let py0 = sy0 >> 2;
+                let py1 = (sy1 - 1) >> 2;
+                let px0 = sx0 >> 2;
+                let px1 = (sx1 - 1) >> 2;
+                for py in py0..=py1 {
+                    let sub_y0 = if py == py0 { sy0 & 3 } else { 0 };
+                    let sub_y1 = if py == py1 { ((sy1 - 1) & 3) + 1 } else { 4 };
+                    let mut y_bits = 0u16;
+                    for ry in sub_y0..sub_y1 {
+                        y_bits |= 0xFu16 << (ry * 4);
+                    }
+                    let row_base = py * sw;
+                    if px0 == px1 {
+                        let bx0 = sx0 & 3;
+                        let bx1 = ((sx1 - 1) & 3) + 1;
+                        let x_nibble = ((1u16 << (bx1 - bx0)) - 1) << bx0;
+                        let x_rep = x_nibble | (x_nibble << 4) | (x_nibble << 8) | (x_nibble << 12);
+                        mask[row_base + px0] |= y_bits & x_rep;
+                    } else {
+                        let bx0 = sx0 & 3;
+                        let left_n = ((1u16 << (4 - bx0)) - 1) << bx0;
+                        let left_rep = left_n | (left_n << 4) | (left_n << 8) | (left_n << 12);
+                        mask[row_base + px0] |= y_bits & left_rep;
+                        for px in (px0 + 1)..px1 {
+                            mask[row_base + px] |= y_bits;
+                        }
+                        let bx1 = ((sx1 - 1) & 3) + 1;
+                        let right_n = (1u16 << bx1) - 1;
+                        let right_rep = right_n | (right_n << 4) | (right_n << 8) | (right_n << 12);
+                        mask[row_base + px1] |= y_bits & right_rep;
+                    }
+                }
+            };
+
+            let stamp_quad = |mask: &mut [u16], q: [(f64, f64); 4]| {
+                let min_x = q[0].0.min(q[1].0).min(q[2].0).min(q[3].0);
+                let max_x = q[0].0.max(q[1].0).max(q[2].0).max(q[3].0);
+                let min_y = q[0].1.min(q[1].1).min(q[2].1).min(q[3].1);
+                let max_y = q[0].1.max(q[1].1).max(q[2].1).max(q[3].1);
+                if max_x <= x0_f || min_x >= x1_f || max_y <= y0_f || min_y >= y1_f {
+                    return;
+                }
+                let sy0 = (((min_y - y_min_f) * 4.0 - 0.5).ceil() as i32).max(0) as usize;
+                let sy1 = (((max_y - y_min_f) * 4.0 - 0.5).ceil() as i32).min(max_sy) as usize;
+                if sy0 >= sy1 {
+                    return;
+                }
+                for sy in sy0..sy1 {
+                    let fy = y_min_f + (sy as f64 + 0.5) * 0.25;
+                    let mut xs = [0.0f64; 4];
+                    let mut nx = 0usize;
+                    for e in 0..4 {
+                        let a = q[e];
+                        let b = q[(e + 1) & 3];
+                        let (y0, y1, x0, x1) = if a.1 < b.1 {
+                            (a.1, b.1, a.0, b.0)
+                        } else {
+                            (b.1, a.1, b.0, a.0)
+                        };
+                        if fy >= y0 && fy < y1 {
+                            xs[nx] = x0 + (fy - y0) * ((x1 - x0) / (y1 - y0));
+                            nx += 1;
+                        }
+                    }
+                    if nx >= 2 {
+                        let (mut xl, mut xr) = (xs[0], xs[1]);
+                        if xl > xr {
+                            std::mem::swap(&mut xl, &mut xr);
+                        }
+                        if nx == 4 {
+                            xl = xl.min(xs[2]).min(xs[3]);
+                            xr = xr.max(xs[2]).max(xs[3]);
+                        }
+                        let sx0 = (((xl - x_min_f) * 4.0 - 0.5).ceil() as i32).max(0) as usize;
+                        let sx1 = (((xr - x_min_f) * 4.0 - 0.5).ceil() as i32).min(max_sx) as usize;
+                        if sx0 < sx1 {
+                            let py = sy >> 2;
+                            let ry_shift = (sy & 3) * 4;
+                            let row_base = py * sw;
+                            let px0 = sx0 >> 2;
+                            let px1 = (sx1 - 1) >> 2;
+                            if px0 == px1 {
+                                let bx0 = sx0 & 3;
+                                let bx1 = ((sx1 - 1) & 3) + 1;
+                                let bits = (((1u16 << (bx1 - bx0)) - 1) << bx0) << ry_shift;
+                                mask[row_base + px0] |= bits;
+                            } else {
+                                let bx0 = sx0 & 3;
+                                let left = (((1u16 << (4 - bx0)) - 1) << bx0) << ry_shift;
+                                mask[row_base + px0] |= left;
+                                let full = 0xFu16 << ry_shift;
+                                for px in (px0 + 1)..px1 {
+                                    mask[row_base + px] |= full;
+                                }
+                                let bx1 = ((sx1 - 1) & 3) + 1;
+                                let right = ((1u16 << bx1) - 1) << ry_shift;
+                                mask[row_base + px1] |= right;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let combined_mask: Vec<u16> = spans
+                .par_chunks(chunk_size)
+                .map(|span_chunk| {
+                    let mut mask = vec![0u16; n_px];
+                    for sp in span_chunk {
+                        let n = sp.len;
+                        if n < 2 {
+                            continue;
+                        }
+                        let sp_pts = &pts_all[sp.start..sp.start + n];
+                        let seg_count = if sp.closed { n } else { n - 1 };
+                        for i in 0..seg_count {
+                            let p0 = sp_pts[i];
+                            let p1 = sp_pts[(i + 1) % n];
+                            let dx = p1.0 - p0.0;
+                            let dy = p1.1 - p0.1;
+                            if axis_ctm && (dx.abs() < 1e-9 || dy.abs() < 1e-9) {
+                                if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+                                    continue;
+                                }
+                                let d0 = mat_transform_point(ctm, p0.0, p0.1);
+                                let d1 = mat_transform_point(ctm, p1.0, p1.1);
+                                if (d0.0 - d1.0).abs() < 1e-9 {
+                                    // Vertical segment in device space
+                                    let ay0 = d0.1.min(d1.1);
+                                    let ay1 = d0.1.max(d1.1);
+                                    stamp_aabb(&mut mask, d0.0 - hw_x, ay0, d0.0 + hw_x, ay1);
+                                } else {
+                                    // Horizontal segment in device space
+                                    let ax0 = d0.0.min(d1.0);
+                                    let ax1 = d0.0.max(d1.0);
+                                    stamp_aabb(&mut mask, ax0, d0.1 - hw_y, ax1, d0.1 + hw_y);
+                                }
+                                continue;
+                            }
+                            let len = dx.hypot(dy);
+                            if len < 1e-9 {
+                                continue;
+                            }
+                            let nx = -dy * (half_w / len);
+                            let ny = dx * (half_w / len);
+                            let q0 = mat_transform_point(ctm, p0.0 + nx, p0.1 + ny);
+                            let q1 = mat_transform_point(ctm, p1.0 + nx, p1.1 + ny);
+                            let q2 = mat_transform_point(ctm, p1.0 - nx, p1.1 - ny);
+                            let q3 = mat_transform_point(ctm, p0.0 - nx, p0.1 - ny);
+                            stamp_quad(&mut mask, [q0, q1, q2, q3]);
+                        }
+                    }
+                    mask
+                })
+                .reduce(
+                    || vec![0u16; n_px],
+                    |mut a, b| {
+                        for (da, sb) in a.iter_mut().zip(b.iter()) {
+                            *da |= *sb;
+                        }
+                        a
+                    },
+                );
+
+            let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
+            let slice = &mut self.data[y_min * w * 4..y_max * w * 4];
+            slice
+                .par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(dy, row_data)| {
+                    let mrow = &combined_mask[dy * sw..(dy + 1) * sw];
+                    let mut cov = vec![0.0f32; sw];
+                    let mut any = false;
+                    for (px, &bits) in mrow.iter().enumerate() {
+                        if bits != 0 {
+                            cov[px] = bits.count_ones() as f32 * (1.0 / 16.0);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        composite_row_cov(
+                            y_min + dy,
+                            w,
+                            x_min,
+                            &cov,
+                            row_data,
+                            clip_slice,
+                            color_rgb,
+                            alpha,
+                            blend_mode,
+                            knockout,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                });
+            return;
+        }
+
+        let mut edges: Vec<Edge> =
+            Vec::with_capacity(user_path.subpath_count().saturating_mul(8).min(8_000_000));
         let push_edge = |edges: &mut Vec<Edge>, mut ax: f64, mut ay: f64, mut bx: f64, mut by: f64| {
             if (by - ay).abs() < 1e-12 {
                 return;
@@ -646,15 +886,15 @@ impl Pixmap {
             });
         };
 
-        for sp in &user_path.subpaths {
-            let n = sp.points.len();
+        for (sp_pts, sp_closed) in user_path.iter_subpaths() {
+            let n = sp_pts.len();
             if n < 2 {
                 continue;
             }
-            let seg_count = if sp.closed { n } else { n - 1 };
+            let seg_count = if sp_closed { n } else { n - 1 };
             for i in 0..seg_count {
-                let p0 = sp.points[i];
-                let p1 = sp.points[(i + 1) % n];
+                let p0 = sp_pts[i];
+                let p1 = sp_pts[(i + 1) % n];
                 let dx = p1.0 - p0.0;
                 let dy = p1.1 - p0.1;
                 let len = dx.hypot(dy);
@@ -703,7 +943,7 @@ impl Pixmap {
         let slice = &mut self.data[start_byte..end_byte];
         let x_min_f = x_min as f64;
         let max_sx_f = (sw * SUB_X) as f64;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
 
         // Bucket edges by strip first so each worker thread only touches edges overlapping its 8-row strip!
         let n_strips = ((y_max - y_min) + STRIP_H - 1) / STRIP_H;
@@ -901,8 +1141,8 @@ impl Pixmap {
         clip: Option<&ClipMask>,
         knockout: bool,
         backdrop: Option<&Pixmap>,
-        mut group_alpha: Option<&mut [u8]>,
-        mut group_shape: Option<&mut [u8]>,
+        group_alpha: Option<&mut [u8]>,
+        group_shape: Option<&mut [u8]>,
     ) {
         if path.is_empty() || (!knockout && alpha <= 0.0 && group_shape.is_none()) {
             return;
@@ -939,13 +1179,12 @@ impl Pixmap {
             let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             let px_rgba = [sr, sg, sb, 255u8];
-            let clip_slice = clip.map(|c| c.alpha.as_slice());
-            for y in y_min..y_max {
-                let row_off = y * w;
-                let dst_row = &mut self.data[row_off * 4..(row_off + w) * 4];
-                if let Some(cs) = clip_slice {
+            let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
+            let fill_row = |y: usize, dst_row: &mut [u8]| {
+                if !clip_ref.is_none() {
+                    let row_off = y * w;
                     for x in x_min..x_max {
-                        let ca = cs[row_off + x];
+                        let ca = clip_ref.at(row_off, x, y);
                         if ca == 0 {
                             continue;
                         }
@@ -979,10 +1218,20 @@ impl Pixmap {
                         }
                     }
                 } else {
-                    for x in x_min..x_max {
-                        let off = x * 4;
-                        dst_row[off..off + 4].copy_from_slice(&px_rgba);
+                    for chunk in dst_row[x_min * 4..x_max * 4].chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px_rgba);
                     }
+                }
+            };
+            let slice = &mut self.data[y_min * w * 4..y_max * w * 4];
+            if (y_max - y_min) * (x_max - x_min) >= 262_144 && (y_max - y_min) >= 32 {
+                slice
+                    .par_chunks_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(dy, dst_row)| fill_row(y_min + dy, dst_row));
+            } else {
+                for (dy, dst_row) in slice.chunks_mut(w * 4).enumerate() {
+                    fill_row(y_min + dy, dst_row);
                 }
             }
             return;
@@ -993,17 +1242,173 @@ impl Pixmap {
             return;
         }
 
-        let row_count = y_max - y_min;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        self.fill_edges_ex(
+            &edges,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            rule,
+            color_rgb,
+            alpha,
+            blend_mode,
+            clip,
+            knockout,
+            backdrop,
+            group_alpha,
+            group_shape,
+        );
+    }
 
-        // Fast O(E + W) 4x4 subpixel prefix-sum rasterizer for massive paths (e.g. `ovillo` with
-        // 1M edges): avoids O(E log E) crossing sorting completely while running strips in parallel.
+    /// Zero-`dev_path`-alloc transformed fill: builds clipped device-space edges directly
+    /// from `user_path` + `ctm` and rasterizes via the strip-bucketed parallel rasterizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_path_transformed(
+        &mut self,
+        user_path: &Path,
+        ctm: [f64; 6],
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+        backdrop: Option<&Pixmap>,
+        group_alpha: Option<&mut [u8]>,
+        group_shape: Option<&mut [u8]>,
+    ) {
+        if user_path.is_empty() || (!knockout && alpha <= 0.0 && group_shape.is_none()) {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (mut x_min, mut y_min, mut x_max, mut y_max) = if let Some(c) = clip {
+            (c.bx0, c.by0, c.bx1, c.by1)
+        } else {
+            (0, 0, w, h)
+        };
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        let clip_y0 = y_min as f64;
+        let clip_y1 = y_max as f64;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut edges = Vec::with_capacity(user_path.total_points().min(8_000_000));
+        for (sp_pts, _) in user_path.iter_subpaths() {
+            let n = sp_pts.len();
+            if n < 2 {
+                continue;
+            }
+            let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
+            let mut prev = first;
+            for i in 0..n {
+                let next = if i + 1 < n {
+                    mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
+                } else {
+                    first
+                };
+                let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
+                prev = next;
+                if (y1 - y0).abs() < 1e-12 {
+                    continue;
+                }
+                let dir = if y1 > y0 {
+                    1
+                } else {
+                    std::mem::swap(&mut x0, &mut x1);
+                    std::mem::swap(&mut y0, &mut y1);
+                    -1
+                };
+                if y1 <= clip_y0 || y0 >= clip_y1 {
+                    continue;
+                }
+                min_x = min_x.min(x0).min(x1);
+                max_x = max_x.max(x0).max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                edges.push(Edge {
+                    x0,
+                    y0,
+                    y1,
+                    dir,
+                    inv_slope: (x1 - x0) / (y1 - y0),
+                });
+            }
+        }
+        if edges.is_empty() {
+            return;
+        }
+        x_min = x_min.max((min_x.floor() as isize).clamp(0, w as isize) as usize);
+        x_max = x_max.min((max_x.ceil() as isize).clamp(0, w as isize) as usize);
+        y_min = y_min.max((min_y.floor() as isize).clamp(0, h as isize) as usize);
+        y_max = y_max.min((max_y.ceil() as isize).clamp(0, h as isize) as usize);
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        self.fill_edges_ex(
+            &edges,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            rule,
+            color_rgb,
+            alpha,
+            blend_mode,
+            clip,
+            knockout,
+            backdrop,
+            group_alpha,
+            group_shape,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_edges_ex(
+        &mut self,
+        edges: &[Edge],
+        x_min: usize,
+        x_max: usize,
+        y_min: usize,
+        y_max: usize,
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip: Option<&ClipMask>,
+        knockout: bool,
+        backdrop: Option<&Pixmap>,
+        mut group_alpha: Option<&mut [u8]>,
+        mut group_shape: Option<&mut [u8]>,
+    ) {
+        let w = self.width as usize;
+        let track_group = group_alpha.is_some() || group_shape.is_some();
+        let row_count = y_max - y_min;
+        let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
+
+        // Fast O(E + W) strip-bucketed 4x4 subpixel prefix-sum rasterizer for massive paths
+        // (e.g. `abismo`, `ovillo` with millions of edges): buckets edges once in O(E) so each
+        // 8-row parallel strip only touches edges that actually overlap it.
         if !track_group && edges.len() >= 2048 && row_count >= 8 {
             const STRIP_H: usize = 8;
             const SUB_X: usize = 4;
             const SUB_Y: usize = 4;
             let sw = x_max - x_min;
             let stride = sw * SUB_X + 1;
+            let n_strips = (row_count + STRIP_H - 1) / STRIP_H;
+            let mut strip_edges: Vec<Vec<u32>> = vec![Vec::new(); n_strips];
+            for (ei, e) in edges.iter().enumerate() {
+                let s0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / STRIP_H;
+                let s1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / STRIP_H)
+                    .min(n_strips - 1);
+                for slot in &mut strip_edges[s0.min(n_strips - 1)..=s1] {
+                    slot.push(ei as u32);
+                }
+            }
+
             let start_byte = y_min * w * 4;
             let end_byte = y_max * w * 4;
             let slice = &mut self.data[start_byte..end_byte];
@@ -1014,6 +1419,10 @@ impl Pixmap {
                 .par_chunks_mut(w * 4 * STRIP_H)
                 .enumerate()
                 .for_each(|(si, strip_data)| {
+                    let idxs = &strip_edges[si];
+                    if idxs.is_empty() {
+                        return;
+                    }
                     let sy0 = y_min + si * STRIP_H;
                     let sh = strip_data.len() / (w * 4);
                     let sy1 = sy0 + sh;
@@ -1025,7 +1434,8 @@ impl Pixmap {
                     match rule {
                         FillRule::EvenOdd => {
                             let mut parity = vec![0u8; total_sub_y * stride];
-                            for e in &edges {
+                            for &ei in idxs {
+                                let e = &edges[ei as usize];
                                 if e.y1 <= sy0_f || e.y0 >= sy1_f {
                                     continue;
                                 }
@@ -1090,7 +1500,8 @@ impl Pixmap {
                         }
                         FillRule::NonZero => {
                             let mut wind = vec![0i32; total_sub_y * stride];
-                            for e in &edges {
+                            for &ei in idxs {
+                                let e = &edges[ei as usize];
                                 if e.y1 <= sy0_f || e.y0 >= sy1_f {
                                     continue;
                                 }
@@ -1182,8 +1593,8 @@ impl Pixmap {
         let end_byte = y_max * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
         let parallel = !track_group
-            && row_count >= 64
-            && (edges.len() >= 128 || (row_count >= 128 && (x_max - x_min) >= 512));
+            && row_count >= 48
+            && (edges.len() >= 48 || row_count.saturating_mul(x_max - x_min) >= 32_768);
         if use_buckets && !track_group {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
@@ -1328,7 +1739,14 @@ impl Pixmap {
         let copy_h = src.height.min(self.height - dst_y) as usize;
         let dw = self.width as usize;
         let sw = src.width as usize;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| {
+            c.clip_ref(
+                dst_x as usize,
+                dst_y as usize,
+                dst_x as usize + copy_w,
+                dst_y as usize + copy_h,
+            )
+        });
 
         for sy in 0..copy_h {
             let dy = dst_y as usize + sy;
@@ -1337,9 +1755,7 @@ impl Pixmap {
             for sx in 0..copy_w {
                 let soff = (src_row_off + sx) * 4;
                 let dx = dst_x as usize + sx;
-                let ca = clip_slice
-                    .map(|cs| cs[dst_row_off + dx] as f32 / 255.0)
-                    .unwrap_or(1.0);
+                let ca = clip_ref.at(dst_row_off, dx, dy) as f32 / 255.0;
                 if ca <= 0.0005 {
                     continue;
                 }
@@ -1569,7 +1985,7 @@ impl Pixmap {
 
         let iw = img_w as usize;
         let ih = img_h as usize;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x0, y0, x1, y1));
 
         // Compute source pixel footprint per device pixel to enable box area-averaging
         // when downscaling (prevents aliasing/moiré on downscaled 1-bit masks and bitmaps).
@@ -1685,9 +2101,7 @@ impl Pixmap {
                             img_rgba[ioff + 3] as f32 / 255.0,
                         )
                     };
-                    let ca = clip_slice
-                        .map(|cs| cs[row_off + x] as f32 / 255.0)
-                        .unwrap_or(1.0);
+                    let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
                     let mask_a = match hi_mask {
                         Some((mw, mh, mbuf)) if mask_downscale => {
                             let mw_u = mw as usize;
@@ -1794,12 +2208,12 @@ impl Pixmap {
             return;
         };
         let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        let mask_ref = mask.clip_ref(x0, y0, x1, y1);
         for y in y0..y1 {
             let row_off = y * w;
-            let arow = &mask.alpha[row_off..row_off + w];
             let drow = &mut self.data[row_off * 4..(row_off + w) * 4];
             for x in x0..x1 {
-                let ca = arow[x];
+                let ca = mask_ref.at(row_off, x, y);
                 if ca == 0 {
                     continue;
                 }
@@ -1875,7 +2289,102 @@ impl Pixmap {
         let iw = src.width as usize;
         let ih = src.height as usize;
         let src_data = src.data.as_slice();
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x0, y0, x1, y1));
+
+        // Fast exact 1:1 axis-aligned integer blit (e.g. cached Form XObject `pergamino` cenefa):
+        // mat maps (0,1)->(ox, oy) and (1,0)->(ox + iw, oy + ih) with exact 1:1 pixel alignment.
+        if mode == BlendMode::Normal
+            && alpha >= 0.999
+            && mat[1].abs() < 1e-6
+            && mat[2].abs() < 1e-6
+            && (mat[0] - iw as f64).abs() < 1e-3
+            && (mat[3] + ih as f64).abs() < 1e-3
+        {
+            let ox_f = mat[4];
+            let oy_f = mat[5] + mat[3];
+            let ox_i = ox_f.round() as isize;
+            let oy_i = oy_f.round() as isize;
+            if (ox_f - ox_i as f64).abs() < 1e-3 && (oy_f - oy_i as f64).abs() < 1e-3 {
+                let blit_row = |y: usize, row_data: &mut [u8]| {
+                    let sy = y as isize - oy_i;
+                    if sy < 0 || sy >= ih as isize {
+                        return;
+                    }
+                    let srow_off = (sy as usize) * iw;
+                    let drow_off = y * w;
+                    for x in x0..x1 {
+                        let sx = x as isize - ox_i;
+                        if sx < 0 || sx >= iw as isize {
+                            continue;
+                        }
+                        let soff = (srow_off + sx as usize) * 4;
+                        let sa0 = src_data[soff + 3];
+                        if sa0 == 0 {
+                            continue;
+                        }
+                        let ca = clip_ref.at(drow_off, x, y);
+                        if ca == 0 {
+                            continue;
+                        }
+                        let a = if ca == 255 {
+                            sa0 as u32
+                        } else {
+                            (sa0 as u32 * ca as u32 + 127) / 255
+                        };
+                        if a == 0 {
+                            continue;
+                        }
+                        let doff = x * 4;
+                        if a == 255 {
+                            row_data[doff] = src_data[soff];
+                            row_data[doff + 1] = src_data[soff + 1];
+                            row_data[doff + 2] = src_data[soff + 2];
+                            row_data[doff + 3] = 255;
+                        } else {
+                            let da = row_data[doff + 3] as u32;
+                            if da == 255 {
+                                let inv = 255 - a;
+                                row_data[doff] =
+                                    ((src_data[soff] as u32 * a + row_data[doff] as u32 * inv + 127) / 255) as u8;
+                                row_data[doff + 1] =
+                                    ((src_data[soff + 1] as u32 * a + row_data[doff + 1] as u32 * inv + 127) / 255) as u8;
+                                row_data[doff + 2] =
+                                    ((src_data[soff + 2] as u32 * a + row_data[doff + 2] as u32 * inv + 127) / 255) as u8;
+                                row_data[doff + 3] = 255;
+                            } else if da == 0 {
+                                row_data[doff] = src_data[soff];
+                                row_data[doff + 1] = src_data[soff + 1];
+                                row_data[doff + 2] = src_data[soff + 2];
+                                row_data[doff + 3] = a as u8;
+                            } else {
+                                let dw = (da * (255 - a) + 127) / 255;
+                                let out_a = (a + dw).max(1);
+                                let half = out_a / 2;
+                                row_data[doff] =
+                                    ((src_data[soff] as u32 * a + row_data[doff] as u32 * dw + half) / out_a).min(255) as u8;
+                                row_data[doff + 1] =
+                                    ((src_data[soff + 1] as u32 * a + row_data[doff + 1] as u32 * dw + half) / out_a).min(255) as u8;
+                                row_data[doff + 2] =
+                                    ((src_data[soff + 2] as u32 * a + row_data[doff + 2] as u32 * dw + half) / out_a).min(255) as u8;
+                                row_data[doff + 3] = out_a.min(255) as u8;
+                            }
+                        }
+                    }
+                };
+                let slice = &mut self.data[y0 * w * 4..y1 * w * 4];
+                if y1 - y0 >= 64 {
+                    slice
+                        .par_chunks_mut(w * 4)
+                        .enumerate()
+                        .for_each(|(dy, row)| blit_row(y0 + dy, row));
+                } else {
+                    for (dy, row) in slice.chunks_mut(w * 4).enumerate() {
+                        blit_row(y0 + dy, row);
+                    }
+                }
+                return;
+            }
+        }
 
         let src_dx = (inv[0].abs() + inv[2].abs()) * iw as f64;
         let src_dy = (inv[1].abs() + inv[3].abs()) * ih as f64;
@@ -1887,16 +2396,11 @@ impl Pixmap {
             let row_off = y * w;
             let py = y as f64 + 0.5;
             for x in x0..x1 {
-                let ca = match clip_slice {
-                    Some(cs) => {
-                        let b = cs[row_off + x];
-                        if b == 0 {
-                            continue;
-                        }
-                        b as f32 / 255.0
-                    }
-                    None => 1.0,
-                };
+                let ca_u8 = clip_ref.at(row_off, x, y);
+                if ca_u8 == 0 {
+                    continue;
+                }
+                let ca = ca_u8 as f32 / 255.0;
                 let px = x as f64 + 0.5;
                 let (u, v) = mat_transform_point(inv, px, py);
                 let (sr, sg, sb, sa_img) = if downscale {
@@ -2037,7 +2541,7 @@ impl Pixmap {
         let tw = tile.width as usize;
         let th = tile.height as usize;
         let tile_data = tile.data.as_slice();
-        let mask_slice = mask.alpha.as_slice();
+        let mask_ref = mask.clip_ref(x0, y0, x1, y1);
         let bb_x0 = bbox[0];
         let bb_y0 = bbox[1];
         let bb_x1 = bbox[2];
@@ -2055,7 +2559,7 @@ impl Pixmap {
         let paint_row = |y: usize, row_data: &mut [u8]| {
             let row_off = y * w;
             for x in x0..x1 {
-                let ca_u8 = mask_slice[row_off + x];
+                let ca_u8 = mask_ref.at(row_off, x, y);
                 if ca_u8 == 0 {
                     continue;
                 }
@@ -2172,11 +2676,85 @@ fn sample_premul_bilinear(data: &[u8], iw: usize, ih: usize, fx: f64, fy: f64) -
 /// 8-bit alpha clipping mask intersected in-place with an incrementally maintained
 /// active bounding box `(bx0..bx1, by0..by1)`, per-row active spans `(row_x0, row_x1)`,
 /// and a list of partial-alpha border pixels (`0 < alpha < 255`) for O(perimeter) clips & fills.
+/// Lightweight read-only clip coverage sampler (zero-allocation for axis-aligned rect clips).
+#[derive(Clone, Copy)]
+pub enum ClipRef<'a> {
+    None,
+    Mask(&'a [u8]),
+    Rect {
+        bx0: usize,
+        bx1: usize,
+        by0: usize,
+        by1: usize,
+        cov_l: u8,
+        cov_r: u8,
+        cov_t: u8,
+        cov_b: u8,
+    },
+}
+
+impl ClipRef<'_> {
+    #[inline(always)]
+    pub fn is_none(&self) -> bool {
+        matches!(self, ClipRef::None)
+    }
+
+    #[inline(always)]
+    pub fn at(&self, row_off: usize, x: usize, y: usize) -> u8 {
+        match *self {
+            ClipRef::None => 255,
+            ClipRef::Mask(s) => s[row_off + x],
+            ClipRef::Rect {
+                bx0,
+                bx1,
+                by0,
+                by1,
+                cov_l,
+                cov_r,
+                cov_t,
+                cov_b,
+            } => {
+                if x < bx0 || x >= bx1 || y < by0 || y >= by1 {
+                    return 0;
+                }
+                let mut a = if x == bx0 {
+                    cov_l as u32
+                } else if x + 1 == bx1 {
+                    cov_r as u32
+                } else {
+                    255
+                };
+                if y == by0 {
+                    if cov_t != 255 {
+                        a = (a * cov_t as u32 + 127) / 255;
+                    }
+                } else if y + 1 == by1 && cov_b != 255 {
+                    a = (a * cov_b as u32 + 127) / 255;
+                }
+                a as u8
+            }
+        }
+    }
+}
+
+#[inline]
+fn rect_subpixel_cov_1d(p: usize, lo: f64, hi: f64) -> u8 {
+    let mut hits = 0u32;
+    for s in 0..4 {
+        let c = p as f64 + (s as f64 + 0.5) * 0.25;
+        if c >= lo && c < hi {
+            hits += 1;
+        }
+    }
+    ((hits * 255 + 2) / 4) as u8
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipMask {
     pub width: u32,
     pub height: u32,
     pub alpha: Vec<u8>,
+    pub rect_f: Option<[f64; 4]>,
     pub bx0: usize,
     pub by0: usize,
     pub bx1: usize,
@@ -2188,20 +2766,38 @@ pub struct ClipMask {
 
 impl ClipMask {
     pub fn full(width: u32, height: u32) -> Option<Self> {
-        let len = (width as usize).checked_mul(height as usize)?;
-        let w16 = width.min(u16::MAX as u32) as u16;
+        let _ = (width as usize).checked_mul(height as usize)?;
         Some(Self {
             width,
             height,
-            alpha: vec![255u8; len],
+            alpha: Vec::new(),
+            rect_f: Some([0.0, 0.0, width as f64, height as f64]),
             bx0: 0,
             by0: 0,
             bx1: width as usize,
             by1: height as usize,
-            row_x0: vec![0u16; height as usize],
-            row_x1: vec![w16; height as usize],
+            row_x0: Vec::new(),
+            row_x1: Vec::new(),
             partial_pixels: Vec::new(),
         })
+    }
+
+    pub fn from_rect(width: u32, height: u32, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> Self {
+        let mut m = Self {
+            width,
+            height,
+            alpha: Vec::new(),
+            rect_f: Some([0.0, 0.0, width as f64, height as f64]),
+            bx0: 0,
+            by0: 0,
+            bx1: width as usize,
+            by1: height as usize,
+            row_x0: Vec::new(),
+            row_x1: Vec::new(),
+            partial_pixels: Vec::new(),
+        };
+        m.intersect_axis_rect(rx0, ry0, rx1, ry1);
+        m
     }
 
     pub fn from_alpha(width: u32, height: u32, alpha: Vec<u8>) -> Self {
@@ -2210,6 +2806,7 @@ impl ClipMask {
             width,
             height,
             alpha,
+            rect_f: None,
             bx0: 0,
             by0: 0,
             bx1: width as usize,
@@ -2225,6 +2822,192 @@ impl ClipMask {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.bx0 >= self.bx1 || self.by0 >= self.by1
+    }
+
+    #[inline]
+    pub fn is_rect_only(&self) -> bool {
+        self.alpha.is_empty()
+    }
+
+    /// O(1) zero-allocation intersection with an axis-aligned device-space rectangle
+    /// when this clip mask is not yet materialized. Returns `true` if handled in place.
+    pub fn intersect_axis_rect(&mut self, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> bool {
+        if !self.alpha.is_empty() {
+            return false;
+        }
+        let Some([cx0, cy0, cx1, cy1]) = self.rect_f else {
+            return true; // already empty
+        };
+        let nx0 = cx0.max(rx0).max(0.0);
+        let ny0 = cy0.max(ry0).max(0.0);
+        let nx1 = cx1.min(rx1).min(self.width as f64);
+        let ny1 = cy1.min(ry1).min(self.height as f64);
+        if nx0 >= nx1 || ny0 >= ny1 {
+            self.rect_f = None;
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            return true;
+        }
+        let mut bx0 = (nx0.floor() as usize).min(self.width as usize);
+        let mut bx1 = (nx1.ceil() as usize).min(self.width as usize);
+        let mut by0 = (ny0.floor() as usize).min(self.height as usize);
+        let mut by1 = (ny1.ceil() as usize).min(self.height as usize);
+        while bx0 < bx1 && rect_subpixel_cov_1d(bx0, nx0, nx1) == 0 {
+            bx0 += 1;
+        }
+        while bx1 > bx0 && rect_subpixel_cov_1d(bx1 - 1, nx0, nx1) == 0 {
+            bx1 -= 1;
+        }
+        while by0 < by1 && rect_subpixel_cov_1d(by0, ny0, ny1) == 0 {
+            by0 += 1;
+        }
+        while by1 > by0 && rect_subpixel_cov_1d(by1 - 1, ny0, ny1) == 0 {
+            by1 -= 1;
+        }
+        if bx0 >= bx1 || by0 >= by1 {
+            self.rect_f = None;
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+        } else {
+            self.rect_f = Some([nx0, ny0, nx1, ny1]);
+            self.bx0 = bx0;
+            self.by0 = by0;
+            self.bx1 = bx1;
+            self.by1 = by1;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn clip_ref(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> ClipRef<'_> {
+        if !self.alpha.is_empty() {
+            return ClipRef::Mask(&self.alpha);
+        }
+        let Some([rx0, ry0, rx1, ry1]) = self.rect_f else {
+            return ClipRef::Rect {
+                bx0: 0,
+                bx1: 0,
+                by0: 0,
+                by1: 0,
+                cov_l: 0,
+                cov_r: 0,
+                cov_t: 0,
+                cov_b: 0,
+            };
+        };
+        if self.bx0 >= self.bx1 || self.by0 >= self.by1 {
+            return ClipRef::Rect {
+                bx0: 0,
+                bx1: 0,
+                by0: 0,
+                by1: 0,
+                cov_l: 0,
+                cov_r: 0,
+                cov_t: 0,
+                cov_b: 0,
+            };
+        }
+        let cov_l = rect_subpixel_cov_1d(self.bx0, rx0, rx1);
+        let cov_r = rect_subpixel_cov_1d(self.bx1 - 1, rx0, rx1);
+        let cov_t = rect_subpixel_cov_1d(self.by0, ry0, ry1);
+        let cov_b = rect_subpixel_cov_1d(self.by1 - 1, ry0, ry1);
+        // Fast path: if the drawn bbox lies strictly inside the opaque interior of the rect,
+        // no per-pixel clip lookup is needed at all!
+        let inside_x = (x0 > self.bx0 || (x0 >= self.bx0 && cov_l == 255))
+            && (x1 < self.bx1 || (x1 <= self.bx1 && cov_r == 255));
+        let inside_y = (y0 > self.by0 || (y0 >= self.by0 && cov_t == 255))
+            && (y1 < self.by1 || (y1 <= self.by1 && cov_b == 255));
+        if inside_x && inside_y {
+            return ClipRef::None;
+        }
+        ClipRef::Rect {
+            bx0: self.bx0,
+            bx1: self.bx1,
+            by0: self.by0,
+            by1: self.by1,
+            cov_l,
+            cov_r,
+            cov_t,
+            cov_b,
+        }
+    }
+
+    #[inline]
+    pub fn clip_ref_all(&self) -> ClipRef<'_> {
+        self.clip_ref(0, 0, self.width as usize, self.height as usize)
+    }
+
+    /// Lazily materialize `alpha`, `row_x0`, `row_x1`, and `partial_pixels` from `rect_f`.
+    pub fn materialize(&mut self) {
+        if !self.alpha.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let Some(len) = w.checked_mul(h) else {
+            return;
+        };
+        let w16 = self.width.min(u16::MAX as u32) as u16;
+        self.alpha = vec![0u8; len];
+        self.row_x0 = vec![w16; h];
+        self.row_x1 = vec![0u16; h];
+        self.partial_pixels.clear();
+        let Some([rx0, ry0, rx1, ry1]) = self.rect_f.take() else {
+            return;
+        };
+        if self.bx0 >= self.bx1 || self.by0 >= self.by1 {
+            return;
+        }
+        let cov_l = rect_subpixel_cov_1d(self.bx0, rx0, rx1);
+        let cov_r = rect_subpixel_cov_1d(self.bx1 - 1, rx0, rx1);
+        let cov_t = rect_subpixel_cov_1d(self.by0, ry0, ry1);
+        let cov_b = rect_subpixel_cov_1d(self.by1 - 1, ry0, ry1);
+        let bx0_16 = self.bx0.min(u16::MAX as usize) as u16;
+        let bx1_16 = self.bx1.min(u16::MAX as usize) as u16;
+        for y in self.by0..self.by1 {
+            let cy = if y == self.by0 {
+                cov_t
+            } else if y + 1 == self.by1 {
+                cov_b
+            } else {
+                255
+            };
+            if cy == 0 {
+                continue;
+            }
+            self.row_x0[y] = bx0_16;
+            self.row_x1[y] = bx1_16;
+            let row_off = y * w;
+            if cy == 255 && cov_l == 255 && cov_r == 255 {
+                self.alpha[row_off + self.bx0..row_off + self.bx1].fill(255);
+            } else {
+                if self.bx0 + 1 < self.bx1 {
+                    let mid = cy;
+                    self.alpha[row_off + self.bx0 + 1..row_off + self.bx1 - 1].fill(mid);
+                    if mid < 255 {
+                        for x in self.bx0 + 1..self.bx1 - 1 {
+                            self.partial_pixels.push((row_off + x) as u32);
+                        }
+                    }
+                }
+                let al = ((cov_l as u32 * cy as u32 + 127) / 255) as u8;
+                self.alpha[row_off + self.bx0] = al;
+                if al > 0 && al < 255 {
+                    self.partial_pixels.push((row_off + self.bx0) as u32);
+                }
+                if self.bx1 - 1 > self.bx0 {
+                    let ar = ((cov_r as u32 * cy as u32 + 127) / 255) as u8;
+                    self.alpha[row_off + self.bx1 - 1] = ar;
+                    if ar > 0 && ar < 255 {
+                        self.partial_pixels.push((row_off + self.bx1 - 1) as u32);
+                    }
+                }
+            }
+        }
     }
 
     /// Paint an opaque RGBA color immediately onto all partial-alpha border pixels (`0 < alpha < 255`),
@@ -2289,6 +3072,20 @@ impl ClipMask {
             return;
         }
         let w = self.width as usize;
+        if self.alpha.is_empty() {
+            let cr = self.clip_ref(self.bx0, self.by0, self.bx1, self.by1);
+            for y in self.by0..self.by1 {
+                let row_off = y * w;
+                let drow = &mut pixmap.data[row_off * 4..(row_off + w) * 4];
+                for x in self.bx0..self.bx1 {
+                    if cr.at(row_off, x, y) == 255 {
+                        let off = x * 4;
+                        drow[off..off + 4].copy_from_slice(&rgba);
+                    }
+                }
+            }
+            return;
+        }
         let use_rows = self.width <= u16::MAX as u32;
         for y in self.by0..self.by1 {
             let (rx0, rx1) = if use_rows {
@@ -2370,6 +3167,17 @@ impl ClipMask {
     }
 
     fn clear_all_with_flush(&mut self, mut pending: Option<(&mut Pixmap, [u8; 4])>) {
+        if self.alpha.is_empty() {
+            if let Some((ref mut pix, rgba)) = pending {
+                self.flush_interior_fill(pix, rgba);
+            }
+            self.rect_f = None;
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
+            return;
+        }
         let w = self.width as usize;
         let w16 = self.width.min(u16::MAX as u32) as u16;
         let use_rows = self.width <= u16::MAX as u32;
@@ -2421,6 +3229,7 @@ impl ClipMask {
         if self.is_empty() {
             return;
         }
+        self.materialize();
         let w = self.width as usize;
         let h = self.height as usize;
         let w16 = self.width.min(u16::MAX as u32) as u16;
@@ -2828,6 +3637,7 @@ impl ClipMask {
         if self.is_empty() {
             return;
         }
+        self.materialize();
         let w = self.width as usize;
         for y in self.by0..self.by1 {
             let off = y * w;
@@ -2877,17 +3687,14 @@ impl ClipMask {
         let mut any_pts = false;
         let clip_y0_f = clip_y0 as f64;
         let clip_y1_f = clip_y1 as f64;
-        let mut total_pts = 0usize;
-        for sp in &path.subpaths {
-            total_pts += sp.points.len();
-        }
+        let total_pts = path.total_points();
         let mut edges = Vec::with_capacity(total_pts);
-        for sp in &path.subpaths {
-            let n = sp.points.len();
+        for (sp_pts, _) in path.iter_subpaths() {
+            let n = sp_pts.len();
             if n < 2 {
                 continue;
             }
-            let (mut px, mut py) = mat_transform_point(ctm, sp.points[0].0, sp.points[0].1);
+            let (mut px, mut py) = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
             let first = (px, py);
             min_x = min_x.min(px);
             min_y = min_y.min(py);
@@ -2896,7 +3703,7 @@ impl ClipMask {
             any_pts = true;
             for i in 0..n {
                 let (nx, ny) = if i + 1 < n {
-                    let p = mat_transform_point(ctm, sp.points[i + 1].0, sp.points[i + 1].1);
+                    let p = mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1);
                     min_x = min_x.min(p.0);
                     min_y = min_y.min(p.1);
                     max_x = max_x.max(p.0);
@@ -3010,6 +3817,7 @@ impl ClipMask {
             }
             return;
         }
+        self.materialize();
 
         let w = self.width as usize;
         let use_rows = self.width <= u16::MAX as u32;
@@ -4079,7 +4887,7 @@ fn composite_row_cov(
     x_min: usize,
     cov: &[f32],
     row_data: &mut [u8],
-    clip_slice: Option<&[u8]>,
+    clip_slice: ClipRef<'_>,
     color_rgb: [f32; 3],
     alpha: f32,
     blend_mode: BlendMode,
@@ -4108,15 +4916,14 @@ fn composite_row_cov(
                 continue;
             }
             let x = x_min + dx;
-            let a_u32 = match clip_slice {
-                Some(cs) => {
-                    let ca = cs[row_off + x];
-                    if ca == 0 {
-                        continue;
-                    }
-                    ((c * src_a_255 * (ca as f32 * (1.0 / 255.0))) + 0.5) as u32
+            let a_u32 = if clip_slice.is_none() {
+                ((c * src_a_255) + 0.5) as u32
+            } else {
+                let ca = clip_slice.at(row_off, x, y);
+                if ca == 0 {
+                    continue;
                 }
-                None => ((c * src_a_255) + 0.5) as u32,
+                ((c * src_a_255 * (ca as f32 * (1.0 / 255.0))) + 0.5) as u32
             };
             if a_u32 == 0 {
                 continue;
@@ -4164,9 +4971,10 @@ fn composite_row_cov(
             continue;
         }
         let x = x_min + dx;
-        let clip_a = match clip_slice {
-            Some(cs) => cs[row_off + x] as f32 / 255.0,
-            None => 1.0,
+        let clip_a = if clip_slice.is_none() {
+            1.0
+        } else {
+            clip_slice.at(row_off, x, y) as f32 / 255.0
         };
         let m = (c * clip_a).clamp(0.0, 1.0);
         if m <= 0.0005 {
@@ -4280,10 +5088,10 @@ pub(crate) fn path_covers_rect_transformed(
     x1: f64,
     y1: f64,
 ) -> bool {
-    if path.subpaths.len() != 1 {
+    if path.subpath_count() != 1 {
         return false;
     }
-    let pts = &path.subpaths[0].points;
+    let pts = path.subpath_points(0);
     let n = pts.len();
     let m = if n == 5 && (pts[0].0 - pts[4].0).abs() < 1e-6 && (pts[0].1 - pts[4].1).abs() < 1e-6 {
         4
@@ -4326,10 +5134,10 @@ pub(crate) fn path_covers_rect_transformed(
 }
 
 pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-    if path.subpaths.len() != 1 {
+    if path.subpath_count() != 1 {
         return false;
     }
-    let pts = &path.subpaths[0].points;
+    let pts = path.subpath_points(0);
     let n = pts.len();
     // Accept 4-point (or 5-point closed) axis-aligned non-degenerate rectangle.
     let m = if n == 5 && (pts[0].0 - pts[4].0).abs() < 1e-6 && (pts[0].1 - pts[4].1).abs() < 1e-6 {
@@ -4368,16 +5176,16 @@ pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) 
 }
 
 fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {
-    let mut edges = Vec::new();
-    for sp in &path.subpaths {
-        let n = sp.points.len();
+    let mut edges = Vec::with_capacity(path.total_points());
+    for (sp_pts, _) in path.iter_subpaths() {
+        let n = sp_pts.len();
         if n < 2 {
             continue;
         }
         // PDF implicitly closes open subpaths when filling.
         for i in 0..n {
-            let (mut x0, mut y0) = sp.points[i];
-            let (mut x1, mut y1) = sp.points[(i + 1) % n];
+            let (mut x0, mut y0) = sp_pts[i];
+            let (mut x1, mut y1) = sp_pts[(i + 1) % n];
             if (y1 - y0).abs() < 1e-12 {
                 continue;
             }

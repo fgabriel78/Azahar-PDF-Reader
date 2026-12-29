@@ -9,7 +9,138 @@ use crate::lexer::{Lexer, Token};
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{Dict, ObjRef, PdfObject, PdfStream};
 use crate::raster::Pixmap;
-use crate::xref::{load_xref, XrefEntry, XrefTable};
+use crate::xref::{file_read_at, load_xref, load_xref_file, XrefEntry, XrefTable};
+
+/// Safe random-access PDF backing store: either an in-memory buffer or a `std::fs::File`
+/// read on demand (avoids copying multi-megabyte / multi-gigabyte PDFs into RAM on `open`).
+pub(crate) enum PdfData {
+    Memory(Arc<Vec<u8>>),
+    File {
+        file: Arc<std::fs::File>,
+        len: usize,
+    },
+}
+
+/// Bounded `std::io::Read` view over a file slice, used to stream massive FlateDecode streams
+/// (`abismo` 129 MB, `helipuerto` 140 MB) directly from OS page cache without an upfront copy.
+pub(crate) struct BoundedFileReader {
+    file: Arc<std::fs::File>,
+    pos: u64,
+    end: u64,
+}
+
+impl std::io::Read for BoundedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.end || buf.is_empty() {
+            return Ok(0);
+        }
+        let rem = (self.end - self.pos) as usize;
+        let to_read = buf.len().min(rem);
+        let n = file_read_at(&self.file, self.pos, &mut buf[..to_read]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl PdfData {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            PdfData::Memory(v) => v.len(),
+            PdfData::File { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn as_memory(&self) -> Option<&[u8]> {
+        match self {
+            PdfData::Memory(v) => Some(v.as_slice()),
+            PdfData::File { .. } => None,
+        }
+    }
+
+    fn read_range(&self, start: usize, len: usize) -> Vec<u8> {
+        let end = start.saturating_add(len).min(self.len());
+        let s = start.min(end);
+        let n = end - s;
+        if n == 0 {
+            return Vec::new();
+        }
+        match self {
+            PdfData::Memory(v) => v[s..end].to_vec(),
+            PdfData::File { file, .. } => {
+                let mut out = vec![0u8; n];
+                let got = file_read_at(file, s as u64, &mut out);
+                out.truncate(got);
+                out
+            }
+        }
+    }
+
+    fn read_all(&self) -> Result<Arc<Vec<u8>>> {
+        match self {
+            PdfData::Memory(v) => Ok(Arc::clone(v)),
+            PdfData::File { file, len } => {
+                let mut out = vec![0u8; *len];
+                let got = file_read_at(file, 0, &mut out);
+                out.truncate(got);
+                Ok(Arc::new(out))
+            }
+        }
+    }
+
+    fn bounded_reader(&self, start: usize, len: usize) -> Option<BoundedFileReader> {
+        match self {
+            PdfData::Memory(_) => None,
+            PdfData::File { file, len: flen } => {
+                let end = start.saturating_add(len).min(*flen);
+                let s = start.min(end);
+                Some(BoundedFileReader {
+                    file: Arc::clone(file),
+                    pos: s as u64,
+                    end: end as u64,
+                })
+            }
+        }
+    }
+
+    fn find_endstream_from(&self, abs_offset: usize) -> usize {
+        match self {
+            PdfData::Memory(v) => Lexer::find_endstream_from(v, abs_offset),
+            PdfData::File { file, len } => {
+                let total = *len;
+                if abs_offset >= total {
+                    return 0;
+                }
+                const CHUNK: usize = 64 * 1024;
+                const OVERLAP: usize = 16;
+                let mut pos = abs_offset;
+                let mut prev_tail: Vec<u8> = Vec::new();
+                let mut buf = vec![0u8; CHUNK];
+                while pos < total {
+                    let to_read = CHUNK.min(total - pos);
+                    let got = file_read_at(file, pos as u64, &mut buf[..to_read]);
+                    if got == 0 {
+                        break;
+                    }
+                    let mut search_buf = Vec::with_capacity(prev_tail.len() + got);
+                    search_buf.extend_from_slice(&prev_tail);
+                    search_buf.extend_from_slice(&buf[..got]);
+                    let found = Lexer::find_endstream_from(&search_buf, 0);
+                    if found < search_buf.len() {
+                        let base = pos.saturating_sub(prev_tail.len());
+                        return (base + found).saturating_sub(abs_offset);
+                    }
+                    let keep = OVERLAP.min(search_buf.len());
+                    prev_tail.clear();
+                    prev_tail.extend_from_slice(&search_buf[search_buf.len() - keep..]);
+                    pos += got;
+                }
+                total.saturating_sub(abs_offset)
+            }
+        }
+    }
+}
 
 /// Metadata extracted from the document `/Info` dictionary.
 #[derive(Debug, Clone, Default)]
@@ -125,9 +256,9 @@ struct ObjStmCache {
     total_bytes: usize,
 }
 
-/// Loaded PDF document backed by an immutable byte buffer.
+/// Loaded PDF document backed by an immutable byte buffer or lazy random-access file.
 pub struct Document {
-    data: Arc<Vec<u8>>,
+    data: PdfData,
     pub xref: XrefTable,
     pub limits: Limits,
     security: Option<SecurityHandler>,
@@ -140,6 +271,32 @@ pub struct Document {
 
 impl Document {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        // Small PDFs (<= 256 KiB): read in one syscall; larger PDFs use safe lazy File access
+        // so opening multi-MB / multi-GB files (`pergamino`, `abismo`, `gigapixel`) takes <1 ms.
+        #[cfg(any(windows, unix))]
+        if len > 256 * 1024 {
+            let mut hdr = vec![0u8; len.min(1024)];
+            let hn = file_read_at(&file, 0, &mut hdr);
+            if !hdr[..hn].windows(5).any(|w| w == b"%PDF-") {
+                return Err(PdfError::InvalidHeader);
+            }
+            let limits = Limits::default();
+            if let Ok(xref) = load_xref_file(&file, len, &limits) {
+                let data = PdfData::File {
+                    file: Arc::new(file),
+                    len,
+                };
+                if let Ok(doc) = Self::from_pdf_data_with_xref(data, xref, b"", limits) {
+                    return Ok(doc);
+                }
+            }
+            // Fallback for malformed PDFs whose xref requires a full-file linear scan.
+            let bytes = std::fs::read(path)?;
+            return Self::from_bytes(Arc::new(bytes));
+        }
         let bytes = std::fs::read(path)?;
         Self::from_bytes(Arc::new(bytes))
     }
@@ -156,8 +313,16 @@ impl Document {
         if !data.windows(5).take(1024).any(|w| w == b"%PDF-") {
             return Err(PdfError::InvalidHeader);
         }
-        let mut xref = load_xref(&data, &limits)?;
+        let xref = load_xref(&data, &limits)?;
+        Self::from_pdf_data_with_xref(PdfData::Memory(data), xref, password, limits)
+    }
 
+    fn from_pdf_data_with_xref(
+        data: PdfData,
+        mut xref: XrefTable,
+        password: &[u8],
+        limits: Limits,
+    ) -> Result<Self> {
         // Parse security handler if /Encrypt is present in trailer.
         let mut security = None;
         let enc_ref_num = xref
@@ -168,23 +333,25 @@ impl Document {
         if let Some(enc_obj) = xref.trailer.get("Encrypt").cloned() {
             let mut enc_dict = match enc_obj {
                 PdfObject::Dict(ref d) => Some(d.clone()),
-                PdfObject::Ref(r) => read_raw_object(&data, &xref, r, &limits, None)
+                PdfObject::Ref(r) => read_raw_object_from_data(&data, &xref, r, &limits)
                     .ok()
                     .and_then(|o| o.as_dict().cloned()),
                 _ => None,
             };
             if enc_dict.is_none() {
                 if let PdfObject::Ref(r) = enc_obj {
-                    if let Ok(scanned) = crate::xref::scan_objects_fallback(&data, &limits) {
-                        xref.entries.extend_from(scanned.entries);
-                        if xref.trailer.get("Root").is_none() {
-                            if let Some(root) = scanned.trailer.get("Root").cloned() {
-                                xref.trailer.insert("Root".to_string(), root);
+                    if let Ok(all) = data.read_all() {
+                        if let Ok(scanned) = crate::xref::scan_objects_fallback(&all, &limits) {
+                            xref.entries.extend_from(scanned.entries);
+                            if xref.trailer.get("Root").is_none() {
+                                if let Some(root) = scanned.trailer.get("Root").cloned() {
+                                    xref.trailer.insert("Root".to_string(), root);
+                                }
                             }
+                            enc_dict = read_raw_object(&all, &xref, r, &limits, None)
+                                .ok()
+                                .and_then(|o| o.as_dict().cloned());
                         }
-                        enc_dict = read_raw_object(&data, &xref, r, &limits, None)
-                            .ok()
-                            .and_then(|o| o.as_dict().cloned());
                     }
                 }
             }
@@ -219,25 +386,30 @@ impl Document {
 
         let first_idx_res = doc.init_pages();
         if first_idx_res.is_err() || doc.page_count() == 0 {
-            if let Ok(scanned) = crate::xref::scan_objects_fallback(&doc.data, &doc.limits) {
-                doc.xref.entries.extend_from(scanned.entries);
-                if let Some(root) = scanned.trailer.get("Root").cloned() {
-                    doc.xref.trailer.entry("Root".to_string()).or_insert(root);
-                }
-                doc.pages.clear();
-                doc.lazy_pages = None;
-                {
-                    let mut c = doc.objstm_cache.lock().unwrap();
-                    c.map.clear();
-                    c.total_bytes = 0;
-                }
-                if doc.init_pages().is_err() || doc.page_count() == 0 {
+            if let Ok(all) = doc.data.read_all() {
+                if let Ok(scanned) = crate::xref::scan_objects_fallback(&all, &doc.limits) {
+                    doc.data = PdfData::Memory(all);
+                    doc.xref.entries.extend_from(scanned.entries);
                     if let Some(root) = scanned.trailer.get("Root").cloned() {
-                        doc.xref.trailer.insert("Root".to_string(), root);
-                        doc.pages.clear();
-                        doc.lazy_pages = None;
-                        let _ = doc.init_pages();
+                        doc.xref.trailer.entry("Root".to_string()).or_insert(root);
                     }
+                    doc.pages.clear();
+                    doc.lazy_pages = None;
+                    {
+                        let mut c = doc.objstm_cache.lock().unwrap();
+                        c.map.clear();
+                        c.total_bytes = 0;
+                    }
+                    if doc.init_pages().is_err() || doc.page_count() == 0 {
+                        if let Some(root) = scanned.trailer.get("Root").cloned() {
+                            doc.xref.trailer.insert("Root".to_string(), root);
+                            doc.pages.clear();
+                            doc.lazy_pages = None;
+                            let _ = doc.init_pages();
+                        }
+                    }
+                } else {
+                    first_idx_res?;
                 }
             } else {
                 first_idx_res?;
@@ -247,12 +419,8 @@ impl Document {
         Ok(doc)
     }
 
-    pub fn raw_bytes(&self) -> &[u8] {
-        &self.data
-    }
-
     pub fn raw_bytes_arc(&self) -> Arc<Vec<u8>> {
-        Arc::clone(&self.data)
+        self.data.read_all().unwrap_or_else(|_| Arc::new(Vec::new()))
     }
 
     pub fn page_count(&self) -> usize {
@@ -349,29 +517,76 @@ impl Document {
             XrefEntry::Free => Ok(PdfObject::Null),
             XrefEntry::InUse { offset, gen } => {
                 let actual_ref = ObjRef::new(obj_ref.num, gen);
-                let mut lex = Lexer::new(&self.data, offset as usize, &self.limits);
-                let _n = lex.read_token()?;
-                let _g = lex.read_token()?;
-                let kw = lex.read_token()?;
-                if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
-                    return Err(PdfError::InvalidObject(format!(
-                        "expected 'obj' at offset {offset} for {} {} R",
-                        obj_ref.num, obj_ref.gen
-                    )));
-                }
-                let mut obj = lex.parse_indirect_object_body(None)?;
-                // Resolve indirect /Length if stream length might differ from endstream scan.
-                if let PdfObject::Stream(ref mut stm) = obj {
-                    if let Some(len_ref) = stm.dict.get("Length").and_then(|o| o.as_ref()) {
-                        if let Ok(PdfObject::Int(declared)) = self.get_object_no_recurse(len_ref) {
-                            if declared >= 0 {
-                                let avail = self.data.len().saturating_sub(stm.data_offset);
-                                let d = declared as usize;
-                                if d <= avail {
-                                    stm.data_len = d;
-                                }
-                            }
+                let off_usize = offset as usize;
+                let total_len = self.data.len();
+                let mut obj = if let Some(mem) = self.data.as_memory() {
+                    let mut lex = Lexer::new(mem, off_usize, &self.limits);
+                    let _n = lex.read_token()?;
+                    let _g = lex.read_token()?;
+                    let kw = lex.read_token()?;
+                    if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+                        return Err(PdfError::InvalidObject(format!(
+                            "expected 'obj' at offset {offset} for {} {} R",
+                            obj_ref.num, obj_ref.gen
+                        )));
+                    }
+                    lex.parse_indirect_object_body_with_len(0, total_len, |len_ref| {
+                        match self.get_object_no_recurse(len_ref) {
+                            Ok(PdfObject::Int(n)) if n >= 0 => Some(n as usize),
+                            _ => None,
                         }
+                    })?
+                    .unwrap_or(PdfObject::Null)
+                } else {
+                    // File-backed lazy object read: read a small header window and grow only if
+                    // a non-stream object (e.g. a huge /Kids array) spans beyond the window.
+                    let avail = total_len.saturating_sub(off_usize);
+                    let mut win_len = avail.min(8192);
+                    loop {
+                        let win = self.data.read_range(off_usize, win_len);
+                        let mut lex = Lexer::new(&win, 0, &self.limits);
+                        let parsed = (|| -> Result<PdfObject> {
+                            let _n = lex.read_token()?;
+                            let _g = lex.read_token()?;
+                            let kw = lex.read_token()?;
+                            if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+                                return Err(PdfError::InvalidObject(format!(
+                                    "expected 'obj' at offset {offset} for {} {} R",
+                                    obj_ref.num, obj_ref.gen
+                                )));
+                            }
+                            Ok(lex
+                                .parse_indirect_object_body_with_len(
+                                    off_usize,
+                                    total_len,
+                                    |len_ref| match self.get_object_no_recurse(len_ref) {
+                                        Ok(PdfObject::Int(n)) if n >= 0 => Some(n as usize),
+                                        _ => None,
+                                    },
+                                )?
+                                .unwrap_or(PdfObject::Null))
+                        })();
+                        match parsed {
+                            Ok(o) => {
+                                // Make sure a non-stream dict/array wasn't cut off right before `stream`
+                                // or mid-token at the end of a partial window.
+                                let near_window_end = win_len < avail && lex.pos + 16 >= win.len();
+                                if near_window_end && !matches!(o, PdfObject::Stream(_)) {
+                                    win_len = (win_len * 4).min(avail).min(64 * 1024 * 1024);
+                                    continue;
+                                }
+                                break o;
+                            }
+                            Err(_) if win_len < avail && win_len < 64 * 1024 * 1024 => {
+                                win_len = (win_len * 4).min(avail).min(64 * 1024 * 1024);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                };
+                if let PdfObject::Stream(ref mut stm) = obj {
+                    if stm.data_len == usize::MAX {
+                        stm.data_len = self.data.find_endstream_from(stm.data_offset);
                     }
                 }
                 // Decrypt strings inside object if security handler is active.
@@ -390,14 +605,27 @@ impl Document {
         let Some(&XrefEntry::InUse { offset, .. }) = self.xref.entries.get(&obj_ref.num) else {
             return Ok(PdfObject::Null);
         };
-        let mut lex = Lexer::new(&self.data, offset as usize, &self.limits);
-        let _ = lex.read_token()?;
-        let _ = lex.read_token()?;
-        let kw = lex.read_token()?;
-        if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
-            return Ok(PdfObject::Null);
+        let off_usize = offset as usize;
+        if let Some(mem) = self.data.as_memory() {
+            let mut lex = Lexer::new(mem, off_usize, &self.limits);
+            let _ = lex.read_token()?;
+            let _ = lex.read_token()?;
+            let kw = lex.read_token()?;
+            if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+                return Ok(PdfObject::Null);
+            }
+            lex.parse_object(0)
+        } else {
+            let win = self.data.read_range(off_usize, 512);
+            let mut lex = Lexer::new(&win, 0, &self.limits);
+            let _ = lex.read_token()?;
+            let _ = lex.read_token()?;
+            let kw = lex.read_token()?;
+            if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+                return Ok(PdfObject::Null);
+            }
+            lex.parse_object(0)
         }
-        lex.parse_object(0)
     }
 
     fn get_cached_objstm(&self, stm_num: u32) -> Result<Option<Arc<CachedObjStm>>> {
@@ -472,7 +700,7 @@ impl Document {
         Ok(olex.parse_object(0).unwrap_or(PdfObject::Null))
     }
 
-    /// Borrow raw stream bytes without copying when the stream is stored directly in the file
+    /// Borrow raw stream bytes without copying when the stream is stored directly in memory
     /// and no encryption handler is active (enables zero-copy streaming FlateDecode).
     pub fn raw_stream_slice<'a>(&'a self, stm: &'a PdfStream) -> Option<&'a [u8]> {
         if self.security.is_some() {
@@ -481,30 +709,38 @@ impl Document {
         if let Some(ref inline) = stm.inline_data {
             return Some(inline.as_slice());
         }
+        let mem = self.data.as_memory()?;
         let end = stm
             .data_offset
             .saturating_add(stm.data_len)
-            .min(self.data.len());
+            .min(mem.len());
         let start = stm.data_offset.min(end);
-        Some(&self.data[start..end])
+        Some(&mem[start..end])
+    }
+
+    /// Return a bounded streaming file reader when the stream lives in a file-backed PDF
+    /// without encryption (avoids copying 100+ MB streams into RAM before FlateDecode).
+    pub(crate) fn raw_stream_file_reader(&self, stm: &PdfStream) -> Option<BoundedFileReader> {
+        if self.security.is_some() || stm.inline_data.is_some() {
+            return None;
+        }
+        self.data.bounded_reader(stm.data_offset, stm.data_len)
     }
 
     /// Retrieve raw (possibly decrypted) bytes of a stream before filter decoding.
     pub fn raw_stream_bytes(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Vec<u8> {
-        let base = if let Some(ref inline) = stm.inline_data {
-            inline.as_slice()
-        } else {
-            let end = stm
-                .data_offset
-                .saturating_add(stm.data_len)
-                .min(self.data.len());
-            let start = stm.data_offset.min(end);
-            &self.data[start..end]
-        };
+        if let Some(ref inline) = stm.inline_data {
+            return if let (Some(ref sec), Some(r)) = (&self.security, obj_ref) {
+                sec.decrypt_stream(r, inline)
+            } else {
+                inline.clone()
+            };
+        }
+        let raw = self.data.read_range(stm.data_offset, stm.data_len);
         if let (Some(ref sec), Some(r)) = (&self.security, obj_ref) {
-            sec.decrypt_stream(r, base)
+            sec.decrypt_stream(r, &raw)
         } else {
-            base.to_vec()
+            raw
         }
     }
 
@@ -930,10 +1166,16 @@ impl Document {
                 if start >= self.data.len() {
                     return None;
                 }
-                let end = (start + 512).min(self.data.len());
-                let slice = &self.data[start..end];
-                let dpos = slice.windows(2).position(|w| w == b"<<")?;
-                parse_plain_pages_slice(&slice[dpos..])
+                if let Some(mem) = self.data.as_memory() {
+                    let end = (start + 512).min(mem.len());
+                    let slice = &mem[start..end];
+                    let dpos = slice.windows(2).position(|w| w == b"<<")?;
+                    parse_plain_pages_slice(&slice[dpos..])
+                } else {
+                    let win = self.data.read_range(start, 512);
+                    let dpos = win.windows(2).position(|w| w == b"<<")?;
+                    parse_plain_pages_slice(&win[dpos..])
+                }
             }
             XrefEntry::Free => None,
         }
@@ -1262,6 +1504,29 @@ impl Document {
             }
         }
     }
+}
+
+fn read_raw_object_from_data(
+    data: &PdfData,
+    xref: &XrefTable,
+    obj_ref: ObjRef,
+    limits: &Limits,
+) -> Result<PdfObject> {
+    if let Some(mem) = data.as_memory() {
+        return read_raw_object(mem, xref, obj_ref, limits, None);
+    }
+    let Some(&XrefEntry::InUse { offset, .. }) = xref.entries.get(&obj_ref.num) else {
+        return Ok(PdfObject::Null);
+    };
+    let win = data.read_range(offset as usize, 8192);
+    let mut lex = Lexer::new(&win, 0, limits);
+    let _ = lex.read_token()?;
+    let _ = lex.read_token()?;
+    let kw = lex.read_token()?;
+    if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+        return Ok(PdfObject::Null);
+    }
+    lex.parse_indirect_object_body(None)
 }
 
 fn read_raw_object(

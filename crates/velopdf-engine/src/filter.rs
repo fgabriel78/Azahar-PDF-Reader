@@ -259,7 +259,18 @@ pub fn decode_jpeg_with_options(
         data
     };
 
-    let patched: Option<Vec<u8>> = if let Some(ct) = color_transform {
+    // Per ISO 32000 §7.4.8, when /DecodeParms /ColorTransform is absent, honor an explicit
+    // Adobe APP14 transform=0 (RGB/CMYK no transform) even when SOF uses IDs (1,2,3),
+    // since `jpeg-decoder` otherwise assumes (1,2,3) means YCbCr.
+    let eff_ct = color_transform.or_else(|| {
+        if detect_adobe_app14_transform(trimmed) == Some(0) {
+            Some(0)
+        } else {
+            None
+        }
+    });
+
+    let patched: Option<Vec<u8>> = if let Some(ct) = eff_ct {
         if (ct == 0 || ct == 1) && trimmed.starts_with(&[0xFF, 0xD8]) {
             patch_jpeg_color_transform(trimmed, ct)
         } else {
@@ -292,6 +303,46 @@ pub fn decode_jpeg_with_options(
     }
 
     Err(last_err)
+}
+
+/// Scan JPEG markers for an Adobe APP14 (`FF EE`, `"Adobe\0"`) color-transform byte.
+fn detect_adobe_app14_transform(data: &[u8]) -> Option<u8> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 2 <= data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        if marker == 0xEE && seg_len >= 14 && &data[i + 2..i + 8] == b"Adobe\0" {
+            return Some(data[i + 13]);
+        }
+        i += seg_len;
+    }
+    None
 }
 
 /// Patch a JPEG stream's headers to honor PDF `/DecodeParms /ColorTransform` (`0` = no transform

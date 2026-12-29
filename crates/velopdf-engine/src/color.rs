@@ -1,3 +1,91 @@
+use std::sync::Arc;
+
+/// Transfer curve parsed from an ICC `curv` or `para` tag.
+#[derive(Debug, Clone)]
+pub enum IccTrc {
+    Identity,
+    Gamma(f64),
+    Lut(Arc<Vec<f64>>),
+    Para {
+        func_type: u16,
+        g: f64,
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        e: f64,
+        f: f64,
+    },
+}
+
+impl IccTrc {
+    #[inline]
+    pub fn eval(&self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            IccTrc::Identity => x,
+            IccTrc::Gamma(g) => x.powf(*g),
+            IccTrc::Lut(tbl) => {
+                let n = tbl.len();
+                if n == 0 {
+                    return x;
+                }
+                if n == 1 {
+                    return tbl[0];
+                }
+                let pos = x * (n - 1) as f64;
+                let i0 = (pos.floor() as usize).min(n - 2);
+                let frac = pos - i0 as f64;
+                tbl[i0] * (1.0 - frac) + tbl[i0 + 1] * frac
+            }
+            IccTrc::Para {
+                func_type,
+                g,
+                a,
+                b,
+                c,
+                d,
+                e,
+                f,
+            } => {
+                let v = match func_type {
+                    0 => x.powf(*g),
+                    1 => {
+                        if *a > 0.0 && x >= -b / a {
+                            (a * x + b).max(0.0).powf(*g)
+                        } else {
+                            0.0
+                        }
+                    }
+                    2 => {
+                        if *a > 0.0 && x >= -b / a {
+                            (a * x + b).max(0.0).powf(*g) + c
+                        } else {
+                            *c
+                        }
+                    }
+                    3 => {
+                        if x >= *d {
+                            (a * x + b).max(0.0).powf(*g)
+                        } else {
+                            c * x
+                        }
+                    }
+                    4 => {
+                        if x >= *d {
+                            (a * x + b).max(0.0).powf(*g) + e
+                        } else {
+                            c * x + f
+                        }
+                    }
+                    _ => x,
+                };
+                v.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
 /// Color spaces and PDF blend modes (ISO 32000 §8.6 & §11.3.5).
 #[derive(Debug, Clone)]
 pub enum ColorSpace {
@@ -32,14 +120,28 @@ pub enum ColorSpace {
         white_point: [f64; 3],
         range: [f64; 4],
     },
+    IccGray {
+        trc: Box<IccTrc>,
+    },
+    IccRgb {
+        /// Row-major 3x3 matrix mapping linearized profile RGB -> linear sRGB (D65).
+        matrix: [f64; 9],
+        trc: Box<[IccTrc; 3]>,
+    },
 }
 
 impl ColorSpace {
     pub fn n_components(&self) -> usize {
         match self {
-            ColorSpace::DeviceGray | ColorSpace::CalGray { .. } | ColorSpace::Indexed { .. } => 1,
+            ColorSpace::DeviceGray
+            | ColorSpace::CalGray { .. }
+            | ColorSpace::IccGray { .. }
+            | ColorSpace::Indexed { .. } => 1,
             ColorSpace::Separation { .. } => 1,
-            ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } | ColorSpace::Lab { .. } => 3,
+            ColorSpace::DeviceRGB
+            | ColorSpace::CalRGB { .. }
+            | ColorSpace::IccRgb { .. }
+            | ColorSpace::Lab { .. } => 3,
             ColorSpace::DeviceCMYK => 4,
             ColorSpace::DeviceN { n_components, .. } => *n_components,
         }
@@ -190,8 +292,203 @@ impl ColorSpace {
                     .clamp(range[2], range[3]);
                 lab_to_rgb(l, a, b, *white_point)
             }
+            ColorSpace::IccGray { trc } => {
+                let y_lin = trc.eval(components.first().copied().unwrap_or(0.0));
+                let g = linear_to_srgb(y_lin) as f32;
+                [g, g, g]
+            }
+            ColorSpace::IccRgb { matrix, trc } => {
+                let r = trc[0].eval(components.first().copied().unwrap_or(0.0));
+                let g = trc[1].eval(components.get(1).copied().unwrap_or(0.0));
+                let b = trc[2].eval(components.get(2).copied().unwrap_or(0.0));
+                let rl = matrix[0] * r + matrix[1] * g + matrix[2] * b;
+                let gl = matrix[3] * r + matrix[4] * g + matrix[5] * b;
+                let bl = matrix[6] * r + matrix[7] * g + matrix[8] * b;
+                [
+                    linear_to_srgb(rl) as f32,
+                    linear_to_srgb(gl) as f32,
+                    linear_to_srgb(bl) as f32,
+                ]
+            }
         }
     }
+}
+
+#[inline]
+fn linear_to_srgb(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    if u <= 0.0031308 {
+        12.92 * u
+    } else {
+        1.055 * u.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn parse_icc_s15fixed16(bytes: &[u8]) -> f64 {
+    let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    v as f64 / 65536.0
+}
+
+fn parse_icc_trc(data: &[u8]) -> Option<IccTrc> {
+    if data.len() < 12 {
+        return None;
+    }
+    match &data[0..4] {
+        b"curv" => {
+            let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+            if count == 0 {
+                Some(IccTrc::Identity)
+            } else if count == 1 {
+                if data.len() < 14 {
+                    return None;
+                }
+                let g = u16::from_be_bytes([data[12], data[13]]) as f64 / 256.0;
+                if (g - 1.0).abs() < 1e-4 {
+                    Some(IccTrc::Identity)
+                } else {
+                    Some(IccTrc::Gamma(g))
+                }
+            } else {
+                if count > 65536 || data.len() < 12 + count * 2 {
+                    return None;
+                }
+                let mut tbl = Vec::with_capacity(count);
+                for i in 0..count {
+                    let v = u16::from_be_bytes([data[12 + i * 2], data[13 + i * 2]]);
+                    tbl.push(v as f64 / 65535.0);
+                }
+                Some(IccTrc::Lut(Arc::new(tbl)))
+            }
+        }
+        b"para" => {
+            let func_type = u16::from_be_bytes([data[8], data[9]]);
+            let need = match func_type {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            if data.len() < 12 + need * 4 {
+                return None;
+            }
+            let p = |idx: usize| -> f64 {
+                if idx < need {
+                    parse_icc_s15fixed16(&data[12 + idx * 4..16 + idx * 4])
+                } else {
+                    0.0
+                }
+            };
+            Some(IccTrc::Para {
+                func_type,
+                g: p(0),
+                a: p(1),
+                b: p(2),
+                c: p(3),
+                d: p(4),
+                e: p(5),
+                f: p(6),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parse an ICC v2/v4 Matrix-Shaper RGB or Gray profile into a `ColorSpace`.
+/// Returns `None` for non-matrix-shaper profiles (e.g. CMYK CLUT profiles), letting the caller
+/// fall back to `DeviceGray`/`DeviceRGB`/`DeviceCMYK`.
+pub fn parse_icc_profile(icc: &[u8], expected_n: i64) -> Option<ColorSpace> {
+    if icc.len() < 132 {
+        return None;
+    }
+    let cs_sig = &icc[16..20];
+    let pcs_sig = &icc[20..24];
+    let ntags = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
+    if ntags == 0 || ntags > 512 || icc.len() < 132 + ntags * 12 {
+        return None;
+    }
+    let find_tag = |sig: &[u8; 4]| -> Option<&[u8]> {
+        for i in 0..ntags {
+            let off = 132 + i * 12;
+            if &icc[off..off + 4] == sig {
+                let toff = u32::from_be_bytes([icc[off + 4], icc[off + 5], icc[off + 6], icc[off + 7]]) as usize;
+                let tlen = u32::from_be_bytes([icc[off + 8], icc[off + 9], icc[off + 10], icc[off + 11]]) as usize;
+                if toff.checked_add(tlen).is_some_and(|end| end <= icc.len()) {
+                    return Some(&icc[toff..toff + tlen]);
+                }
+            }
+        }
+        None
+    };
+
+    if expected_n == 1 && cs_sig == b"GRAY" && pcs_sig == b"XYZ " {
+        let ktrc = parse_icc_trc(find_tag(b"kTRC")?)?;
+        // Fast-path standard sRGB-like gray TRC directly to DeviceGray.
+        if (ktrc.eval(0.5) - 0.214).abs() < 0.015 && (ktrc.eval(0.25) - 0.051).abs() < 0.015 {
+            return Some(ColorSpace::DeviceGray);
+        }
+        return Some(ColorSpace::IccGray {
+            trc: Box::new(ktrc),
+        });
+    }
+
+    if expected_n == 3 && cs_sig == b"RGB " && pcs_sig == b"XYZ " {
+        let parse_xyz = |sig: &[u8; 4]| -> Option<[f64; 3]> {
+            let d = find_tag(sig)?;
+            if d.len() < 20 || &d[0..4] != b"XYZ " {
+                return None;
+            }
+            Some([
+                parse_icc_s15fixed16(&d[8..12]),
+                parse_icc_s15fixed16(&d[12..16]),
+                parse_icc_s15fixed16(&d[16..20]),
+            ])
+        };
+        let rxyz = parse_xyz(b"rXYZ")?;
+        let gxyz = parse_xyz(b"gXYZ")?;
+        let bxyz = parse_xyz(b"bXYZ")?;
+        let rtrc = parse_icc_trc(find_tag(b"rTRC")?)?;
+        let gtrc = parse_icc_trc(find_tag(b"gTRC")?)?;
+        let btrc = parse_icc_trc(find_tag(b"bTRC")?)?;
+
+        // Bradford D50 -> D65 * XYZ_D65 -> Linear sRGB matrix (ICC.1 standard).
+        const M_D50_TO_SRGB: [[f64; 3]; 3] = [
+            [3.1338561, -1.6168667, -0.4906146],
+            [-0.9787684, 1.9161415, 0.0334540],
+            [0.0719453, -0.2289914, 1.4052427],
+        ];
+        let cols = [rxyz, gxyz, bxyz];
+        let mut mat = [0.0f64; 9];
+        for row in 0..3 {
+            for col in 0..3 {
+                mat[row * 3 + col] = M_D50_TO_SRGB[row][0] * cols[col][0]
+                    + M_D50_TO_SRGB[row][1] * cols[col][1]
+                    + M_D50_TO_SRGB[row][2] * cols[col][2];
+            }
+        }
+        let is_id_mat = (mat[0] - 1.0).abs() < 0.02
+            && mat[1].abs() < 0.02
+            && mat[2].abs() < 0.02
+            && mat[3].abs() < 0.02
+            && (mat[4] - 1.0).abs() < 0.02
+            && mat[5].abs() < 0.02
+            && mat[6].abs() < 0.02
+            && mat[7].abs() < 0.02
+            && (mat[8] - 1.0).abs() < 0.02;
+        let is_srgb_trc = [&rtrc, &gtrc, &btrc].iter().all(|t| {
+            (t.eval(0.5) - 0.214).abs() < 0.015 && (t.eval(0.25) - 0.051).abs() < 0.015
+        });
+        if is_id_mat && is_srgb_trc {
+            return Some(ColorSpace::DeviceRGB);
+        }
+        return Some(ColorSpace::IccRgb {
+            matrix: mat,
+            trc: Box::new([rtrc, gtrc, btrc]),
+        });
+    }
+
+    None
 }
 
 pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {

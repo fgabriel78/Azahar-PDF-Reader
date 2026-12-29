@@ -47,19 +47,20 @@ impl Default for StrokeStyle {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Subpath {
-    pub points: Vec<(f64, f64)>,
+#[derive(Debug, Clone, Copy)]
+pub struct SubpathSpan {
+    pub start: usize,
+    pub len: usize,
     pub closed: bool,
 }
 
-/// Vector path stored in `f64` for precision under extreme `/UserUnit` or zoom factors.
+/// Vector path stored in `f64` using a flat contiguous point buffer (zero per-subpath heap
+/// allocations, crucial for multi-million-subpath PDFs like `abismo` and `helipuerto`).
 #[derive(Debug, Clone, Default)]
 pub struct Path {
-    pub subpaths: Vec<Subpath>,
+    pub points: Vec<(f64, f64)>,
+    pub spans: Vec<SubpathSpan>,
     current: Option<(f64, f64)>,
-    total_points: usize,
-    spare_pts: Vec<(f64, f64)>,
 }
 
 impl Path {
@@ -67,68 +68,119 @@ impl Path {
         Self::default()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.subpaths.is_empty()
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    pub fn subpath_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn total_points(&self) -> usize {
+        self.points.len()
+    }
+
+    #[inline]
+    pub fn subpath_points(&self, idx: usize) -> &[(f64, f64)] {
+        let sp = self.spans[idx];
+        &self.points[sp.start..sp.start + sp.len]
+    }
+
+    #[inline]
+    pub fn subpath_closed(&self, idx: usize) -> bool {
+        self.spans[idx].closed
+    }
+
+    #[inline]
+    pub fn iter_subpaths(&self) -> impl Iterator<Item = (&[(f64, f64)], bool)> {
+        self.spans
+            .iter()
+            .map(move |sp| (&self.points[sp.start..sp.start + sp.len], sp.closed))
+    }
+
+    pub fn push_subpath(&mut self, pts: &[(f64, f64)], closed: bool) {
+        if pts.is_empty() {
+            return;
+        }
+        let start = self.points.len();
+        self.points.extend_from_slice(pts);
+        self.spans.push(SubpathSpan {
+            start,
+            len: pts.len(),
+            closed,
+        });
+        self.current = if closed {
+            pts.first().copied()
+        } else {
+            pts.last().copied()
+        };
     }
 
     pub fn clear(&mut self) {
-        if let Some(mut first) = self.subpaths.drain(..).next() {
-            first.points.clear();
-            if first.points.capacity() <= 1024 && first.points.capacity() > self.spare_pts.capacity() {
-                self.spare_pts = first.points;
-            }
+        self.points.clear();
+        self.spans.clear();
+        // Release unusually huge backing allocations (e.g. > 1M points after `abismo`),
+        // while keeping small/medium buffers warm for reuse across shapes.
+        if self.points.capacity() > 65_536 {
+            self.points.shrink_to(4096);
+        }
+        if self.spans.capacity() > 16_384 {
+            self.spans.shrink_to(1024);
         }
         self.current = None;
-        self.total_points = 0;
     }
 
+    #[inline]
     pub fn current_point(&self) -> Option<(f64, f64)> {
         self.current
     }
 
+    #[inline]
     pub fn move_to(&mut self, x: f64, y: f64) {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
-        let mut pts = if self.subpaths.is_empty() && self.spare_pts.capacity() > 0 {
-            let mut v = std::mem::take(&mut self.spare_pts);
-            v.clear();
-            v
-        } else {
-            Vec::with_capacity(4)
-        };
-        pts.push((x, y));
-        self.subpaths.push(Subpath {
-            points: pts,
+        let start = self.points.len();
+        self.points.push((x, y));
+        self.spans.push(SubpathSpan {
+            start,
+            len: 1,
             closed: false,
         });
         self.current = Some((x, y));
-        self.total_points += 1;
     }
 
+    #[inline]
     pub fn line_to(&mut self, x: f64, y: f64, limits: &Limits) -> Result<()> {
         if !(x.is_finite() && y.is_finite()) {
             return Ok(());
         }
-        if self.total_points >= limits.max_path_points {
+        if self.points.len() >= limits.max_path_points {
             return Err(PdfError::LimitExceeded("path point count"));
         }
-        if let Some(last) = self.subpaths.last_mut() {
+        if let Some(last) = self.spans.last_mut() {
             if last.closed {
                 // ISO 32000 §8.5.2.1: `h` closes the current subpath and sets the current point
                 // to its starting point; a subsequent `l` without `m` starts a new subpath there.
-                if let Some(&start) = last.points.first() {
-                    self.subpaths.push(Subpath {
-                        points: vec![start, (x, y)],
+                if last.len > 0 {
+                    let start_pt = self.points[last.start];
+                    let start = self.points.len();
+                    self.points.push(start_pt);
+                    self.points.push((x, y));
+                    self.spans.push(SubpathSpan {
+                        start,
+                        len: 2,
                         closed: false,
                     });
-                    self.total_points += 2;
                 } else {
                     self.move_to(x, y);
                 }
             } else {
-                last.points.push((x, y));
-                self.total_points += 1;
+                self.points.push((x, y));
+                last.len += 1;
             }
         } else {
             self.move_to(x, y);
@@ -137,11 +189,12 @@ impl Path {
         Ok(())
     }
 
+    #[inline]
     pub fn close(&mut self) {
-        if let Some(last) = self.subpaths.last_mut() {
+        if let Some(last) = self.spans.last_mut() {
             last.closed = true;
-            if let Some(&first) = last.points.first() {
-                self.current = Some(first);
+            if last.len > 0 {
+                self.current = Some(self.points[last.start]);
             }
         }
     }
@@ -216,47 +269,50 @@ impl Path {
     }
 
     pub fn transform(&self, mat: [f64; 6]) -> Path {
-        let mut out = Path::new();
-        for sp in &self.subpaths {
-            let mut pts = Vec::with_capacity(sp.points.len());
-            for &(x, y) in &sp.points {
-                pts.push(mat_transform_point(mat, x, y));
-            }
-            out.total_points += pts.len();
-            out.subpaths.push(Subpath {
-                points: pts,
-                closed: sp.closed,
-            });
+        let mut points = Vec::with_capacity(self.points.len());
+        for &(x, y) in &self.points {
+            points.push(mat_transform_point(mat, x, y));
         }
-        out
+        Path {
+            points,
+            spans: self.spans.clone(),
+            current: self.current.map(|(x, y)| mat_transform_point(mat, x, y)),
+        }
     }
 
     pub fn append(&mut self, other: &Path) {
-        for sp in &other.subpaths {
-            self.total_points += sp.points.len();
-            self.subpaths.push(sp.clone());
+        let base = self.points.len();
+        self.points.extend_from_slice(&other.points);
+        self.spans.reserve(other.spans.len());
+        for sp in &other.spans {
+            self.spans.push(SubpathSpan {
+                start: base + sp.start,
+                len: sp.len,
+                closed: sp.closed,
+            });
         }
     }
 
     pub fn bounds(&self) -> Option<[f64; 4]> {
+        if self.points.is_empty() {
+            return None;
+        }
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for sp in &self.subpaths {
-            for &(x, y) in &sp.points {
-                if x < min_x {
-                    min_x = x;
-                }
-                if y < min_y {
-                    min_y = y;
-                }
-                if x > max_x {
-                    max_x = x;
-                }
-                if y > max_y {
-                    max_y = y;
-                }
+        for &(x, y) in &self.points {
+            if x < min_x {
+                min_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
             }
         }
         if min_x.is_finite() {
@@ -332,7 +388,34 @@ pub fn stroke_to_path(
     } else {
         let dev_w = style.width * scale;
         if dev_w < 0.5 {
-            (0.5 / scale, (dev_w / 0.5).clamp(0.1, 1.0) as f32)
+            // Detect tightly stacked/adjacent parallel thin strokes (e.g. sheet music beams
+            // and staves drawn as many adjacent 0.06pt lines in a single `S` stroke): their
+            // union forms a solid thick bar and must NOT be attenuated to faint gray.
+            let mut stacked = false;
+            let sc = user_path.subpath_count();
+            if sc >= 3 {
+                let lim = sc.min(32);
+                let mut close_pairs = 0usize;
+                for i in 1..lim {
+                    let prev = user_path.subpath_points(i - 1);
+                    let cur = user_path.subpath_points(i);
+                    if let (Some(&(x0, y0)), Some(&(x1, y1))) = (prev.first(), cur.first()) {
+                        let d = (x1 - x0).hypot(y1 - y0);
+                        if d >= style.width * 0.05 && d <= style.width * 2.5 {
+                            close_pairs += 1;
+                            if close_pairs >= 2 {
+                                stacked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if stacked {
+                (dev_w.max(0.28) / scale, 1.0f32)
+            } else {
+                (0.5 / scale, (dev_w / 0.5).clamp(0.1, 1.0) as f32)
+            }
         } else {
             (style.width.min(16_000.0 / scale), 1.0f32)
         }
@@ -401,28 +484,28 @@ pub fn stroke_to_path(
     };
 
     let mut out = Path::new();
-    for sp in &dashed_path.subpaths {
-        if sp.points.is_empty() {
+    for (sp_pts, sp_closed) in dashed_path.iter_subpaths() {
+        if sp_pts.is_empty() {
             continue;
         }
         // Zero-length subpath handling (ISO 32000 §8.5.3.2 & PDF-Arena `helipuerto`/`punto_remate`):
         // A bare `x y m S` (unclosed single point) paints nothing; `x y m h S` or `x y m x y l S`
         // with Round cap paints a disk of diameter `width`. Square and Butt caps paint nothing.
-        let is_zero_len = sp.points.len() == 1
-            || sp.points
+        let is_zero_len = sp_pts.len() == 1
+            || sp_pts
                 .iter()
-                .all(|&(x, y)| (x - sp.points[0].0).hypot(y - sp.points[0].1) < 1e-9);
+                .all(|&(x, y)| (x - sp_pts[0].0).hypot(y - sp_pts[0].1) < 1e-9);
         if is_zero_len {
-            if style.cap == LineCap::Round && (sp.closed || sp.points.len() >= 2) {
-                let (cx, cy) = sp.points[0];
+            if style.cap == LineCap::Round && (sp_closed || sp_pts.len() >= 2) {
+                let (cx, cy) = sp_pts[0];
                 append_circle(&mut out, cx, cy, half_w, limits)?;
             }
             continue;
         }
 
-        let mut pts = sp.points.clone();
+        let mut pts = sp_pts.to_vec();
         pts.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-9);
-        if sp.closed {
+        if sp_closed {
             while pts.len() > 1
                 && (pts[0].0 - pts[pts.len() - 1].0).hypot(pts[0].1 - pts[pts.len() - 1].1) < 1e-9
             {
@@ -431,13 +514,13 @@ pub fn stroke_to_path(
         }
         if pts.len() < 2 {
             if style.cap == LineCap::Round {
-                let (cx, cy) = sp.points[0];
+                let (cx, cy) = sp_pts[0];
                 append_circle(&mut out, cx, cy, half_w, limits)?;
             }
             continue;
         }
 
-        let seg_count = if sp.closed { pts.len() } else { pts.len() - 1 };
+        let seg_count = if sp_closed { pts.len() } else { pts.len() - 1 };
         for i in 0..seg_count {
             let p0 = pts[i];
             let p1 = pts[(i + 1) % pts.len()];
@@ -453,7 +536,7 @@ pub fn stroke_to_path(
             let tx = d1.0 * half_w;
             let ty = d1.1 * half_w;
 
-            let (sx0, sy0, sx1, sy1) = if !sp.closed && style.cap == LineCap::Square {
+            let (sx0, sy0, sx1, sy1) = if !sp_closed && style.cap == LineCap::Square {
                 let s0 = if i == 0 { (p0.0 - tx, p0.1 - ty) } else { p0 };
                 let s1 = if i + 1 == seg_count { (p1.0 + tx, p1.1 + ty) } else { p1 };
                 (s0.0, s0.1, s1.0, s1.1)
@@ -472,7 +555,7 @@ pub fn stroke_to_path(
                 limits,
             )?;
 
-            if style.cap == LineCap::Round && !sp.closed && (i == 0 || i + 1 == seg_count) {
+            if style.cap == LineCap::Round && !sp_closed && (i == 0 || i + 1 == seg_count) {
                 if i == 0 {
                     append_circle(&mut out, p0.0, p0.1, half_w, limits)?;
                 }
@@ -480,7 +563,7 @@ pub fn stroke_to_path(
                     append_circle(&mut out, p1.0, p1.1, half_w, limits)?;
                 }
             }
-            if i + 1 < seg_count || sp.closed {
+            if i + 1 < seg_count || sp_closed {
                 let p2 = pts[(i + 2) % pts.len()];
                 let dx2 = p2.0 - p1.0;
                 let dy2 = p2.1 - p1.1;
@@ -695,17 +778,17 @@ fn apply_dashes(
     let mut out = Path::new();
     let mut total_emitted = 0usize;
 
-    for sp in &dev_path.subpaths {
-        let is_single_point = sp.points.len() == 1
-            || sp.points
+    for (sp_pts, sp_closed) in dev_path.iter_subpaths() {
+        let is_single_point = sp_pts.len() == 1
+            || sp_pts
                 .iter()
-                .all(|&(x, y)| (x - sp.points[0].0).hypot(y - sp.points[0].1) < 1e-9);
+                .all(|&(x, y)| (x - sp_pts[0].0).hypot(y - sp_pts[0].1) < 1e-9);
         if is_single_point {
-            out.subpaths.push(sp.clone());
+            out.push_subpath(sp_pts, sp_closed);
             continue;
         }
-        if sp.points.len() < 2 {
-            out.subpaths.push(sp.clone());
+        if sp_pts.len() < 2 {
+            out.push_subpath(sp_pts, sp_closed);
             continue;
         }
         // Locate initial pattern index & remaining length from phase
@@ -718,10 +801,10 @@ fn apply_dashes(
         let mut pat_rem = pattern[pat_idx] - rem;
         let mut is_on = pat_idx % 2 == 0;
 
-        let seg_count = if sp.closed {
-            sp.points.len()
+        let seg_count = if sp_closed {
+            sp_pts.len()
         } else {
-            sp.points.len() - 1
+            sp_pts.len() - 1
         };
 
         let mut hit_limit = false;
@@ -729,8 +812,8 @@ fn apply_dashes(
             if hit_limit {
                 break;
             }
-            let p0 = sp.points[i];
-            let p1 = sp.points[(i + 1) % sp.points.len()];
+            let p0 = sp_pts[i];
+            let p1 = sp_pts[(i + 1) % sp_pts.len()];
             let dx = p1.0 - p0.0;
             let dy = p1.1 - p0.1;
             let seg_len = dx.hypot(dy);

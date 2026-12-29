@@ -4,7 +4,7 @@ use crate::color::{blend_pixel, BlendMode, ColorSpace};
 use crate::function::PdfFunction;
 use crate::limits::Limits;
 use crate::object::{mat_invert, mat_transform_point};
-use crate::raster::{ClipMask, Pixmap};
+use crate::raster::{ClipMask, ClipRef, Pixmap};
 
 #[derive(Debug, Clone)]
 pub struct MeshTriangle {
@@ -131,7 +131,7 @@ impl Shading {
         };
         let w = pixmap.width as usize;
         let h = pixmap.height as usize;
-        let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref_all());
         let (rx0, ry0, rx1, ry1) = if let Some(c) = clip {
             match c.non_zero_bounds() {
                 Some((a, b, d, e)) => (a as usize, b as usize, d as usize, e as usize),
@@ -178,9 +178,7 @@ impl Shading {
                         let mut bv = Vec::with_capacity(row_cap);
 
                         for x in rx0..rx1 {
-                            let ca = clip_slice
-                                .map(|cs| cs[row_off + x] as f32 / 255.0)
-                                .unwrap_or(1.0);
+                            let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
                             if ca <= 0.0005 {
                                 continue;
                             }
@@ -250,9 +248,7 @@ impl Shading {
                 let py = y as f64 + 0.5;
                 let row_off = y * w;
                 for x in rx0..rx1 {
-                    let ca = clip_slice
-                        .map(|cs| cs[row_off + x] as f32 / 255.0)
-                        .unwrap_or(1.0);
+                    let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
                     if ca <= 0.0005 {
                         continue;
                     }
@@ -417,13 +413,11 @@ fn fill_background(
     clip: Option<&ClipMask>,
 ) {
     let w = pixmap.width as usize;
-    let clip_slice = clip.map(|c| c.alpha.as_slice());
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref_all());
     pixmap.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         let row_off = y * w;
         for x in 0..w {
-            let ca = clip_slice
-                .map(|cs| cs[row_off + x] as f32 / 255.0)
-                .unwrap_or(1.0);
+            let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
             if ca <= 0.0005 {
                 continue;
             }
@@ -872,7 +866,7 @@ fn render_mesh(
 ) {
     let w = pixmap.width as usize;
     let h = pixmap.height as usize;
-    let clip_slice = clip.map(|c| c.alpha.as_slice());
+    let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref_all());
     let bb = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
     let inv_ctm = if bb.is_some() {
         match mat_invert(ctm) {
@@ -919,9 +913,7 @@ fn render_mesh(
                         continue;
                     }
                 }
-                let ca = clip_slice
-                    .map(|cs| cs[row_off + x] as f32 / 255.0)
-                    .unwrap_or(1.0);
+                let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
                 if ca <= 0.0005 {
                     continue;
                 }

@@ -155,6 +155,251 @@ pub fn find_startxref(data: &[u8]) -> Option<u64> {
     None
 }
 
+/// Read up to `buf.len()` bytes from `file` at `offset` using 100% safe OS APIs.
+pub(crate) fn file_read_at(file: &std::fs::File, offset: u64, mut buf: &mut [u8]) -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut total = 0usize;
+        let mut off = offset;
+        while !buf.is_empty() {
+            match file.seek_read(buf, off) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    off += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        total
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut total = 0usize;
+        let mut off = offset;
+        while !buf.is_empty() {
+            match file.read_at(buf, off) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    off += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        total
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, offset, buf);
+        0
+    }
+}
+
+/// Parse xref directly from a `std::fs::File` without reading the entire PDF into RAM.
+/// Returns `Err` if `startxref` is missing or broken so the caller can fall back to full-file scan.
+pub fn load_xref_file(
+    file: &std::fs::File,
+    file_len: usize,
+    limits: &Limits,
+) -> Result<XrefTable> {
+    let tail_start = file_len.saturating_sub(4096);
+    let mut tail = vec![0u8; file_len - tail_start];
+    let n = file_read_at(file, tail_start as u64, &mut tail);
+    tail.truncate(n);
+    let Some(start) = find_startxref(&tail) else {
+        return Err(PdfError::MissingXref);
+    };
+
+    let mut entries = XrefEntries::new();
+    let mut trailer: Option<Dict> = None;
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut current_off = Some(start);
+    let mut used_xref_stream = false;
+    let mut is_first = true;
+
+    while let Some(off) = current_off {
+        if visited.len() >= limits.max_xref_chain {
+            return Err(PdfError::LimitExceeded("xref /Prev chain length"));
+        }
+        if !visited.insert(off) {
+            break;
+        }
+        let off_usize = off as usize;
+        if off_usize >= file_len {
+            if is_first {
+                return Err(PdfError::MissingXref);
+            }
+            break;
+        }
+
+        // Peek first 8 KiB at `off` to identify classic `xref` vs xref stream.
+        let avail = file_len - off_usize;
+        let mut peek = vec![0u8; avail.min(8192)];
+        let pn = file_read_at(file, off, &mut peek);
+        peek.truncate(pn);
+        let mut peek_lex = Lexer::new(&peek, 0, limits);
+        peek_lex.skip_ws_and_comments();
+
+        let next_prev = if peek_lex.remaining().starts_with(b"xref") {
+            // Read classic xref section: start with min(avail, 1 MiB), grow if trailer not reached.
+            let mut win_len = avail.min(1024 * 1024);
+            let section_res = loop {
+                let mut slice = vec![0u8; win_len];
+                let rn = file_read_at(file, off, &mut slice);
+                slice.truncate(rn);
+                let mut lex = Lexer::new(&slice, 0, limits);
+                lex.skip_ws_and_comments();
+                let mut tmp_entries = XrefEntries::new();
+                match parse_classic_xref(&mut lex, &mut tmp_entries, limits) {
+                    Ok(section_trailer) => {
+                        // Merge entries (newer sections take precedence, so insert_if_absent).
+                        for (i, slot) in tmp_entries.dense.into_iter().enumerate() {
+                            if let Some(e) = slot {
+                                entries.insert_if_absent(i as u32, e);
+                            }
+                        }
+                        for (k, v) in tmp_entries.sparse {
+                            entries.insert_if_absent(k, v);
+                        }
+                        break Ok(section_trailer);
+                    }
+                    Err(e) => {
+                        if win_len >= avail || win_len >= 64 * 1024 * 1024 {
+                            break Err(e);
+                        }
+                        win_len = (win_len * 4).min(avail).min(64 * 1024 * 1024);
+                    }
+                }
+            };
+            match section_res {
+                Ok(section_trailer) => {
+                    if let Some(stm_off) = section_trailer.get("XRefStm").and_then(|o| o.as_int()) {
+                        if stm_off >= 0 && (stm_off as usize) < file_len {
+                            let _ = parse_xref_stream_file(
+                                file,
+                                file_len,
+                                stm_off as usize,
+                                &mut entries,
+                                limits,
+                            );
+                        }
+                    }
+                    let prev = section_trailer
+                        .get("Prev")
+                        .and_then(|o| o.as_int())
+                        .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                    if trailer.is_none() {
+                        trailer = Some(section_trailer);
+                    }
+                    prev
+                }
+                Err(e) => {
+                    if is_first {
+                        return Err(e);
+                    }
+                    None
+                }
+            }
+        } else {
+            match parse_xref_stream_file(file, file_len, off_usize, &mut entries, limits) {
+                Ok(stm_dict) => {
+                    if is_first {
+                        used_xref_stream = true;
+                    }
+                    let prev = stm_dict
+                        .get("Prev")
+                        .and_then(|o| o.as_int())
+                        .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                    if trailer.is_none() {
+                        trailer = Some(stm_dict);
+                    }
+                    prev
+                }
+                Err(e) => {
+                    if is_first {
+                        return Err(e);
+                    }
+                    None
+                }
+            }
+        };
+        is_first = false;
+        current_off = next_prev;
+    }
+
+    let Some(final_trailer) = trailer else {
+        return Err(PdfError::MissingXref);
+    };
+
+    Ok(XrefTable {
+        entries,
+        trailer: final_trailer,
+        last_startxref: start,
+        used_xref_stream,
+    })
+}
+
+fn parse_xref_stream_file(
+    file: &std::fs::File,
+    file_len: usize,
+    offset: usize,
+    entries: &mut XrefEntries,
+    limits: &Limits,
+) -> Result<Dict> {
+    let avail = file_len.saturating_sub(offset);
+    let mut header = vec![0u8; avail.min(8192)];
+    let hn = file_read_at(file, offset as u64, &mut header);
+    header.truncate(hn);
+    let mut lex = Lexer::new(&header, 0, limits);
+    let _obj_num = lex.read_token()?;
+    let _gen_num = lex.read_token()?;
+    let kw = lex.read_token()?;
+    if !matches!(kw, Some(Token::Keyword(ref s)) if s == "obj") {
+        return Err(PdfError::InvalidXref("expected 'obj' at xref stream".to_string()));
+    }
+    let dict = match lex.parse_object(0)? {
+        PdfObject::Dict(d) => d,
+        _ => return Err(PdfError::InvalidXref("xref stream missing dict".to_string())),
+    };
+    let declared_len = dict
+        .get("Length")
+        .and_then(|o| o.as_int())
+        .and_then(|v| if v >= 0 { Some(v as usize) } else { None });
+    let stm_kw = lex.read_token()?;
+    if !matches!(stm_kw, Some(Token::Keyword(ref s)) if s == "stream") {
+        return Err(PdfError::InvalidXref("expected 'stream' keyword".to_string()));
+    }
+    if header.get(lex.pos) == Some(&b'\r') {
+        lex.pos += 1;
+        if header.get(lex.pos) == Some(&b'\n') {
+            lex.pos += 1;
+        }
+    } else if header.get(lex.pos) == Some(&b'\n') {
+        lex.pos += 1;
+    }
+    let abs_data_start = offset + lex.pos;
+    let stream_avail = file_len.saturating_sub(abs_data_start);
+    let Some(data_len) = declared_len.map(|l| l.min(stream_avail)) else {
+        return Err(PdfError::InvalidXref("xref stream missing integer /Length".to_string()));
+    };
+    if data_len > 64 * 1024 * 1024 {
+        return Err(PdfError::LimitExceeded("xref stream size"));
+    }
+    let mut slice = vec![0u8; lex.pos + data_len + 32];
+    let to_read = slice.len().min(avail);
+    slice.truncate(to_read);
+    let rn = file_read_at(file, offset as u64, &mut slice);
+    slice.truncate(rn);
+    parse_xref_stream(&slice, 0, entries, limits)
+}
+
 /// Parse classic xref tables, hybrid `/XRefStm`, and PDF 1.5+ xref streams following `/Prev`.
 pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
     let Some(start) = find_startxref(data) else {
@@ -276,11 +521,45 @@ fn parse_classic_xref(
         if (count_tok as usize) > limits.max_objects {
             return Err(PdfError::LimitExceeded("xref subsection count"));
         }
-        let mut raw_entries: Vec<(i64, i64, String)> = Vec::new();
+        let max_num_excl = (first_tok as usize).saturating_add(count_tok as usize);
+        if max_num_excl <= limits.max_objects.saturating_add(1024) {
+            entries.reserve_dense(max_num_excl);
+        }
+
+        // Fast zero-allocation byte parser for standard classic xref rows (`nnnnnnnnnn ggggg n/f`).
+        let mut raw_entries: Vec<(i64, i64, u8)> = Vec::with_capacity((count_tok as usize).min(65_536));
         for _ in 0..count_tok {
             lex.skip_ws_and_comments();
-            if lex.remaining().starts_with(b"trailer") {
+            let rem = lex.remaining();
+            if rem.is_empty() || rem.starts_with(b"trailer") {
                 break;
+            }
+            if rem[0].is_ascii_digit() {
+                let mut p = 0usize;
+                let mut offset: i64 = 0;
+                while p < rem.len() && rem[p].is_ascii_digit() {
+                    offset = offset.saturating_mul(10).saturating_add((rem[p] - b'0') as i64);
+                    p += 1;
+                }
+                while p < rem.len() && crate::lexer::is_whitespace(rem[p]) {
+                    p += 1;
+                }
+                let g_start = p;
+                let mut gen: i64 = 0;
+                while p < rem.len() && rem[p].is_ascii_digit() {
+                    gen = gen.saturating_mul(10).saturating_add((rem[p] - b'0') as i64);
+                    p += 1;
+                }
+                while p < rem.len() && crate::lexer::is_whitespace(rem[p]) {
+                    p += 1;
+                }
+                if p > g_start && p < rem.len() && (rem[p] == b'n' || rem[p] == b'f') {
+                    let flag = rem[p];
+                    p += 1;
+                    lex.pos += p;
+                    raw_entries.push((offset, gen, flag));
+                    continue;
+                }
             }
             let Some(Token::Int(offset)) = lex.read_token()? else {
                 break;
@@ -291,14 +570,15 @@ fn parse_classic_xref(
             let Some(Token::Keyword(flag)) = lex.read_token()? else {
                 break;
             };
-            raw_entries.push((offset, gen, flag));
+            let fb = if flag == "n" { b'n' } else { b'f' };
+            raw_entries.push((offset, gen, fb));
         }
         // Recover from off-by-1 xref subsection start (e.g. `1 N` starting with `0000000000 65535 f`).
         let base_num = if first_tok == 1
             && raw_entries.len() >= 2
             && raw_entries[0].0 == 0
             && raw_entries[0].1 == 65535
-            && raw_entries[0].2 == "f"
+            && raw_entries[0].2 == b'f'
         {
             0u32
         } else {
@@ -307,7 +587,7 @@ fn parse_classic_xref(
         for (i, (offset, gen, flag)) in raw_entries.into_iter().enumerate() {
             let obj_num = base_num.saturating_add(i as u32);
             // Newer incremental updates take precedence: only insert if absent.
-            let entry = if flag == "n" && offset >= 0 && gen >= 0 && gen <= u16::MAX as i64 {
+            let entry = if flag == b'n' && offset >= 0 && gen >= 0 && gen <= u16::MAX as i64 {
                 XrefEntry::InUse {
                     offset: offset as u64,
                     gen: gen as u16,

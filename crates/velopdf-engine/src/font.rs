@@ -19,6 +19,7 @@ pub struct LoadedFont {
     pub is_cid: bool,
     pub is_vertical: bool,
     pub is_shift_jis: bool,
+    pub is_adobe_uni_cmap: bool,
     pub is_embedded: bool,
     pub is_symbolic: bool,
     pub has_explicit_encoding: bool,
@@ -43,6 +44,7 @@ impl Default for LoadedFont {
             is_cid: false,
             is_vertical: false,
             is_shift_jis: false,
+            is_adobe_uni_cmap: false,
             is_embedded: false,
             is_symbolic: false,
             has_explicit_encoding: false,
@@ -343,7 +345,19 @@ impl LoadedFont {
     /// Return glyph advance width in PDF text-space units (1/1000 em).
     pub fn advance_width_with_len(&self, code: u16, blen: usize, ch: char) -> f64 {
         let width_key = if self.is_cid {
-            self.map_cid_with_len(code, blen)
+            let mapped = self.map_cid_with_len(code, blen);
+            if self.is_adobe_uni_cmap && mapped == code && (0x0020..=0x007E).contains(&code) {
+                // Standard Adobe Unicode CMaps (UniJIS/UniKS/UniGB/UniCNS) map ASCII
+                // U+0020..U+007E to CID 1..95 in Adobe-Japan1/Korea1/GB1/CNS1.
+                let ascii_cid = code - 0x0020 + 1;
+                if self.widths.contains_key(&ascii_cid) {
+                    ascii_cid
+                } else {
+                    mapped
+                }
+            } else {
+                mapped
+            }
         } else {
             code
         };
@@ -1304,19 +1318,72 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
     static SERIF_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SERIF_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static MONO: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static MONO_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static MONO_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SYMBOL: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static DINGBAT: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static IMPACT: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
-    static CJK_JP: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static CJK_JP_MINCHO: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static CJK_JP_GOTHIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static CJK_KR: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static CJK_CN: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+
+    if lower_name.contains("myeongjo")
+        || lower_name.contains("batang")
+        || lower_name.contains("gulim")
+        || lower_name.contains("dotum")
+        || lower_name.contains("malgun")
+        || lower_name.contains("hygothic")
+        || lower_name.contains("smgothic")
+    {
+        if let Some(f) = CJK_KR
+            .get_or_init(|| {
+                find_first_font(&[
+                    "C:/Windows/Fonts/batang.ttc",
+                    "C:/Windows/Fonts/malgun.ttf",
+                    "C:/Windows/Fonts/gulim.ttc",
+                    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                    "/System/Library/Fonts/Supplemental/AppleMyungjo.ttf",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                ])
+            })
+            .clone()
+        {
+            return Some(f);
+        }
+    }
+
+    if lower_name.contains("gothic")
+        || lower_name.contains("kozgoth")
+        || lower_name.contains("meiryo")
+        || lower_name.contains("yugoth")
+        || lower_name.contains("hiragino")
+        || lower_name.contains("heiseikakugo")
+    {
+        if let Some(f) = CJK_JP_GOTHIC
+            .get_or_init(|| {
+                find_first_font(&[
+                    "C:/Windows/Fonts/msgothic.ttc",
+                    "C:/Windows/Fonts/YuGothR.ttc",
+                    "C:/Windows/Fonts/meiryo.ttc",
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/System/Library/Fonts/Hiragino Mincho ProN.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                ])
+            })
+            .clone()
+        {
+            return Some(f);
+        }
+    }
 
     if lower_name.contains("kozmin")
-        || lower_name.contains("kozgoth")
         || lower_name.contains("ryumin")
-        || lower_name.contains("gothicbbb")
         || lower_name.contains("mincho")
-        || lower_name.contains("hiragino")
+        || lower_name.contains("heiseimin")
     {
-        if let Some(f) = CJK_JP
+        if let Some(f) = CJK_JP_MINCHO
             .get_or_init(|| {
                 find_first_font(&[
                     "C:/Windows/Fonts/msmincho.ttc",
@@ -1324,6 +1391,35 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
                     "C:/Windows/Fonts/msgothic.ttc",
                     "C:/Windows/Fonts/meiryo.ttc",
                     "/System/Library/Fonts/Hiragino Mincho ProN.ttc",
+                    "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                ])
+            })
+            .clone()
+        {
+            return Some(f);
+        }
+    }
+
+    if lower_name.contains("simsun")
+        || lower_name.contains("simhei")
+        || lower_name.contains("mingliu")
+        || lower_name.contains("stsong")
+        || lower_name.contains("stheiti")
+        || lower_name.contains("msung")
+        || lower_name.contains("mhei")
+        || lower_name.contains("kaiti")
+    {
+        if let Some(f) = CJK_CN
+            .get_or_init(|| {
+                find_first_font(&[
+                    "C:/Windows/Fonts/msyh.ttc",
+                    "C:/Windows/Fonts/simsun.ttc",
+                    "C:/Windows/Fonts/mingliu.ttc",
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/System/Library/Fonts/STHeiti Medium.ttc",
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                 ])
             })
             .clone()
@@ -1385,6 +1481,38 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
     }
 
     if lower_name.contains("courier") || lower_name.contains("mono") {
+        if lower_name.contains("bold") {
+            if let Some(f) = MONO_BOLD
+                .get_or_init(|| {
+                    find_first_font(&[
+                        "C:/Windows/Fonts/courbd.ttf",
+                        "C:/Windows/Fonts/consolab.ttf",
+                        "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+                    ])
+                })
+                .clone()
+            {
+                return Some(f);
+            }
+        }
+        if lower_name.contains("italic") || lower_name.contains("oblique") {
+            if let Some(f) = MONO_ITALIC
+                .get_or_init(|| {
+                    find_first_font(&[
+                        "C:/Windows/Fonts/couri.ttf",
+                        "C:/Windows/Fonts/consolai.ttf",
+                        "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+                    ])
+                })
+                .clone()
+            {
+                return Some(f);
+            }
+        }
         return MONO
             .get_or_init(|| {
                 find_first_font(&[
