@@ -127,5 +127,11 @@
   "theme_light": "Tema claro",
   "theme_dark": "Tema oscuro",
   "prop_path": "Ruta",
-  "error_save": "No se pudo guardar el archivo: {msg}"
+  "error_save": "No se pudo guardar el archivo: {msg}",
+  "os_integration_registered": "Integrado en «Abrir con»",
+  "os_integration_register_btn": "Añadir a «Abrir con»",
+  "os_integration_unregister_btn": "Quitar",
+  "os_integration_success": "Azahar PDF Reader se ha añadido al menú «Abrir con».",
+  "os_integration_removed": "Se ha quitado Azahar PDF Reader del menú «Abrir con».",
+  "os_integration_error": "No se pudo actualizar la integración con el sistema: {msg}"
 }

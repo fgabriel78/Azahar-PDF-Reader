@@ -127,5 +127,11 @@
   "theme_light": "Light theme",
   "theme_dark": "Dark theme",
   "prop_path": "Path",
-  "error_save": "Failed to save file: {msg}"
+  "error_save": "Failed to save file: {msg}",
+  "os_integration_registered": "Added to \"Open with\"",
+  "os_integration_register_btn": "Add to \"Open with\"",
+  "os_integration_unregister_btn": "Remove",
+  "os_integration_success": "Azahar PDF Reader has been added to the \"Open with\" menu.",
+  "os_integration_removed": "Azahar PDF Reader has been removed from the \"Open with\" menu.",
+  "os_integration_error": "Could not update OS integration: {msg}"
 }

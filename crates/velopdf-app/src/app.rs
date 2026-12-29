@@ -45,6 +45,7 @@ pub struct AzaharPdfApp {
     pub show_sidebar: bool,
     pub sidebar_tab: SidebarTab,
     pub slideshow: bool,
+    pub os_registered: bool,
     pub sign_dialog: SignDialogState,
     pub recent: RecentFiles,
 
@@ -141,6 +142,7 @@ impl AzaharPdfApp {
             show_sidebar: true,
             sidebar_tab: SidebarTab::Thumbnails,
             slideshow: false,
+            os_registered: crate::os_integration::ensure_registered_if_allowed(),
             sign_dialog: SignDialogState::default(),
             recent: RecentFiles::load(),
             tabs: Vec::new(),
@@ -163,6 +165,40 @@ impl AzaharPdfApp {
 
     pub fn show_toast(&mut self, msg: String, ok: bool) {
         self.toast = Some((msg, ok, Instant::now() + Duration::from_secs(4)));
+    }
+
+    pub fn register_os_integration(&mut self) {
+        match crate::os_integration::register_pdf_handler() {
+            Ok(()) => {
+                self.os_registered = true;
+                let msg = self.tr.t(TextKey::OsIntegrationSuccess).to_string();
+                self.show_toast(msg, true);
+            }
+            Err(e) => {
+                self.os_registered = crate::os_integration::is_registered_for_current_exe();
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::OsIntegrationError, &[("msg", &e)]);
+                self.show_toast(msg, false);
+            }
+        }
+    }
+
+    pub fn unregister_os_integration(&mut self) {
+        match crate::os_integration::unregister_pdf_handler() {
+            Ok(()) => {
+                self.os_registered = false;
+                let msg = self.tr.t(TextKey::OsIntegrationRemoved).to_string();
+                self.show_toast(msg, true);
+            }
+            Err(e) => {
+                self.os_registered = crate::os_integration::is_registered_for_current_exe();
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::OsIntegrationError, &[("msg", &e)]);
+                self.show_toast(msg, false);
+            }
+        }
     }
 
     pub fn prompt_open_file(&mut self, open_sign_after: bool) {

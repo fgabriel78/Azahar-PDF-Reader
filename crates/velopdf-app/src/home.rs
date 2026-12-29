@@ -22,6 +22,8 @@ pub enum HomeAction {
     ClearRecent,
     ToggleTheme,
     ToggleLanguage,
+    RegisterOs,
+    UnregisterOs,
 }
 
 pub fn render_home(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &AppPalette) {
@@ -97,11 +99,47 @@ pub fn render_home(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &App
                                         });
                                     });
                                     ui.add_space(10.0);
-                                    ui.label(rich_regular(
-                                        app.tr.t(TextKey::HomeDropHint),
-                                        12.0,
-                                        palette.text_muted,
-                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label(rich_regular(
+                                            app.tr.t(TextKey::HomeDropHint),
+                                            12.0,
+                                            palette.text_muted,
+                                        ));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if app.os_registered {
+                                                    if ui
+                                                        .button(rich_regular(
+                                                            app.tr.t(
+                                                                TextKey::OsIntegrationUnregisterBtn,
+                                                            ),
+                                                            12.0,
+                                                            palette.text_muted,
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        action = Some(HomeAction::UnregisterOs);
+                                                    }
+                                                    ui.label(rich_semibold(
+                                                        app.tr
+                                                            .t(TextKey::OsIntegrationRegistered),
+                                                        12.0,
+                                                        palette.status_ok,
+                                                    ));
+                                                } else if ui
+                                                    .button(rich_regular(
+                                                        app.tr.t(TextKey::OsIntegrationRegisterBtn),
+                                                        12.0,
+                                                        palette.accent,
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action = Some(HomeAction::RegisterOs);
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
 
                             ui.add_space(16.0);
@@ -388,6 +426,8 @@ pub fn render_home(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: &App
                 };
                 app.tr.set_language(next);
             }
+            HomeAction::RegisterOs => app.register_os_integration(),
+            HomeAction::UnregisterOs => app.unregister_os_integration(),
         }
     }
 }

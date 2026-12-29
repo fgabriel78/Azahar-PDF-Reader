@@ -5,6 +5,7 @@ mod bottom_bar;
 mod document_tab;
 mod home;
 mod icons;
+mod os_integration;
 mod outline;
 mod recent;
 mod ribbon;
@@ -127,7 +128,31 @@ fn compute_initial_window_geometry() -> ([f32; 2], Option<[f32; 2]>) {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_pdf = std::env::args().nth(1).map(PathBuf::from);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--register") {
+        match os_integration::register_pdf_handler() {
+            Ok(()) => println!("Registered Azahar PDF Reader as a PDF handler."),
+            Err(e) => {
+                eprintln!("Failed to register Azahar PDF Reader: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--unregister") {
+        match os_integration::unregister_pdf_handler() {
+            Ok(()) => println!("Unregistered Azahar PDF Reader as a PDF handler."),
+            Err(e) => {
+                eprintln!("Failed to unregister Azahar PDF Reader: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    let initial_pdf = args
+        .into_iter()
+        .find(|a| !a.starts_with("--"))
+        .map(PathBuf::from);
     let (inner_size, initial_pos) = compute_initial_window_geometry();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Azahar PDF Reader")
@@ -310,5 +335,34 @@ mod tests {
         assert!(sh <= 728.0 - 31.0);
         assert!(sx >= 0.0 && sy >= 0.0);
         assert!(sy + sh + 31.0 + 1.0 <= 728.0);
+    }
+
+    #[test]
+    fn windows_open_command_strips_verbatim_prefix() {
+        let p = std::path::Path::new(r"\\?\C:\Program Files\Azahar\azahar-pdf-reader.exe");
+        assert_eq!(
+            os_integration::format_windows_open_command(p),
+            "\"C:\\Program Files\\Azahar\\azahar-pdf-reader.exe\" \"%1\""
+        );
+    }
+
+    #[test]
+    fn linux_desktop_entry_declares_pdf_mime() {
+        let entry = os_integration::build_linux_desktop_entry(std::path::Path::new(
+            "/opt/azahar/azahar-pdf-reader",
+        ));
+        assert!(entry.contains("Name=Azahar PDF Reader"));
+        assert!(entry.contains("Exec=\"/opt/azahar/azahar-pdf-reader\" %f"));
+        assert!(entry.contains("MimeType=application/pdf;"));
+        assert!(entry.contains("Icon=azahar-pdf-reader"));
+    }
+
+    #[test]
+    fn macos_info_plist_declares_pdf_uti() {
+        let plist = os_integration::build_macos_info_plist("0.3.0");
+        assert!(plist.contains("<string>Azahar PDF Reader</string>"));
+        assert!(plist.contains("<string>com.adobe.pdf</string>"));
+        assert!(plist.contains("<string>pdf</string>"));
+        assert!(plist.contains("<string>0.3.0</string>"));
     }
 }

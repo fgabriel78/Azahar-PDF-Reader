@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -20,8 +21,10 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("icon.ico");
     let ico = fs::read(&ico_path).expect("failed to read assets/icon.ico");
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let version_info = build_version_info(&pkg_version);
 
-    let (rsrc, relocs) = build_icon_rsrc(&ico);
+    let (rsrc, relocs) = build_rsrc(&ico, &version_info);
     let coff = wrap_coff_rsrc(&rsrc, &relocs, machine, reloc_type, coff_chars);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -71,7 +74,133 @@ fn pad_to_4(buf: &mut Vec<u8>) {
     }
 }
 
-fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
+fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) {
+    for u in s.encode_utf16() {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+}
+
+fn write_u16_at(buf: &mut [u8], off: usize, val: u16) {
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+fn build_string_entry(key: &str, value: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let val_utf16_len = value.encode_utf16().count() as u16 + 1;
+    buf.extend_from_slice(&0u16.to_le_bytes()); // wLength (patched)
+    buf.extend_from_slice(&val_utf16_len.to_le_bytes()); // wValueLength (in WCHARs)
+    buf.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
+    push_utf16_nul(&mut buf, key);
+    pad_to_4(&mut buf);
+    push_utf16_nul(&mut buf, value);
+    let len = buf.len() as u16;
+    write_u16_at(&mut buf, 0, len);
+    buf
+}
+
+fn build_version_info(pkg_version: &str) -> Vec<u8> {
+    let mut parts = pkg_version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let major: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let file_ver_str = format!("{major}.{minor}.{patch}.0");
+    let prod_ver_str = format!("{major}.{minor}.{patch}");
+
+    // VS_FIXEDFILEINFO (52 bytes)
+    let mut fixed = Vec::with_capacity(52);
+    fixed.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
+    fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
+    let ver_ms = ((major as u32) << 16) | (minor as u32);
+    let ver_ls = (patch as u32) << 16;
+    fixed.extend_from_slice(&ver_ms.to_le_bytes()); // dwFileVersionMS
+    fixed.extend_from_slice(&ver_ls.to_le_bytes()); // dwFileVersionLS
+    fixed.extend_from_slice(&ver_ms.to_le_bytes()); // dwProductVersionMS
+    fixed.extend_from_slice(&ver_ls.to_le_bytes()); // dwProductVersionLS
+    fixed.extend_from_slice(&0x0000_003Fu32.to_le_bytes()); // dwFileFlagsMask
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    fixed.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // dwFileOS = VOS_NT_WINDOWS32
+    fixed.extend_from_slice(&1u32.to_le_bytes()); // dwFileType = VFT_APP
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+
+    // StringTable ("040904B0" = en-US, UTF-16LE)
+    let mut string_table = Vec::new();
+    string_table.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    string_table.extend_from_slice(&0u16.to_le_bytes()); // wValueLength
+    string_table.extend_from_slice(&1u16.to_le_bytes()); // wType
+    push_utf16_nul(&mut string_table, "040904B0");
+    let entries = [
+        ("CompanyName", "Azahar PDF Reader Contributors"),
+        ("FileDescription", "Azahar PDF Reader"),
+        ("FileVersion", &file_ver_str),
+        ("InternalName", "azahar-pdf-reader"),
+        ("OriginalFilename", "azahar-pdf-reader.exe"),
+        ("ProductName", "Azahar PDF Reader"),
+        ("ProductVersion", &prod_ver_str),
+    ];
+    for (k, v) in entries {
+        pad_to_4(&mut string_table);
+        let child = build_string_entry(k, v);
+        string_table.extend_from_slice(&child);
+    }
+    let st_len = string_table.len() as u16;
+    write_u16_at(&mut string_table, 0, st_len);
+
+    // StringFileInfo
+    let mut sfi = Vec::new();
+    sfi.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    sfi.extend_from_slice(&0u16.to_le_bytes()); // wValueLength
+    sfi.extend_from_slice(&1u16.to_le_bytes()); // wType
+    push_utf16_nul(&mut sfi, "StringFileInfo");
+    pad_to_4(&mut sfi);
+    sfi.extend_from_slice(&string_table);
+    let sfi_len = sfi.len() as u16;
+    write_u16_at(&mut sfi, 0, sfi_len);
+
+    // Var ("Translation")
+    let mut var = Vec::new();
+    var.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    var.extend_from_slice(&4u16.to_le_bytes()); // wValueLength = 4 bytes
+    var.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
+    push_utf16_nul(&mut var, "Translation");
+    pad_to_4(&mut var);
+    var.extend_from_slice(&0x0409u16.to_le_bytes()); // LANG_ENGLISH / SUBLANG_ENGLISH_US
+    var.extend_from_slice(&0x04B0u16.to_le_bytes()); // Unicode code page (1200)
+    let var_len = var.len() as u16;
+    write_u16_at(&mut var, 0, var_len);
+
+    // VarFileInfo
+    let mut vfi = Vec::new();
+    vfi.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    vfi.extend_from_slice(&0u16.to_le_bytes()); // wValueLength
+    vfi.extend_from_slice(&1u16.to_le_bytes()); // wType
+    push_utf16_nul(&mut vfi, "VarFileInfo");
+    pad_to_4(&mut vfi);
+    vfi.extend_from_slice(&var);
+    let vfi_len = vfi.len() as u16;
+    write_u16_at(&mut vfi, 0, vfi_len);
+
+    // VS_VERSIONINFO root
+    let mut root = Vec::new();
+    root.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    root.extend_from_slice(&(fixed.len() as u16).to_le_bytes()); // wValueLength
+    root.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary fixed info)
+    push_utf16_nul(&mut root, "VS_VERSION_INFO");
+    pad_to_4(&mut root);
+    root.extend_from_slice(&fixed);
+    pad_to_4(&mut root);
+    root.extend_from_slice(&sfi);
+    pad_to_4(&mut root);
+    root.extend_from_slice(&vfi);
+    let root_len = root.len() as u16;
+    write_u16_at(&mut root, 0, root_len);
+
+    root
+}
+
+fn build_rsrc(ico: &[u8], version_info: &[u8]) -> (Vec<u8>, Vec<u32>) {
     assert!(ico.len() >= 6, "icon.ico too short");
     let reserved = read_u16_le(ico, 0);
     let ico_type = read_u16_le(ico, 2);
@@ -81,7 +210,7 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
     assert!(count >= 1, "ICO must contain at least one image");
     assert!(ico.len() >= 6 + count * 16, "ICO directory truncated");
 
-    let mut payloads: Vec<&[u8]> = Vec::with_capacity(count + 1);
+    let mut payloads: Vec<&[u8]> = Vec::with_capacity(count + 2);
     let mut group_dir: Vec<u8> = Vec::with_capacity(6 + count * 14);
     group_dir.extend_from_slice(&0u16.to_le_bytes());
     group_dir.extend_from_slice(&1u16.to_le_bytes());
@@ -104,20 +233,24 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
         group_dir.extend_from_slice(&((i + 1) as u16).to_le_bytes());
     }
     payloads.push(&group_dir);
+    payloads.push(version_info);
 
     let mut rsrc = Vec::new();
     let mut relocs = Vec::new();
 
-    // Level 1: Root directory (ID 3 = RT_ICON, ID 14 = RT_GROUP_ICON, sorted ascending).
+    // Level 1: Root directory (ID 3 = RT_ICON, ID 14 = RT_GROUP_ICON, ID 16 = RT_VERSION, sorted ascending).
     // Note: RT_MANIFEST is omitted here because rustc already embeds a default manifest
     // and winit configures PerMonitorV2 DPI awareness at startup; emitting a second
     // RT_MANIFEST causes MinGW ld `.rsrc merge failure: multiple non-default manifests`.
-    push_dir_header(&mut rsrc, 2);
+    push_dir_header(&mut rsrc, 3);
     rsrc.extend_from_slice(&3u32.to_le_bytes());
     let l1_icon_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
     rsrc.extend_from_slice(&14u32.to_le_bytes());
     let l1_group_patch = rsrc.len();
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+    rsrc.extend_from_slice(&16u32.to_le_bytes());
+    let l1_version_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
 
     // Level 2: RT_ICON directory (IDs 1..=count)
@@ -139,15 +272,25 @@ fn build_icon_rsrc(ico: &[u8]) -> (Vec<u8>, Vec<u32>) {
     let l2_group_patch = rsrc.len();
     rsrc.extend_from_slice(&0u32.to_le_bytes());
 
-    // Level 3: Language directories (0x0409 = en-US) for count RT_ICONs + 1 RT_GROUP_ICON
-    let total_items = count + 1;
+    // Level 2: RT_VERSION directory (ID 1)
+    let off_l2_version = rsrc.len() as u32;
+    write_u32_at(&mut rsrc, l1_version_patch, 0x8000_0000 | off_l2_version);
+    push_dir_header(&mut rsrc, 1);
+    rsrc.extend_from_slice(&1u32.to_le_bytes());
+    let l2_version_patch = rsrc.len();
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+
+    // Level 3: Language directories (0x0409 = en-US) for count RT_ICONs + 1 RT_GROUP_ICON + 1 RT_VERSION
+    let total_items = count + 2;
     let mut l3_data_patches = Vec::with_capacity(total_items);
     for i in 0..total_items {
         let off_l3 = rsrc.len() as u32;
         if i < count {
             write_u32_at(&mut rsrc, l2_icon_patches[i], 0x8000_0000 | off_l3);
-        } else {
+        } else if i == count {
             write_u32_at(&mut rsrc, l2_group_patch, 0x8000_0000 | off_l3);
+        } else {
+            write_u32_at(&mut rsrc, l2_version_patch, 0x8000_0000 | off_l3);
         }
         push_dir_header(&mut rsrc, 1);
         rsrc.extend_from_slice(&0x0409u32.to_le_bytes());

@@ -194,6 +194,12 @@ define_keys! {
     ThemeDark => "theme_dark",
     PropPath => "prop_path",
     ErrorSave => "error_save",
+    OsIntegrationRegistered => "os_integration_registered",
+    OsIntegrationRegisterBtn => "os_integration_register_btn",
+    OsIntegrationUnregisterBtn => "os_integration_unregister_btn",
+    OsIntegrationSuccess => "os_integration_success",
+    OsIntegrationRemoved => "os_integration_removed",
+    OsIntegrationError => "os_integration_error",
 }
 
 #[derive(Debug, Clone)]
