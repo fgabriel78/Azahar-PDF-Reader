@@ -4,6 +4,130 @@ use crate::color::{blend_pixel, BlendMode};
 use crate::object::{mat_invert, mat_transform_point};
 use crate::path::{FillRule, Path};
 
+/// Compact 8-bit coverage bitmap for a subpixel-quantized glyph outline.
+#[derive(Debug, Clone)]
+pub struct CachedGlyphMask {
+    pub ox: i32,
+    pub oy: i32,
+    pub w: u16,
+    pub h: u16,
+    pub alpha: Vec<u8>,
+}
+
+impl CachedGlyphMask {
+    pub fn empty() -> Self {
+        Self {
+            ox: 0,
+            oy: 0,
+            w: 0,
+            h: 0,
+            alpha: Vec::new(),
+        }
+    }
+
+    /// Rasterize a glyph `outline` under linear transform `lin = [a, b, c, d]` at 4x4 subpixel
+    /// phase `(sub_x, sub_y)` in `0..4`. Returns `None` if the glyph exceeds the cache tile size
+    /// (`160x160` px or `16_384` pixels total), signaling the caller to rasterize directly.
+    pub fn rasterize(outline: &Path, lin: [f64; 4], sub_x: u8, sub_y: u8) -> Option<Self> {
+        if outline.is_empty() {
+            return Some(Self::empty());
+        }
+        let ctm = [
+            lin[0],
+            lin[1],
+            lin[2],
+            lin[3],
+            (sub_x as f64 + 0.5) * 0.25,
+            (sub_y as f64 + 0.5) * 0.25,
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut edges = Vec::with_capacity(outline.total_points().min(4096));
+        for (sp_pts, _) in outline.iter_subpaths() {
+            let n = sp_pts.len();
+            if n < 2 {
+                continue;
+            }
+            let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
+            let mut prev = first;
+            for i in 0..n {
+                let next = if i + 1 < n {
+                    mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
+                } else {
+                    first
+                };
+                let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
+                prev = next;
+                if (y1 - y0).abs() < 1e-12 {
+                    continue;
+                }
+                let dir = if y1 > y0 {
+                    1
+                } else {
+                    std::mem::swap(&mut x0, &mut x1);
+                    std::mem::swap(&mut y0, &mut y1);
+                    -1
+                };
+                min_x = min_x.min(x0).min(x1);
+                max_x = max_x.max(x0).max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                edges.push(Edge {
+                    x0,
+                    y0,
+                    y1,
+                    dir,
+                    inv_slope: (x1 - x0) / (y1 - y0),
+                });
+            }
+        }
+        if edges.is_empty() || !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return Some(Self::empty());
+        }
+        let ox = min_x.floor() as i32;
+        let oy = min_y.floor() as i32;
+        let x1_i = max_x.ceil() as i32;
+        let y1_i = max_y.ceil() as i32;
+        let gw = (x1_i - ox).max(0) as usize;
+        let gh = (y1_i - oy).max(0) as usize;
+        if gw == 0 || gh == 0 {
+            return Some(Self::empty());
+        }
+        if gw > 160 || gh > 160 || gw * gh > 16_384 {
+            return None;
+        }
+        let ox_f = ox as f64;
+        let oy_f = oy as f64;
+        for e in &mut edges {
+            e.x0 -= ox_f;
+            e.y0 -= oy_f;
+            e.y1 -= oy_f;
+        }
+        let mut alpha = vec![0u8; gw * gh];
+        let mut cov = vec![0.0f32; gw];
+        let mut xings = Vec::with_capacity(32);
+        for y in 0..gh {
+            cov.fill(0.0);
+            rasterize_row_coverage_buf(&edges, y, 0, gw, FillRule::NonZero, &mut cov, &mut xings);
+            let row = &mut alpha[y * gw..(y + 1) * gw];
+            for (dst, &c) in row.iter_mut().zip(cov.iter()) {
+                if c > 0.0 {
+                    *dst = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Some(Self {
+            ox,
+            oy,
+            w: gw as u16,
+            h: gh as u16,
+            alpha,
+        })
+    }
+}
+
 /// RGBA8 straight-alpha pixmap used for rendering pages and isolated transparency groups.
 #[derive(Debug, Clone)]
 pub struct Pixmap {
@@ -38,13 +162,29 @@ impl Pixmap {
     /// Extract tightly packed RGB8 bytes (compositing any remaining alpha over white).
     pub fn to_rgb_bytes(&self) -> Vec<u8> {
         let n = (self.width as usize) * (self.height as usize);
-        let mut rgb = Vec::with_capacity(n * 3);
-        for px in self.data.chunks_exact(4) {
-            let a = px[3] as f32 / 255.0;
-            let inv = 1.0 - a;
-            rgb.push((px[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
-            rgb.push((px[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
-            rgb.push((px[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+        let mut rgb = vec![255u8; n * 3];
+        let convert_chunk = |(dst, src): (&mut [u8], &[u8])| {
+            for (out, px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                let a = px[3] as u32;
+                if a == 255 {
+                    out[0] = px[0];
+                    out[1] = px[1];
+                    out[2] = px[2];
+                } else if a > 0 {
+                    let bg = 255 * (255 - a) + 127;
+                    out[0] = ((px[0] as u32 * a + bg) / 255) as u8;
+                    out[1] = ((px[1] as u32 * a + bg) / 255) as u8;
+                    out[2] = ((px[2] as u32 * a + bg) / 255) as u8;
+                }
+            }
+        };
+        if n >= 32_768 {
+            const CHUNK_PX: usize = 16_384;
+            rgb.par_chunks_mut(CHUNK_PX * 3)
+                .zip(self.data.par_chunks(CHUNK_PX * 4))
+                .for_each(convert_chunk);
+        } else {
+            convert_chunk((&mut rgb, &self.data));
         }
         rgb
     }
@@ -236,10 +376,153 @@ impl Pixmap {
         // (e.g. `guiones` 1000-px wide dashed strokes, table rules, filled backgrounds).
         let x0_u = x0 as usize;
         let x1_u = x1 as usize;
+        let y0_u = y0 as usize;
+        let y1_u = y1 as usize;
         let ix0 = (rx0.ceil() as isize).clamp(x0, x1) as usize;
         let ix1 = (rx1.floor() as isize).clamp(ix0 as isize, x1) as usize;
 
-        for y in y0 as usize..y1 as usize {
+        // Parallel fast path for large Normal-blend rectangles (e.g. full-page 4K backgrounds).
+        if blend_mode == BlendMode::Normal
+            && ix0 < ix1
+            && (y1_u - y0_u) >= 32
+            && (x1_u - x0_u).saturating_mul(y1_u - y0_u) >= 32_768
+        {
+            let slice = &mut self.data[y0_u * w * 4..y1_u * w * 4];
+            let rgba_opaque = [sr, sg, sb, 255];
+            let clip_is_none = clip_ref.is_none();
+            slice
+                .par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(dy, row_data)| {
+                    let y = y0_u + dy;
+                    let cy0 = (y as f64).max(ry0);
+                    let cy1 = (y as f64 + 1.0).min(ry1);
+                    let cov_y = (cy1 - cy0) as f32;
+                    if cov_y <= 0.0 {
+                        return;
+                    }
+                    let row_off = y * w;
+                    let base_a = (cov_y * alpha * 255.0 + 0.5) as u32;
+                    let paint_edge = |row: &mut [u8], r_start: usize, r_end: usize| {
+                        for x in r_start..r_end {
+                            let ca_u8 = if clip_is_none { 255 } else { clip_ref.at(row_off, x, y) };
+                            if ca_u8 == 0 {
+                                continue;
+                            }
+                            let off = x * 4;
+                            let cx0 = (x as f64).max(rx0);
+                            let cx1 = (x as f64 + 1.0).min(rx1);
+                            let cov = (cx1 - cx0) as f32 * cov_y;
+                            let a_u32 = ((cov * alpha * ca_u8 as f32) + 0.5) as u32;
+                            if a_u32 == 0 {
+                                continue;
+                            }
+                            if a_u32 >= 255 {
+                                row[off..off + 4].copy_from_slice(&rgba_opaque);
+                            } else {
+                                let da = row[off + 3] as u32;
+                                if da == 255 {
+                                    let inv = 255 - a_u32;
+                                    row[off] = ((sr_u32 * a_u32 + row[off] as u32 * inv + 127) / 255) as u8;
+                                    row[off + 1] = ((sg_u32 * a_u32 + row[off + 1] as u32 * inv + 127) / 255) as u8;
+                                    row[off + 2] = ((sb_u32 * a_u32 + row[off + 2] as u32 * inv + 127) / 255) as u8;
+                                } else if da == 0 {
+                                    row[off] = sr;
+                                    row[off + 1] = sg;
+                                    row[off + 2] = sb;
+                                    row[off + 3] = a_u32 as u8;
+                                } else {
+                                    let dw = (da * (255 - a_u32) + 127) / 255;
+                                    let out_a = (a_u32 + dw).max(1);
+                                    let half = out_a >> 1;
+                                    row[off] = ((sr_u32 * a_u32 + row[off] as u32 * dw + half) / out_a).min(255) as u8;
+                                    row[off + 1] = ((sg_u32 * a_u32 + row[off + 1] as u32 * dw + half) / out_a).min(255) as u8;
+                                    row[off + 2] = ((sb_u32 * a_u32 + row[off + 2] as u32 * dw + half) / out_a).min(255) as u8;
+                                    row[off + 3] = out_a.min(255) as u8;
+                                }
+                            }
+                        }
+                    };
+                    if x0_u < ix0 {
+                        paint_edge(row_data, x0_u, ix0);
+                    }
+                    if base_a > 0 {
+                        if clip_is_none && base_a >= 255 {
+                            for px in row_data[ix0 * 4..ix1 * 4].chunks_exact_mut(4) {
+                                px.copy_from_slice(&rgba_opaque);
+                            }
+                        } else if clip_is_none {
+                            let inv = 255 - base_a;
+                            let sr_a = sr_u32 * base_a + 127;
+                            let sg_a = sg_u32 * base_a + 127;
+                            let sb_a = sb_u32 * base_a + 127;
+                            for px in row_data[ix0 * 4..ix1 * 4].chunks_exact_mut(4) {
+                                let da = px[3] as u32;
+                                if da == 255 {
+                                    px[0] = ((sr_a + px[0] as u32 * inv) / 255) as u8;
+                                    px[1] = ((sg_a + px[1] as u32 * inv) / 255) as u8;
+                                    px[2] = ((sb_a + px[2] as u32 * inv) / 255) as u8;
+                                } else if da == 0 {
+                                    px[0] = sr;
+                                    px[1] = sg;
+                                    px[2] = sb;
+                                    px[3] = base_a as u8;
+                                } else {
+                                    let dw = (da * inv + 127) / 255;
+                                    let out_a = (base_a + dw).max(1);
+                                    let half = out_a >> 1;
+                                    px[0] = ((sr_u32 * base_a + px[0] as u32 * dw + half) / out_a).min(255) as u8;
+                                    px[1] = ((sg_u32 * base_a + px[1] as u32 * dw + half) / out_a).min(255) as u8;
+                                    px[2] = ((sb_u32 * base_a + px[2] as u32 * dw + half) / out_a).min(255) as u8;
+                                    px[3] = out_a.min(255) as u8;
+                                }
+                            }
+                        } else {
+                            for x in ix0..ix1 {
+                                let ca_u8 = clip_ref.at(row_off, x, y);
+                                if ca_u8 == 0 {
+                                    continue;
+                                }
+                                let a_u32 = (base_a * ca_u8 as u32 + 127) / 255;
+                                if a_u32 == 0 {
+                                    continue;
+                                }
+                                let off = x * 4;
+                                if a_u32 >= 255 {
+                                    row_data[off..off + 4].copy_from_slice(&rgba_opaque);
+                                } else {
+                                    let da = row_data[off + 3] as u32;
+                                    if da == 255 {
+                                        let inv = 255 - a_u32;
+                                        row_data[off] = ((sr_u32 * a_u32 + row_data[off] as u32 * inv + 127) / 255) as u8;
+                                        row_data[off + 1] = ((sg_u32 * a_u32 + row_data[off + 1] as u32 * inv + 127) / 255) as u8;
+                                        row_data[off + 2] = ((sb_u32 * a_u32 + row_data[off + 2] as u32 * inv + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        row_data[off] = sr;
+                                        row_data[off + 1] = sg;
+                                        row_data[off + 2] = sb;
+                                        row_data[off + 3] = a_u32 as u8;
+                                    } else {
+                                        let dw = (da * (255 - a_u32) + 127) / 255;
+                                        let out_a = (a_u32 + dw).max(1);
+                                        let half = out_a >> 1;
+                                        row_data[off] = ((sr_u32 * a_u32 + row_data[off] as u32 * dw + half) / out_a).min(255) as u8;
+                                        row_data[off + 1] = ((sg_u32 * a_u32 + row_data[off + 1] as u32 * dw + half) / out_a).min(255) as u8;
+                                        row_data[off + 2] = ((sb_u32 * a_u32 + row_data[off + 2] as u32 * dw + half) / out_a).min(255) as u8;
+                                        row_data[off + 3] = out_a.min(255) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ix1 < x1_u {
+                        paint_edge(row_data, ix1, x1_u);
+                    }
+                });
+            return;
+        }
+
+        for y in y0_u..y1_u {
             let cy0 = (y as f64).max(ry0);
             let cy1 = (y as f64 + 1.0).min(ry1);
             let cov_y = (cy1 - cy0) as f32;
@@ -1080,28 +1363,43 @@ impl Pixmap {
         if group_alpha.len() < n || backdrop.data.len() < n * 4 {
             return;
         }
-        for i in 0..n {
-            let off = i * 4;
-            let ga_u8 = group_alpha[i];
-            if ga_u8 == 0 {
-                self.data[off] = 0;
-                self.data[off + 1] = 0;
-                self.data[off + 2] = 0;
-                self.data[off + 3] = 0;
-                continue;
-            }
-            let ag = ga_u8 as f32 / 255.0;
-            let a0 = backdrop.data[off + 3] as f32 / 255.0;
-            if a0 > 0.0005 {
-                let k = a0 / ag - a0;
-                for ch in 0..3 {
-                    let cn = self.data[off + ch] as f32 / 255.0;
-                    let c0 = backdrop.data[off + ch] as f32 / 255.0;
-                    let cg = (cn + (cn - c0) * k).clamp(0.0, 1.0);
-                    self.data[off + ch] = (cg * 255.0 + 0.5) as u8;
+        let process = |start_px: usize, dst: &mut [u8]| {
+            let count = dst.len() / 4;
+            let bd = &backdrop.data[start_px * 4..(start_px + count) * 4];
+            let ga = &group_alpha[start_px..start_px + count];
+            for i in 0..count {
+                let off = i * 4;
+                let ga_u8 = ga[i];
+                if ga_u8 == 0 {
+                    dst[off] = 0;
+                    dst[off + 1] = 0;
+                    dst[off + 2] = 0;
+                    dst[off + 3] = 0;
+                    continue;
                 }
+                let a0 = bd[off + 3];
+                if a0 > 0 {
+                    let ag = ga_u8 as f32 / 255.0;
+                    let a0_f = a0 as f32 / 255.0;
+                    let k = a0_f / ag - a0_f;
+                    for ch in 0..3 {
+                        let cn = dst[off + ch] as f32 / 255.0;
+                        let c0 = bd[off + ch] as f32 / 255.0;
+                        let cg = (cn + (cn - c0) * k).clamp(0.0, 1.0);
+                        dst[off + ch] = (cg * 255.0 + 0.5) as u8;
+                    }
+                }
+                dst[off + 3] = ga_u8;
             }
-            self.data[off + 3] = ga_u8;
+        };
+        if n >= 32_768 {
+            const CHUNK_PX: usize = 4096;
+            self.data
+                .par_chunks_mut(CHUNK_PX * 4)
+                .enumerate()
+                .for_each(|(ci, chunk)| process(ci * CHUNK_PX, chunk));
+        } else {
+            process(0, &mut self.data[..n * 4]);
         }
     }
 
@@ -1258,6 +1556,161 @@ impl Pixmap {
             group_alpha,
             group_shape,
         );
+    }
+
+    /// Fast fixed-point integer Porter-Duff SrcOver blit for a cached 8-bit glyph coverage mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_glyph_mask(
+        &mut self,
+        mask: &CachedGlyphMask,
+        origin_x: i32,
+        origin_y: i32,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) {
+        let gw = mask.w as i32;
+        let gh = mask.h as i32;
+        if gw == 0 || gh == 0 || alpha <= 0.0 {
+            return;
+        }
+        let dst_x0 = origin_x + mask.ox;
+        let dst_y0 = origin_y + mask.oy;
+        let dst_x1 = dst_x0 + gw;
+        let dst_y1 = dst_y0 + gh;
+
+        let mut x0 = dst_x0.max(0);
+        let mut y0 = dst_y0.max(0);
+        let mut x1 = dst_x1.min(self.width as i32);
+        let mut y1 = dst_y1.min(self.height as i32);
+        if let Some(c) = clip {
+            x0 = x0.max(c.bx0 as i32);
+            y0 = y0.max(c.by0 as i32);
+            x1 = x1.min(c.bx1 as i32);
+            y1 = y1.min(c.by1 as i32);
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let x0_u = x0 as usize;
+        let y0_u = y0 as usize;
+        let x1_u = x1 as usize;
+        let y1_u = y1 as usize;
+        let w = self.width as usize;
+        let gw_u = mask.w as usize;
+        let sx0 = (x0 - dst_x0) as usize;
+        let sy0 = (y0 - dst_y0) as usize;
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x0_u, y0_u, x1_u, y1_u));
+        let clip_is_none = clip_ref.is_none();
+        let full_alpha = alpha >= 0.999;
+        let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let sr_u8 = sr as u8;
+        let sg_u8 = sg as u8;
+        let sb_u8 = sb as u8;
+        let m_alpha = mask.alpha.as_slice();
+        let span_w = x1_u - x0_u;
+
+        if clip_is_none && full_alpha {
+            for ry in 0..(y1_u - y0_u) {
+                let y = y0_u + ry;
+                let src_row = &m_alpha[(sy0 + ry) * gw_u + sx0..(sy0 + ry) * gw_u + sx0 + span_w];
+                let dst_row = &mut self.data[(y * w + x0_u) * 4..(y * w + x1_u) * 4];
+                for (dx, &ma) in src_row.iter().enumerate() {
+                    if ma == 0 {
+                        continue;
+                    }
+                    let off = dx * 4;
+                    if ma == 255 {
+                        dst_row[off] = sr_u8;
+                        dst_row[off + 1] = sg_u8;
+                        dst_row[off + 2] = sb_u8;
+                        dst_row[off + 3] = 255;
+                    } else {
+                        let a = ma as u32;
+                        let da = dst_row[off + 3] as u32;
+                        if da == 255 {
+                            let inv = 255 - a;
+                            dst_row[off] = ((sr * a + dst_row[off] as u32 * inv + 127) / 255) as u8;
+                            dst_row[off + 1] = ((sg * a + dst_row[off + 1] as u32 * inv + 127) / 255) as u8;
+                            dst_row[off + 2] = ((sb * a + dst_row[off + 2] as u32 * inv + 127) / 255) as u8;
+                        } else if da == 0 {
+                            dst_row[off] = sr_u8;
+                            dst_row[off + 1] = sg_u8;
+                            dst_row[off + 2] = sb_u8;
+                            dst_row[off + 3] = ma;
+                        } else {
+                            let dw_a = (da * (255 - a) + 127) / 255;
+                            let out_a = (a + dw_a).max(1);
+                            let half = out_a >> 1;
+                            dst_row[off] = ((sr * a + dst_row[off] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[off + 1] = ((sg * a + dst_row[off + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[off + 2] = ((sb * a + dst_row[off + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[off + 3] = out_a.min(255) as u8;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for ry in 0..(y1_u - y0_u) {
+            let y = y0_u + ry;
+            let row_off = y * w;
+            let src_row = &m_alpha[(sy0 + ry) * gw_u + sx0..(sy0 + ry) * gw_u + sx0 + span_w];
+            let dst_row = &mut self.data[(row_off + x0_u) * 4..(row_off + x1_u) * 4];
+            for (dx, &ma) in src_row.iter().enumerate() {
+                if ma == 0 {
+                    continue;
+                }
+                let x = x0_u + dx;
+                let ca = if clip_is_none { 255u8 } else { clip_ref.at(row_off, x, y) };
+                if ca == 0 {
+                    continue;
+                }
+                let mut a = ma as u32;
+                if !full_alpha {
+                    a = (a * a_scale + 127) / 255;
+                }
+                if ca != 255 {
+                    a = (a * ca as u32 + 127) / 255;
+                }
+                if a == 0 {
+                    continue;
+                }
+                let off = dx * 4;
+                if a >= 255 {
+                    dst_row[off] = sr_u8;
+                    dst_row[off + 1] = sg_u8;
+                    dst_row[off + 2] = sb_u8;
+                    dst_row[off + 3] = 255;
+                } else {
+                    let da = dst_row[off + 3] as u32;
+                    if da == 255 {
+                        let inv = 255 - a;
+                        dst_row[off] = ((sr * a + dst_row[off] as u32 * inv + 127) / 255) as u8;
+                        dst_row[off + 1] = ((sg * a + dst_row[off + 1] as u32 * inv + 127) / 255) as u8;
+                        dst_row[off + 2] = ((sb * a + dst_row[off + 2] as u32 * inv + 127) / 255) as u8;
+                    } else if da == 0 {
+                        dst_row[off] = sr_u8;
+                        dst_row[off + 1] = sg_u8;
+                        dst_row[off + 2] = sb_u8;
+                        dst_row[off + 3] = a as u8;
+                    } else {
+                        let dw_a = (da * (255 - a) + 127) / 255;
+                        let out_a = (a + dw_a).max(1);
+                        let half = out_a >> 1;
+                        dst_row[off] = ((sr * a + dst_row[off] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[off + 1] = ((sg * a + dst_row[off + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[off + 2] = ((sb * a + dst_row[off + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[off + 3] = out_a.min(255) as u8;
+                    }
+                }
+            }
+        }
     }
 
     /// Zero-`dev_path`-alloc transformed fill: builds clipped device-space edges directly
@@ -1595,6 +2048,10 @@ impl Pixmap {
         let parallel = !track_group
             && row_count >= 48
             && (edges.len() >= 48 || row_count.saturating_mul(x_max - x_min) >= 32_768);
+        let parallel_ga = group_alpha.is_some()
+            && group_shape.is_none()
+            && row_count >= 48
+            && (edges.len() >= 48 || row_count.saturating_mul(x_max - x_min) >= 32_768);
         if use_buckets && !track_group {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
@@ -1655,6 +2112,48 @@ impl Pixmap {
                         );
                     }
                 });
+        } else if parallel_ga {
+            let ga_all = group_alpha.as_deref_mut().unwrap();
+            let ga_slice = &mut ga_all[y_min * w..y_max * w];
+            slice
+                .par_chunks_mut(w * 4 * BAND_H)
+                .zip(ga_slice.par_chunks_mut(w * BAND_H))
+                .enumerate()
+                .for_each(|(bi, (band_data, ga_band))| {
+                    let mut cov = vec![0.0f32; x_max - x_min];
+                    let mut xings = Vec::with_capacity(64);
+                    for (dy, (row_data, ga_row)) in band_data
+                        .chunks_mut(w * 4)
+                        .zip(ga_band.chunks_mut(w))
+                        .enumerate()
+                    {
+                        let y = y_min + bi * BAND_H + dy;
+                        cov.fill(0.0);
+                        if use_buckets {
+                            let idxs = &band_buckets[bi];
+                            if !idxs.is_empty() {
+                                rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
+                            }
+                        } else {
+                            rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
+                        }
+                        composite_row_cov(
+                            y,
+                            w,
+                            x_min,
+                            &cov,
+                            row_data,
+                            clip_slice,
+                            color_rgb,
+                            alpha,
+                            blend_mode,
+                            knockout,
+                            backdrop,
+                            Some(ga_row),
+                            None,
+                        );
+                    }
+                });
         } else {
             let mut cov = vec![0.0f32; x_max - x_min];
             let mut xings = Vec::with_capacity(32);
@@ -1705,6 +2204,263 @@ impl Pixmap {
 
     /// Composite a smaller pixmap `src` onto `self` starting at `(dst_x, dst_y)`,
     /// clipping to `self` bounds and multiplying source alpha by `alpha` and `clip`.
+    /// Parallel fixed-point integer Porter-Duff SrcOver tiling composite for non-overlapping
+    /// integer-step patterns (`tw <= step_w && th <= step_h`, Normal blend, no knockout/group alpha).
+    /// Composites `tile` directly onto `self` over `[mx0..mx1, my0..my1)` without allocating an
+    /// intermediate full-ROI `Pixmap`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_tiled_integer_over(
+        &mut self,
+        tile: &Pixmap,
+        bx0: i64,
+        by0: i64,
+        step_w: i64,
+        step_h: i64,
+        mx0: u32,
+        my0: u32,
+        mx1: u32,
+        my1: u32,
+        paint_alpha: f32,
+        mask: &ClipMask,
+    ) {
+        if mx0 >= mx1 || my0 >= my1 || paint_alpha <= 0.0 || step_w <= 0 || step_h <= 0 {
+            return;
+        }
+        let mx0_u = (mx0 as usize).min(self.width as usize);
+        let my0_u = (my0 as usize).min(self.height as usize);
+        let mx1_u = (mx1 as usize).min(self.width as usize);
+        let my1_u = (my1 as usize).min(self.height as usize);
+        if mx0_u >= mx1_u || my0_u >= my1_u {
+            return;
+        }
+        let roi_w = mx1_u - mx0_u;
+        let roi_h = my1_u - my0_u;
+        let dw = self.width as usize;
+        let tw = tile.width as usize;
+        let th = tile.height as usize;
+        let step_w_u = step_w as usize;
+        let clip_ref = mask.clip_ref(mx0_u, my0_u, mx1_u, my1_u);
+        let clip_is_none = clip_ref.is_none();
+        let full_alpha = paint_alpha >= 0.999;
+        let a_scale = (paint_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let tile_data = tile.data.as_slice();
+        let tx_start = (mx0_u as i64 - bx0).rem_euclid(step_w) as usize;
+
+        let blend_row = |ry: usize, dst_row: &mut [u8]| {
+            let dy = my0_u + ry;
+            let ty = (dy as i64 - by0).rem_euclid(step_h) as usize;
+            if ty >= th {
+                return;
+            }
+            let src_row_off = ty * tw;
+            let dst_row_off = dy * dw;
+            let mut tx = tx_start;
+            for x in mx0_u..mx1_u {
+                if tx < tw {
+                    let soff = (src_row_off + tx) * 4;
+                    let sa0 = tile_data[soff + 3];
+                    if sa0 != 0 {
+                        let ca = if clip_is_none {
+                            255u8
+                        } else {
+                            clip_ref.at(dst_row_off, x, dy)
+                        };
+                        if ca != 0 {
+                            let mut a = sa0 as u32;
+                            if !full_alpha {
+                                a = (a * a_scale + 127) / 255;
+                            }
+                            if ca != 255 {
+                                a = (a * ca as u32 + 127) / 255;
+                            }
+                            if a != 0 {
+                                let doff = x * 4;
+                                if a >= 255 {
+                                    dst_row[doff..doff + 4]
+                                        .copy_from_slice(&tile_data[soff..soff + 4]);
+                                    dst_row[doff + 3] = 255;
+                                } else {
+                                    let da = dst_row[doff + 3] as u32;
+                                    if da == 255 {
+                                        let inv = 255 - a;
+                                        dst_row[doff] = ((tile_data[soff] as u32 * a
+                                            + dst_row[doff] as u32 * inv
+                                            + 127)
+                                            / 255)
+                                            as u8;
+                                        dst_row[doff + 1] = ((tile_data[soff + 1] as u32 * a
+                                            + dst_row[doff + 1] as u32 * inv
+                                            + 127)
+                                            / 255)
+                                            as u8;
+                                        dst_row[doff + 2] = ((tile_data[soff + 2] as u32 * a
+                                            + dst_row[doff + 2] as u32 * inv
+                                            + 127)
+                                            / 255)
+                                            as u8;
+                                        dst_row[doff + 3] = 255;
+                                    } else if da == 0 {
+                                        dst_row[doff] = tile_data[soff];
+                                        dst_row[doff + 1] = tile_data[soff + 1];
+                                        dst_row[doff + 2] = tile_data[soff + 2];
+                                        dst_row[doff + 3] = a as u8;
+                                    } else {
+                                        let dw_a = (da * (255 - a) + 127) / 255;
+                                        let out_a = (a + dw_a).max(1);
+                                        let half = out_a >> 1;
+                                        dst_row[doff] = ((tile_data[soff] as u32 * a
+                                            + dst_row[doff] as u32 * dw_a
+                                            + half)
+                                            / out_a)
+                                            .min(255)
+                                            as u8;
+                                        dst_row[doff + 1] = ((tile_data[soff + 1] as u32 * a
+                                            + dst_row[doff + 1] as u32 * dw_a
+                                            + half)
+                                            / out_a)
+                                            .min(255)
+                                            as u8;
+                                        dst_row[doff + 2] = ((tile_data[soff + 2] as u32 * a
+                                            + dst_row[doff + 2] as u32 * dw_a
+                                            + half)
+                                            / out_a)
+                                            .min(255)
+                                            as u8;
+                                        dst_row[doff + 3] = out_a.min(255) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tx += 1;
+                if tx == step_w_u {
+                    tx = 0;
+                }
+            }
+        };
+
+        let slice = &mut self.data[my0_u * dw * 4..my1_u * dw * 4];
+        if roi_h >= 32 && roi_w * roi_h >= 16_384 {
+            slice
+                .par_chunks_mut(dw * 4)
+                .enumerate()
+                .for_each(|(ry, row)| blend_row(ry, row));
+        } else {
+            for (ry, row) in slice.chunks_mut(dw * 4).enumerate() {
+                blend_row(ry, row);
+            }
+        }
+    }
+
+    /// Parallel fixed-point integer Porter-Duff SrcOver with two independent clips (e.g.
+    /// `gstate.clip` + `gstate.smask`), avoiding full-page clip-mask intersection allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_over_at_dual_clip(
+        &mut self,
+        src: &Pixmap,
+        dst_x: u32,
+        dst_y: u32,
+        alpha: f32,
+        clip1: Option<&ClipMask>,
+        clip2: Option<&ClipMask>,
+    ) {
+        if dst_x >= self.width || dst_y >= self.height || alpha <= 0.0 {
+            return;
+        }
+        let copy_w = src.width.min(self.width - dst_x) as usize;
+        let copy_h = src.height.min(self.height - dst_y) as usize;
+        let dw = self.width as usize;
+        let sw = src.width as usize;
+        let dx0 = dst_x as usize;
+        let dy0 = dst_y as usize;
+        let c1 = clip1.map_or(ClipRef::None, |c| c.clip_ref(dx0, dy0, dx0 + copy_w, dy0 + copy_h));
+        let c2 = clip2.map_or(ClipRef::None, |c| c.clip_ref(dx0, dy0, dx0 + copy_w, dy0 + copy_h));
+        let c1_none = c1.is_none();
+        let c2_none = c2.is_none();
+        let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let full_alpha = alpha >= 0.999;
+        let src_data = src.data.as_slice();
+        let blend_row = |sy: usize, dst_row: &mut [u8]| {
+            let dy = dy0 + sy;
+            let dst_row_off = dy * dw;
+            let src_row_off = sy * sw;
+            for sx in 0..copy_w {
+                let soff = (src_row_off + sx) * 4;
+                let sa0 = src_data[soff + 3];
+                if sa0 == 0 {
+                    continue;
+                }
+                let dx = dx0 + sx;
+                let ca1 = if c1_none { 255u8 } else { c1.at(dst_row_off, dx, dy) };
+                if ca1 == 0 {
+                    continue;
+                }
+                let ca2 = if c2_none { 255u8 } else { c2.at(dst_row_off, dx, dy) };
+                if ca2 == 0 {
+                    continue;
+                }
+                let mut a = sa0 as u32;
+                if !full_alpha {
+                    a = (a * a_scale + 127) / 255;
+                }
+                if ca1 != 255 {
+                    a = (a * ca1 as u32 + 127) / 255;
+                }
+                if ca2 != 255 {
+                    a = (a * ca2 as u32 + 127) / 255;
+                }
+                if a == 0 {
+                    continue;
+                }
+                let doff = dx * 4;
+                if a >= 255 {
+                    dst_row[doff..doff + 4].copy_from_slice(&src_data[soff..soff + 4]);
+                    dst_row[doff + 3] = 255;
+                } else {
+                    let da = dst_row[doff + 3] as u32;
+                    if da == 255 {
+                        let inv = 255 - a;
+                        dst_row[doff] =
+                            ((src_data[soff] as u32 * a + dst_row[doff] as u32 * inv + 127) / 255) as u8;
+                        dst_row[doff + 1] =
+                            ((src_data[soff + 1] as u32 * a + dst_row[doff + 1] as u32 * inv + 127) / 255) as u8;
+                        dst_row[doff + 2] =
+                            ((src_data[soff + 2] as u32 * a + dst_row[doff + 2] as u32 * inv + 127) / 255) as u8;
+                        dst_row[doff + 3] = 255;
+                    } else if da == 0 {
+                        dst_row[doff] = src_data[soff];
+                        dst_row[doff + 1] = src_data[soff + 1];
+                        dst_row[doff + 2] = src_data[soff + 2];
+                        dst_row[doff + 3] = a as u8;
+                    } else {
+                        let dw_a = (da * (255 - a) + 127) / 255;
+                        let out_a = (a + dw_a).max(1);
+                        let half = out_a >> 1;
+                        dst_row[doff] =
+                            ((src_data[soff] as u32 * a + dst_row[doff] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[doff + 1] =
+                            ((src_data[soff + 1] as u32 * a + dst_row[doff + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[doff + 2] =
+                            ((src_data[soff + 2] as u32 * a + dst_row[doff + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                        dst_row[doff + 3] = out_a.min(255) as u8;
+                    }
+                }
+            }
+        };
+        let slice = &mut self.data[dy0 * dw * 4..(dy0 + copy_h) * dw * 4];
+        if copy_h >= 32 && copy_w * copy_h >= 16_384 {
+            slice
+                .par_chunks_mut(dw * 4)
+                .enumerate()
+                .for_each(|(sy, row)| blend_row(sy, row));
+        } else {
+            for (sy, row) in slice.chunks_mut(dw * 4).enumerate() {
+                blend_row(sy, row);
+            }
+        }
+    }
+
     pub fn composite_over_at(
         &mut self,
         src: &Pixmap,
@@ -1747,6 +2503,91 @@ impl Pixmap {
                 dst_y as usize + copy_h,
             )
         });
+
+        // Fast parallel fixed-point integer Porter-Duff SrcOver for Normal blend groups/patterns.
+        if !knockout
+            && mode == BlendMode::Normal
+            && dst_group_alpha.is_none()
+            && dst_group_shape.is_none()
+        {
+            let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let full_alpha = alpha >= 0.999;
+            let src_data = src.data.as_slice();
+            let dx0 = dst_x as usize;
+            let dy0 = dst_y as usize;
+            let blend_row = |sy: usize, dst_row: &mut [u8]| {
+                let dy = dy0 + sy;
+                let dst_row_off = dy * dw;
+                let src_row_off = sy * sw;
+                for sx in 0..copy_w {
+                    let soff = (src_row_off + sx) * 4;
+                    let sa0 = src_data[soff + 3];
+                    if sa0 == 0 {
+                        continue;
+                    }
+                    let dx = dx0 + sx;
+                    let ca = clip_ref.at(dst_row_off, dx, dy);
+                    if ca == 0 {
+                        continue;
+                    }
+                    let mut a = sa0 as u32;
+                    if !full_alpha {
+                        a = (a * a_scale + 127) / 255;
+                    }
+                    if ca != 255 {
+                        a = (a * ca as u32 + 127) / 255;
+                    }
+                    if a == 0 {
+                        continue;
+                    }
+                    let doff = dx * 4;
+                    if a >= 255 {
+                        dst_row[doff..doff + 4].copy_from_slice(&src_data[soff..soff + 4]);
+                        dst_row[doff + 3] = 255;
+                    } else {
+                        let da = dst_row[doff + 3] as u32;
+                        if da == 255 {
+                            let inv = 255 - a;
+                            dst_row[doff] =
+                                ((src_data[soff] as u32 * a + dst_row[doff] as u32 * inv + 127) / 255) as u8;
+                            dst_row[doff + 1] =
+                                ((src_data[soff + 1] as u32 * a + dst_row[doff + 1] as u32 * inv + 127) / 255) as u8;
+                            dst_row[doff + 2] =
+                                ((src_data[soff + 2] as u32 * a + dst_row[doff + 2] as u32 * inv + 127) / 255) as u8;
+                            dst_row[doff + 3] = 255;
+                        } else if da == 0 {
+                            dst_row[doff] = src_data[soff];
+                            dst_row[doff + 1] = src_data[soff + 1];
+                            dst_row[doff + 2] = src_data[soff + 2];
+                            dst_row[doff + 3] = a as u8;
+                        } else {
+                            let dw_a = (da * (255 - a) + 127) / 255;
+                            let out_a = (a + dw_a).max(1);
+                            let half = out_a >> 1;
+                            dst_row[doff] =
+                                ((src_data[soff] as u32 * a + dst_row[doff] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[doff + 1] =
+                                ((src_data[soff + 1] as u32 * a + dst_row[doff + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[doff + 2] =
+                                ((src_data[soff + 2] as u32 * a + dst_row[doff + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                            dst_row[doff + 3] = out_a.min(255) as u8;
+                        }
+                    }
+                }
+            };
+            let slice = &mut self.data[dy0 * dw * 4..(dy0 + copy_h) * dw * 4];
+            if copy_h >= 32 && copy_w * copy_h >= 16_384 {
+                slice
+                    .par_chunks_mut(dw * 4)
+                    .enumerate()
+                    .for_each(|(sy, row)| blend_row(sy, row));
+            } else {
+                for (sy, row) in slice.chunks_mut(dw * 4).enumerate() {
+                    blend_row(sy, row);
+                }
+            }
+            return;
+        }
 
         for sy in 0..copy_h {
             let dy = dst_y as usize + sy;
@@ -2003,6 +2844,154 @@ impl Pixmap {
         let start_byte = y0 * w * 4;
         let end_byte = y1 * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
+
+        // Fast integer fixed-point nearest-neighbor Normal-blend path (e.g. 4K scanned PDFs,
+        // JPX SMask upscales, and opaque photos without downscaling or hi_mask).
+        if !downscale && hi_mask.is_none() && mode == BlendMode::Normal {
+            let clip_is_none = clip_ref.is_none();
+            let full_alpha = alpha >= 0.999;
+            let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let axis_aligned = inv[1].abs() < 1e-12 && inv[2].abs() < 1e-12;
+            let iw_f = iw as f64;
+            let ih_f = ih as f64;
+            let paint_fast_row = |dy: usize, row_data: &mut [u8]| {
+                let y = y0 + dy;
+                let row_off = y * w;
+                let py = y as f64 + 0.5;
+                if axis_aligned {
+                    let v = inv[3] * py + inv[5];
+                    if !(0.0..=1.0).contains(&v) {
+                        return;
+                    }
+                    let sy = (((1.0 - v) * ih_f) as usize).min(ih - 1);
+                    let src_row_base = sy * iw;
+                    let mut u = inv[0] * (x0 as f64 + 0.5) + inv[4];
+                    let du = inv[0];
+                    for x in x0..x1 {
+                        if (0.0..=1.0).contains(&u) {
+                            let sx = ((u * iw_f) as usize).min(iw - 1);
+                            let ioff = (src_row_base + sx) * 4;
+                            if ioff + 3 < img_rgba.len() {
+                                let sa0 = img_rgba[ioff + 3];
+                                if sa0 != 0 {
+                                    let ca = if clip_is_none { 255u8 } else { clip_ref.at(row_off, x, y) };
+                                    if ca != 0 {
+                                        let mut a = sa0 as u32;
+                                        if !full_alpha {
+                                            a = (a * a_scale + 127) / 255;
+                                        }
+                                        if ca != 255 {
+                                            a = (a * ca as u32 + 127) / 255;
+                                        }
+                                        if a != 0 {
+                                            let off = x * 4;
+                                            if a >= 255 {
+                                                row_data[off..off + 4].copy_from_slice(&img_rgba[ioff..ioff + 4]);
+                                                row_data[off + 3] = 255;
+                                            } else {
+                                                let da = row_data[off + 3] as u32;
+                                                if da == 255 {
+                                                    let inv_a = 255 - a;
+                                                    row_data[off] = ((img_rgba[ioff] as u32 * a + row_data[off] as u32 * inv_a + 127) / 255) as u8;
+                                                    row_data[off + 1] = ((img_rgba[ioff + 1] as u32 * a + row_data[off + 1] as u32 * inv_a + 127) / 255) as u8;
+                                                    row_data[off + 2] = ((img_rgba[ioff + 2] as u32 * a + row_data[off + 2] as u32 * inv_a + 127) / 255) as u8;
+                                                    row_data[off + 3] = 255;
+                                                } else if da == 0 {
+                                                    row_data[off] = img_rgba[ioff];
+                                                    row_data[off + 1] = img_rgba[ioff + 1];
+                                                    row_data[off + 2] = img_rgba[ioff + 2];
+                                                    row_data[off + 3] = a as u8;
+                                                } else {
+                                                    let dw_a = (da * (255 - a) + 127) / 255;
+                                                    let out_a = (a + dw_a).max(1);
+                                                    let half = out_a >> 1;
+                                                    row_data[off] = ((img_rgba[ioff] as u32 * a + row_data[off] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                                    row_data[off + 1] = ((img_rgba[ioff + 1] as u32 * a + row_data[off + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                                    row_data[off + 2] = ((img_rgba[ioff + 2] as u32 * a + row_data[off + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                                    row_data[off + 3] = out_a.min(255) as u8;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        u += du;
+                    }
+                } else {
+                    for x in x0..x1 {
+                        let px = x as f64 + 0.5;
+                        let (u, v) = mat_transform_point(inv, px, py);
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                            continue;
+                        }
+                        let sx = ((u * iw_f) as usize).min(iw - 1);
+                        let sy = (((1.0 - v) * ih_f) as usize).min(ih - 1);
+                        let ioff = (sy * iw + sx) * 4;
+                        if ioff + 3 >= img_rgba.len() {
+                            continue;
+                        }
+                        let sa0 = img_rgba[ioff + 3];
+                        if sa0 == 0 {
+                            continue;
+                        }
+                        let ca = if clip_is_none { 255u8 } else { clip_ref.at(row_off, x, y) };
+                        if ca == 0 {
+                            continue;
+                        }
+                        let mut a = sa0 as u32;
+                        if !full_alpha {
+                            a = (a * a_scale + 127) / 255;
+                        }
+                        if ca != 255 {
+                            a = (a * ca as u32 + 127) / 255;
+                        }
+                        if a == 0 {
+                            continue;
+                        }
+                        let off = x * 4;
+                        if a >= 255 {
+                            row_data[off..off + 4].copy_from_slice(&img_rgba[ioff..ioff + 4]);
+                            row_data[off + 3] = 255;
+                        } else {
+                            let da = row_data[off + 3] as u32;
+                            if da == 255 {
+                                let inv_a = 255 - a;
+                                row_data[off] = ((img_rgba[ioff] as u32 * a + row_data[off] as u32 * inv_a + 127) / 255) as u8;
+                                row_data[off + 1] = ((img_rgba[ioff + 1] as u32 * a + row_data[off + 1] as u32 * inv_a + 127) / 255) as u8;
+                                row_data[off + 2] = ((img_rgba[ioff + 2] as u32 * a + row_data[off + 2] as u32 * inv_a + 127) / 255) as u8;
+                                row_data[off + 3] = 255;
+                            } else if da == 0 {
+                                row_data[off] = img_rgba[ioff];
+                                row_data[off + 1] = img_rgba[ioff + 1];
+                                row_data[off + 2] = img_rgba[ioff + 2];
+                                row_data[off + 3] = a as u8;
+                            } else {
+                                let dw_a = (da * (255 - a) + 127) / 255;
+                                let out_a = (a + dw_a).max(1);
+                                let half = out_a >> 1;
+                                row_data[off] = ((img_rgba[ioff] as u32 * a + row_data[off] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                row_data[off + 1] = ((img_rgba[ioff + 1] as u32 * a + row_data[off + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                row_data[off + 2] = ((img_rgba[ioff + 2] as u32 * a + row_data[off + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                row_data[off + 3] = out_a.min(255) as u8;
+                            }
+                        }
+                    }
+                }
+            };
+            if y1 - y0 >= 32 && (x1 - x0) * (y1 - y0) >= 16_384 {
+                slice
+                    .par_chunks_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(dy, row_data)| paint_fast_row(dy, row_data));
+            } else {
+                for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
+                    paint_fast_row(dy, row_data);
+                }
+            }
+            return;
+        }
+
         slice
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -2552,9 +3541,203 @@ impl Pixmap {
         let inv_bh = th as f64 / bh;
         let step_px = (base_ctm[0].hypot(base_ctm[1]) * x_step)
             .min(base_ctm[2].hypot(base_ctm[3]) * y_step);
-        let ss: usize = if step_px < 32.0 { 4 } else { 2 };
+        let ss: usize = if step_px < 4.0 {
+            4
+        } else if step_px < 32.0 {
+            2
+        } else {
+            1
+        };
         let inv_ss = 1.0 / ss as f64;
         let inv_ss2 = 1.0 / (ss * ss) as f32;
+
+        // Fast axis-aligned 1x-sampled Normal-blend tiling path (e.g. fractional-step large
+        // background tiles at 4K like `7384872|1` /P1): computes row `v` once per row and uses
+        // fixed-point integer SrcOver.
+        if ss == 1 && mode == BlendMode::Normal && inv[1].abs() < 1e-12 && inv[2].abs() < 1e-12 {
+            let mask_is_none = mask_ref.is_none();
+            let full_alpha = alpha >= 0.999;
+            let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let paint_fast_tile_row = |y: usize, row_data: &mut [u8]| {
+                let py = y as f64 + 0.5;
+                let v = inv[3] * py + inv[5];
+                let vm = (v - bb_y0).rem_euclid(y_step);
+                if vm >= bh {
+                    return;
+                }
+                let fy = (bh - vm) * inv_bh - 0.5;
+                let iy0 = (fy.floor() as isize).clamp(0, th as isize - 1) as usize;
+                let iy1 = (iy0 + 1).min(th - 1);
+                let wy1 = ((fy - iy0 as f64).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                let wy0 = 256 - wy1;
+                let r0 = iy0 * tw;
+                let r1 = iy1 * tw;
+                let row_off = y * w;
+                let du = inv[0];
+                let u0 = inv[0] * (x0 as f64 + 0.5) + inv[4];
+                let mut um = (u0 - bb_x0).rem_euclid(x_step);
+                let step_incremental = du.abs() < x_step;
+                let mut u = u0;
+                for x in x0..x1 {
+                    let ca = if mask_is_none {
+                        255u8
+                    } else {
+                        mask_ref.at(row_off, x, y)
+                    };
+                    if ca != 0 {
+                        if um < bw {
+                            let fx = um * inv_bw - 0.5;
+                            let ix0 = (fx.floor() as isize).clamp(0, tw as isize - 1) as usize;
+                            let ix1 = (ix0 + 1).min(tw - 1);
+                            let wx1 = ((fx - ix0 as f64).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                            let wx0 = 256 - wx1;
+                            let i00 = (r0 + ix0) * 4;
+                            let i10 = (r0 + ix1) * 4;
+                            let i01 = (r1 + ix0) * 4;
+                            let i11 = (r1 + ix1) * 4;
+                            let a00 = tile_data[i00 + 3] as u32;
+                            let a10 = tile_data[i10 + 3] as u32;
+                            let a01 = tile_data[i01 + 3] as u32;
+                            let a11 = tile_data[i11 + 3] as u32;
+                            if (a00 | a10 | a01 | a11) != 0 {
+                                let w00 = (wx0 * wy0) >> 8;
+                                let w10 = (wx1 * wy0) >> 8;
+                                let w01 = (wx0 * wy1) >> 8;
+                                let w11 = (wx1 * wy1) >> 8;
+                                let (sr, sg, sb, sa0) = if (a00 & a10 & a01 & a11) == 255 {
+                                    let wsum = (w00 + w10 + w01 + w11).max(1);
+                                    let half = wsum >> 1;
+                                    let sr = (tile_data[i00] as u32 * w00
+                                        + tile_data[i10] as u32 * w10
+                                        + tile_data[i01] as u32 * w01
+                                        + tile_data[i11] as u32 * w11
+                                        + half)
+                                        / wsum;
+                                    let sg = (tile_data[i00 + 1] as u32 * w00
+                                        + tile_data[i10 + 1] as u32 * w10
+                                        + tile_data[i01 + 1] as u32 * w01
+                                        + tile_data[i11 + 1] as u32 * w11
+                                        + half)
+                                        / wsum;
+                                    let sb = (tile_data[i00 + 2] as u32 * w00
+                                        + tile_data[i10 + 2] as u32 * w10
+                                        + tile_data[i01 + 2] as u32 * w01
+                                        + tile_data[i11 + 2] as u32 * w11
+                                        + half)
+                                        / wsum;
+                                    (sr, sg, sb, 255u32)
+                                } else {
+                                    let pa00 = w00 * a00;
+                                    let pa10 = w10 * a10;
+                                    let pa01 = w01 * a01;
+                                    let pa11 = w11 * a11;
+                                    let pa_sum = pa00 + pa10 + pa01 + pa11;
+                                    if pa_sum == 0 {
+                                        if step_incremental {
+                                            um += du;
+                                            if um >= x_step {
+                                                um -= x_step;
+                                            } else if um < 0.0 {
+                                                um += x_step;
+                                            }
+                                        } else {
+                                            u += du;
+                                            um = (u - bb_x0).rem_euclid(x_step);
+                                        }
+                                        continue;
+                                    }
+                                    let wsum = (w00 + w10 + w01 + w11).max(1);
+                                    let sa0 = (pa_sum + (wsum >> 1)) / wsum;
+                                    let half = pa_sum >> 1;
+                                    let sr = (tile_data[i00] as u32 * pa00
+                                        + tile_data[i10] as u32 * pa10
+                                        + tile_data[i01] as u32 * pa01
+                                        + tile_data[i11] as u32 * pa11
+                                        + half)
+                                        / pa_sum;
+                                    let sg = (tile_data[i00 + 1] as u32 * pa00
+                                        + tile_data[i10 + 1] as u32 * pa10
+                                        + tile_data[i01 + 1] as u32 * pa01
+                                        + tile_data[i11 + 1] as u32 * pa11
+                                        + half)
+                                        / pa_sum;
+                                    let sb = (tile_data[i00 + 2] as u32 * pa00
+                                        + tile_data[i10 + 2] as u32 * pa10
+                                        + tile_data[i01 + 2] as u32 * pa01
+                                        + tile_data[i11 + 2] as u32 * pa11
+                                        + half)
+                                        / pa_sum;
+                                    (sr, sg, sb, sa0)
+                                };
+                                let mut a = sa0;
+                                if !full_alpha {
+                                    a = (a * a_scale + 127) / 255;
+                                }
+                                if ca != 255 {
+                                    a = (a * ca as u32 + 127) / 255;
+                                }
+                                if a != 0 {
+                                    let off = x * 4;
+                                    if a >= 255 {
+                                        row_data[off] = sr as u8;
+                                        row_data[off + 1] = sg as u8;
+                                        row_data[off + 2] = sb as u8;
+                                        row_data[off + 3] = 255;
+                                    } else {
+                                        let da = row_data[off + 3] as u32;
+                                        if da == 255 {
+                                            let inv_a = 255 - a;
+                                            row_data[off] = ((sr * a + row_data[off] as u32 * inv_a + 127) / 255) as u8;
+                                            row_data[off + 1] = ((sg * a + row_data[off + 1] as u32 * inv_a + 127) / 255) as u8;
+                                            row_data[off + 2] = ((sb * a + row_data[off + 2] as u32 * inv_a + 127) / 255) as u8;
+                                            row_data[off + 3] = 255;
+                                        } else if da == 0 {
+                                            row_data[off] = sr as u8;
+                                            row_data[off + 1] = sg as u8;
+                                            row_data[off + 2] = sb as u8;
+                                            row_data[off + 3] = a as u8;
+                                        } else {
+                                            let dw_a = (da * (255 - a) + 127) / 255;
+                                            let out_a = (a + dw_a).max(1);
+                                            let half = out_a >> 1;
+                                            row_data[off] = ((sr * a + row_data[off] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                            row_data[off + 1] = ((sg * a + row_data[off + 1] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                            row_data[off + 2] = ((sb * a + row_data[off + 2] as u32 * dw_a + half) / out_a).min(255) as u8;
+                                            row_data[off + 3] = out_a.min(255) as u8;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if step_incremental {
+                        um += du;
+                        if um >= x_step {
+                            um -= x_step;
+                        } else if um < 0.0 {
+                            um += x_step;
+                        }
+                    } else {
+                        u += du;
+                        um = (u - bb_x0).rem_euclid(x_step);
+                    }
+                }
+            };
+            let start_byte = y0 * w * 4;
+            let end_byte = y1 * w * 4;
+            let slice = &mut self.data[start_byte..end_byte];
+            if y1 - y0 >= 32 {
+                slice
+                    .par_chunks_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(dy, row)| paint_fast_tile_row(y0 + dy, row));
+            } else {
+                for (dy, row) in slice.chunks_mut(w * 4).enumerate() {
+                    paint_fast_tile_row(y0 + dy, row);
+                }
+            }
+            return;
+        }
 
         let paint_row = |y: usize, row_data: &mut [u8]| {
             let row_off = y * w;
@@ -2801,21 +3984,46 @@ impl ClipMask {
     }
 
     pub fn from_alpha(width: u32, height: u32, alpha: Vec<u8>) -> Self {
+        Self::from_alpha_roi(width, height, alpha, 0, 0, width as usize, height as usize)
+    }
+
+    /// Construct a `ClipMask` from a full-size alpha buffer whose non-zero entries are known
+    /// to lie inside `[x0..x1, y0..y1)`.
+    pub fn from_alpha_roi(
+        width: u32,
+        height: u32,
+        alpha: Vec<u8>,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> Self {
         let w16 = width.min(u16::MAX as u32) as u16;
+        let rx0 = x0.min(width as usize);
+        let ry0 = y0.min(height as usize);
+        let rx1 = x1.min(width as usize);
+        let ry1 = y1.min(height as usize);
         let mut m = Self {
             width,
             height,
             alpha,
             rect_f: None,
-            bx0: 0,
-            by0: 0,
-            bx1: width as usize,
-            by1: height as usize,
+            bx0: rx0,
+            by0: ry0,
+            bx1: rx1,
+            by1: ry1,
             row_x0: vec![w16; height as usize],
             row_x1: vec![0u16; height as usize],
             partial_pixels: Vec::new(),
         };
-        m.recompute_bounds_and_partials(0, 0, width as usize, height as usize);
+        if rx0 < rx1 && ry0 < ry1 {
+            m.recompute_bounds_only(rx0, ry0, rx1, ry1);
+        } else {
+            m.bx0 = 0;
+            m.by0 = 0;
+            m.bx1 = 0;
+            m.by1 = 0;
+        }
         m
     }
 
@@ -2968,6 +4176,22 @@ impl ClipMask {
         let cov_b = rect_subpixel_cov_1d(self.by1 - 1, ry0, ry1);
         let bx0_16 = self.bx0.min(u16::MAX as usize) as u16;
         let bx1_16 = self.bx1.min(u16::MAX as usize) as u16;
+        if cov_t == 255
+            && cov_b == 255
+            && cov_l == 255
+            && cov_r == 255
+            && (self.by1 - self.by0) >= 64
+            && (self.bx1 - self.bx0).saturating_mul(self.by1 - self.by0) >= 65_536
+        {
+            self.row_x0[self.by0..self.by1].fill(bx0_16);
+            self.row_x1[self.by0..self.by1].fill(bx1_16);
+            let bx0 = self.bx0;
+            let bx1 = self.bx1;
+            self.alpha[self.by0 * w..self.by1 * w]
+                .par_chunks_mut(w)
+                .for_each(|row| row[bx0..bx1].fill(255));
+            return;
+        }
         for y in self.by0..self.by1 {
             let cy = if y == self.by0 {
                 cov_t
@@ -3105,6 +4329,58 @@ impl ClipMask {
                     drow[off..off + 4].copy_from_slice(&rgba);
                 }
             }
+        }
+    }
+
+    fn recompute_bounds_only(&mut self, rx0: usize, ry0: usize, rx1: usize, ry1: usize) {
+        let w = self.width as usize;
+        let w16 = self.width.min(u16::MAX as u32) as u16;
+        self.partial_pixels.clear();
+        let mut min_x = rx1;
+        let mut max_x = rx0;
+        let mut min_y = ry1;
+        let mut max_y = ry0;
+        for y in 0..self.height as usize {
+            if y < ry0 || y >= ry1 {
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+                continue;
+            }
+            let row_off = y * w;
+            let row = &self.alpha[row_off + rx0..row_off + rx1];
+            if let Some(first) = row.iter().position(|&a| a > 0) {
+                let last = row.iter().rposition(|&a| a > 0).unwrap_or(first);
+                let fx = rx0 + first;
+                let lx = rx0 + last + 1;
+                self.row_x0[y] = fx.min(u16::MAX as usize) as u16;
+                self.row_x1[y] = lx.min(u16::MAX as usize) as u16;
+                if y < min_y {
+                    min_y = y;
+                }
+                if y + 1 > max_y {
+                    max_y = y + 1;
+                }
+                if fx < min_x {
+                    min_x = fx;
+                }
+                if lx > max_x {
+                    max_x = lx;
+                }
+            } else {
+                self.row_x0[y] = w16;
+                self.row_x1[y] = 0;
+            }
+        }
+        if min_x < max_x && min_y < max_y {
+            self.bx0 = min_x;
+            self.by0 = min_y;
+            self.bx1 = max_x;
+            self.by1 = max_y;
+        } else {
+            self.bx0 = 0;
+            self.by0 = 0;
+            self.bx1 = 0;
+            self.by1 = 0;
         }
     }
 
@@ -3654,6 +4930,105 @@ impl ClipMask {
         self.recompute_bounds_and_partials(self.bx0, self.by0, self.bx1, self.by1);
     }
 
+    /// Intersect this mask in place with another `ClipMask` (handling rect-only masks efficiently).
+    pub fn intersect_clip_mask(&mut self, other: &ClipMask) {
+        if self.is_empty() {
+            return;
+        }
+        if other.is_empty() {
+            self.clear_all_with_flush(None);
+            return;
+        }
+        if other.is_rect_only() {
+            if let Some([rx0, ry0, rx1, ry1]) = other.rect_f {
+                if self.intersect_axis_rect(rx0, ry0, rx1, ry1) {
+                    return;
+                }
+                let nx0 = self.bx0.max(other.bx0);
+                let ny0 = self.by0.max(other.by0);
+                let nx1 = self.bx1.min(other.bx1);
+                let ny1 = self.by1.min(other.by1);
+                if nx0 >= nx1 || ny0 >= ny1 {
+                    self.clear_all_with_flush(None);
+                    return;
+                }
+                let w = self.width as usize;
+                let cref = other.clip_ref(self.bx0, self.by0, self.bx1, self.by1);
+                for y in self.by0..self.by1 {
+                    let off = y * w;
+                    for x in self.bx0..self.bx1 {
+                        let i = off + x;
+                        let a = self.alpha[i];
+                        if a > 0 {
+                            let b = cref.at(off, x, y);
+                            self.alpha[i] = ((a as u16 * b as u16 + 127) / 255) as u8;
+                        }
+                    }
+                }
+                self.recompute_bounds_and_partials(nx0, ny0, nx1, ny1);
+                return;
+            }
+            self.clear_all_with_flush(None);
+            return;
+        }
+        let nx0 = self.bx0.max(other.bx0);
+        let ny0 = self.by0.max(other.by0);
+        let nx1 = self.bx1.min(other.bx1);
+        let ny1 = self.by1.min(other.by1);
+        if nx0 >= nx1 || ny0 >= ny1 {
+            self.clear_all_with_flush(None);
+            return;
+        }
+        let w = self.width as usize;
+        if self.is_rect_only() {
+            let cref = self.clip_ref(nx0, ny0, nx1, ny1);
+            let h = self.height as usize;
+            let mut alpha = vec![0u8; w * h];
+            for y in ny0..ny1 {
+                let off = y * w;
+                for x in nx0..nx1 {
+                    let i = off + x;
+                    let b = other.alpha[i];
+                    if b > 0 {
+                        let a = cref.at(off, x, y);
+                        if a > 0 {
+                            alpha[i] = ((a as u16 * b as u16 + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+            *self = ClipMask::from_alpha_roi(self.width, self.height, alpha, nx0, ny0, nx1, ny1);
+            return;
+        }
+        // Both materialized: zero outside [nx0..nx1, ny0..ny1] and multiply inside.
+        for y in self.by0..ny0 {
+            let off = y * w;
+            self.alpha[off + self.bx0..off + self.bx1].fill(0);
+        }
+        for y in ny1..self.by1 {
+            let off = y * w;
+            self.alpha[off + self.bx0..off + self.bx1].fill(0);
+        }
+        for y in ny0..ny1 {
+            let off = y * w;
+            if self.bx0 < nx0 {
+                self.alpha[off + self.bx0..off + nx0].fill(0);
+            }
+            if nx1 < self.bx1 {
+                self.alpha[off + nx1..off + self.bx1].fill(0);
+            }
+            for x in nx0..nx1 {
+                let i = off + x;
+                let a = self.alpha[i];
+                if a > 0 {
+                    let b = other.alpha[i];
+                    self.alpha[i] = ((a as u16 * b as u16 + 127) / 255) as u8;
+                }
+            }
+        }
+        self.recompute_bounds_and_partials(nx0, ny0, nx1, ny1);
+    }
+
     /// Tight bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of pixels with `alpha > 0`.
     #[inline]
     pub fn non_zero_bounds(&self) -> Option<(u32, u32, u32, u32)> {
@@ -3887,7 +5262,8 @@ impl ClipMask {
             }
         }
 
-        let use_par = ops.len() >= 16 && active_rows >= 64;
+        let use_par = active_rows >= 64
+            && (ops.len() >= 16 || active_rows.saturating_mul(bx1 - bx0) >= 65_536);
         let (new_bx0, new_by0, new_bx1, new_by1) = if use_par {
             let strip_h = ((active_rows + 31) / 32).max(8);
             let alpha_slice = &mut self.alpha[by0 * w..by1 * w];
@@ -4898,12 +6274,9 @@ fn composite_row_cov(
 ) {
     let row_off = y * w;
     let src_a = alpha.clamp(0.0, 1.0);
-    // Fast integer fixed-point Porter-Duff Normal blend (eliminates 12 f32 conversions/pixel).
-    if !knockout
-        && blend_mode == BlendMode::Normal
-        && group_alpha_row.is_none()
-        && group_shape_row.is_none()
-    {
+    // Fast integer fixed-point Porter-Duff Normal blend (eliminates 12 f32 conversions/pixel),
+    // including non-isolated transparency group alpha tracking (`group_alpha_row`).
+    if !knockout && blend_mode == BlendMode::Normal && group_shape_row.is_none() {
         let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
@@ -4927,6 +6300,12 @@ fn composite_row_cov(
             };
             if a_u32 == 0 {
                 continue;
+            }
+            if let Some(ref mut ga_row) = group_alpha_row {
+                if let Some(slot) = ga_row.get_mut(x) {
+                    let old_a = *slot as u32;
+                    *slot = (a_u32 + (old_a * (255 - a_u32) + 127) / 255).min(255) as u8;
+                }
             }
             let off = x * 4;
             if a_u32 >= 255 {

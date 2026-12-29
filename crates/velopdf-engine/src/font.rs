@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static NEXT_FONT_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::limits::Limits;
 use crate::path::Path;
@@ -9,6 +12,7 @@ use crate::type1_cff::CffOrType1Font;
 /// system font substitution for Standard-14 fonts, and a built-in fallback.
 #[derive(Clone)]
 pub struct LoadedFont {
+    pub font_id: u64,
     pub font_data: Option<Arc<Vec<u8>>>,
     pub cff_or_t1: Option<Arc<CffOrType1Font>>,
     pub code_names: HashMap<u8, String>,
@@ -30,11 +34,13 @@ pub struct LoadedFont {
     pub cid_to_gid: Option<Vec<u16>>,
     pub code_byte_lens: Vec<(u32, u32, usize)>, // codespacerange (lo, hi, byte_len)
     pub code_to_char: [Option<char>; 256],
+    outline_cache: Arc<Mutex<HashMap<(u16, usize), Arc<Path>>>>,
 }
 
 impl Default for LoadedFont {
     fn default() -> Self {
         Self {
+            font_id: NEXT_FONT_ID.fetch_add(1, Ordering::Relaxed),
             font_data: None,
             cff_or_t1: None,
             code_names: HashMap::new(),
@@ -56,6 +62,7 @@ impl Default for LoadedFont {
             cid_to_gid: None,
             code_byte_lens: Vec::new(),
             code_to_char: [None; 256],
+            outline_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -404,8 +411,37 @@ impl LoadedFont {
         }
     }
 
-    /// Extract glyph outline in normalized 1-em coordinates (baseline at y=0, cap-height ~0.72).
-    pub fn glyph_outline_with_len(&self, code: u16, blen: usize, ch: char, limits: &Limits) -> Path {
+    /// Extract glyph outline in normalized 1-em coordinates (baseline at y=0, cap-height ~0.72),
+    /// memoized per `(code, blen)` so repeated characters skip `Face::parse` and Bézier flattening.
+    pub fn glyph_outline_with_len(
+        &self,
+        code: u16,
+        blen: usize,
+        ch: char,
+        limits: &Limits,
+    ) -> Arc<Path> {
+        if let Ok(cache) = self.outline_cache.lock() {
+            if let Some(cached) = cache.get(&(code, blen)) {
+                return Arc::clone(cached);
+            }
+        }
+        let path = self.build_glyph_outline_with_len(code, blen, ch, limits);
+        let arc = Arc::new(path);
+        if let Ok(mut cache) = self.outline_cache.lock() {
+            if cache.len() < 4096 {
+                cache.insert((code, blen), Arc::clone(&arc));
+            }
+        }
+        arc
+    }
+
+    fn build_glyph_outline_with_len(
+        &self,
+        code: u16,
+        blen: usize,
+        ch: char,
+        limits: &Limits,
+    ) -> Path {
         let cid = self.map_cid_with_len(code, blen);
         if let Some(ref cff) = self.cff_or_t1 {
             if self.is_cid {

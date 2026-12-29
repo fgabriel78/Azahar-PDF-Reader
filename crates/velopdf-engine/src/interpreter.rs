@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{ClipBatchOp, ClipMask, ClipRef, Pixmap};
+use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, Shading};
 
 const MAX_FORM_CALLS: usize = 50_000;
@@ -43,12 +43,17 @@ struct CachedImage {
     smask: Option<Arc<DecodedSMask>>,
 }
 
+type GlyphMaskKey = (u64, u16, u8, [u32; 4], u8, u8);
+
 #[derive(Default)]
 pub(crate) struct RenderCache {
     forms: HashMap<ObjRef, CachedForm>,
     form_pix: HashMap<(ObjRef, u32, u32, bool, u64), Arc<Pixmap>>,
     pattern_mean: HashMap<(ObjRef, u64), [f32; 4]>,
     pattern_tile: HashMap<(ObjRef, u32, u32, u64), Arc<Pixmap>>,
+    smask_cache: HashMap<(ObjRef, u32, u32, u64, [u64; 6]), Arc<ClipMask>>,
+    glyph_masks: HashMap<GlyphMaskKey, CachedGlyphMask>,
+    glyph_masks_bytes: usize,
     images: HashMap<(ObjRef, u64), Arc<CachedImage>>,
     images_bytes: usize,
 }
@@ -159,7 +164,7 @@ enum ActiveFont {
 struct GraphicsState {
     ctm: [f64; 6],
     clip: Option<Arc<ClipMask>>,
-    smask: Option<Vec<u8>>, // Per-pixel soft mask alpha (same size as pixmap), replaces previous
+    smask: Option<Arc<ClipMask>>, // Per-pixel soft mask alpha (shared via Arc), replaces previous
     stroke_cs: ColorSpace,
     fill_cs: ColorSpace,
     stroke_color: Vec<f64>,
@@ -673,14 +678,22 @@ impl<'a> Interpreter<'a> {
         match (&self.gstate.clip, &self.gstate.smask) {
             (None, None) => None,
             (Some(c), None) => Some(Arc::clone(c)),
-            (None, Some(sm)) => Some(Arc::new(ClipMask::from_alpha(
-                self.pixmap.width,
-                self.pixmap.height,
-                sm.clone(),
-            ))),
+            (None, Some(sm)) => Some(Arc::clone(sm)),
             (Some(c), Some(sm)) => {
+                if sm.is_empty() {
+                    return Some(Arc::clone(sm));
+                }
+                if c.is_empty() {
+                    return Some(Arc::clone(c));
+                }
+                if c.clip_ref(sm.bx0, sm.by0, sm.bx1, sm.by1).is_none() {
+                    return Some(Arc::clone(sm));
+                }
+                if sm.clip_ref(c.bx0, c.by0, c.bx1, c.by1).is_none() {
+                    return Some(Arc::clone(c));
+                }
                 let mut m = (**c).clone();
-                m.intersect_mask(sm);
+                m.intersect_clip_mask(sm);
                 Some(Arc::new(m))
             }
         }
@@ -2628,7 +2641,20 @@ impl<'a> Interpreter<'a> {
                             .cloned()
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
-                            cm.intersect_path(&dev_path, rule);
+                            let used_rect = if cm.is_rect_only() {
+                                if let Some([rx0, ry0, rx1, ry1]) =
+                                    path_as_axis_rect_transformed(&dev_path, IDENTITY_MAT)
+                                {
+                                    cm.intersect_axis_rect(rx0, ry0, rx1, ry1)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !used_rect {
+                                cm.intersect_path(&dev_path, rule);
+                            }
                             self.paint_pattern(&pat_name, resources, cm, self.gstate.fill_alpha, false);
                         }
                     } else {
@@ -2661,7 +2687,20 @@ impl<'a> Interpreter<'a> {
                             .cloned()
                             .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
                         if let Some(ref mut cm) = pat_clip {
-                            cm.intersect_path(&outline, FillRule::NonZero);
+                            let used_rect = if cm.is_rect_only() {
+                                if let Some([rx0, ry0, rx1, ry1]) =
+                                    path_as_axis_rect_transformed(&outline, IDENTITY_MAT)
+                                {
+                                    cm.intersect_axis_rect(rx0, ry0, rx1, ry1)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !used_rect {
+                                cm.intersect_path(&outline, FillRule::NonZero);
+                            }
                             self.paint_pattern(
                                 &pat_name,
                                 resources,
@@ -2967,16 +3006,41 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let Some(smask_obj) = d.get("SMask") {
+            let sm_ref = smask_obj.as_ref();
             let resolved = self.doc.resolve(smask_obj).unwrap_or(PdfObject::Null);
             if resolved.as_name() == Some("None") || resolved.is_null() {
                 self.gstate.smask = None;
             } else if let Some(sm_dict) = resolved.as_dict() {
-                self.gstate.smask = self.render_soft_mask(sm_dict, resources);
+                self.gstate.smask = self.render_soft_mask(sm_dict, sm_ref, resources);
             }
         }
     }
 
-    fn render_soft_mask(&mut self, sm_dict: &Dict, parent_res: &Dict) -> Option<Vec<u8>> {
+    fn render_soft_mask(
+        &mut self,
+        sm_dict: &Dict,
+        sm_ref: Option<ObjRef>,
+        parent_res: &Dict,
+    ) -> Option<Arc<ClipMask>> {
+        let w = self.pixmap.width;
+        let h = self.pixmap.height;
+        let ctm_bits = [
+            self.gstate.ctm[0].to_bits(),
+            self.gstate.ctm[1].to_bits(),
+            self.gstate.ctm[2].to_bits(),
+            self.gstate.ctm[3].to_bits(),
+            self.gstate.ctm[4].to_bits(),
+            self.gstate.ctm[5].to_bits(),
+        ];
+        if let Some(r) = sm_ref {
+            if let Some(cached) = self
+                .form_cache
+                .smask_cache
+                .get(&(r, w, h, self.res_scope, ctm_bits))
+            {
+                return Some(Arc::clone(cached));
+            }
+        }
         if self.depth >= MAX_FORM_DEPTH || self.smask_calls >= MAX_SMASK_CALLS {
             return None;
         }
@@ -3008,9 +3072,6 @@ impl<'a> Interpreter<'a> {
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| parse_matrix(&o))
             .unwrap_or(IDENTITY_MAT);
-
-        let w = self.pixmap.width;
-        let h = self.pixmap.height;
 
         let group_cs = g_stm
             .dict
@@ -3086,11 +3147,26 @@ impl<'a> Interpreter<'a> {
             }
             (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8
         };
+        if gw == 0 || gh == 0 {
+            let clip_arc = Arc::new(if bg_m == 0 {
+                ClipMask::from_rect(w, h, 0.0, 0.0, 0.0, 0.0)
+            } else if bg_m == 255 {
+                ClipMask::full(w, h)?
+            } else {
+                let n = (w as usize) * (h as usize);
+                ClipMask::from_alpha(w, h, vec![bg_m; n])
+            });
+            if let Some(r) = sm_ref {
+                if self.form_cache.smask_cache.len() < 16 {
+                    self.form_cache
+                        .smask_cache
+                        .insert((r, w, h, self.res_scope, ctm_bits), Arc::clone(&clip_arc));
+                }
+            }
+            return Some(clip_arc);
+        }
         let n = (w as usize) * (h as usize);
         let mut mask = vec![bg_m; n];
-        if gw == 0 || gh == 0 {
-            return Some(mask);
-        }
 
         let mut group_pix = Pixmap::new_transparent(gw, gh)?;
         let shift = [1.0, 0.0, 0.0, 1.0, -(gx0 as f64), -(gy0 as f64)];
@@ -3198,7 +3274,20 @@ impl<'a> Interpreter<'a> {
                 dst_row[dx] = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
-        Some(mask)
+        let (rx0, ry0, rx1, ry1) = if bg_m == 0 {
+            (gx0_u, gy0_u, gx0_u + gw_u, gy0_u + gh as usize)
+        } else {
+            (0, 0, w_u, h as usize)
+        };
+        let clip_arc = Arc::new(ClipMask::from_alpha_roi(w, h, mask, rx0, ry0, rx1, ry1));
+        if let Some(r) = sm_ref {
+            if self.form_cache.smask_cache.len() < 16 {
+                self.form_cache
+                    .smask_cache
+                    .insert((r, w, h, self.res_scope, ctm_bits), Arc::clone(&clip_arc));
+            }
+        }
+        Some(clip_arc)
     }
 
     fn paint_pattern(
@@ -3345,9 +3434,7 @@ impl<'a> Interpreter<'a> {
                     let roi_h = my1 - my0;
                     // ISO 32000 §8.7.3.1: tiling pattern /Matrix maps to initial user space.
                     let base_ctm = mat_mul(pmat, self.initial_ctm);
-                    if let (Some(inv), Some(mut temp_pix)) =
-                        (mat_invert(base_ctm), Pixmap::new_transparent(roi_w, roi_h))
-                    {
+                    if let Some(inv) = mat_invert(base_ctm) {
                         let corners = [
                             mat_transform_point(inv, mx0 as f64, my0 as f64),
                             mat_transform_point(inv, mx1 as f64, my0 as f64),
@@ -3370,7 +3457,6 @@ impl<'a> Interpreter<'a> {
                         let saved_col = self.gstate.fill_color.clone();
                         let saved_scs = self.gstate.stroke_cs.clone();
                         let saved_scol = self.gstate.stroke_color.clone();
-                        let mut rendered_fast = false;
 
                         let bb_w = (bb_x1 - bb_x0).max(1e-9);
                         let bb_h = (bb_y1 - bb_y0).max(1e-9);
@@ -3558,13 +3644,20 @@ impl<'a> Interpreter<'a> {
                                 && (sy_px - sy_int).abs() * (ny as f64) < 0.1
                                 && tw >= 1
                                 && th >= 1
-                                && tw <= 1024
-                                && th <= 1024
-                                && (tw as u64) * (th as u64) <= 262_144;
+                                && tw <= 2048
+                                && th <= 2048
+                                && (tw as u64) * (th as u64) <= 2_097_152;
                             if fast_ok {
-                                if let (Some(mut tile_pix), Some(mut tile_clip)) =
-                                    (Pixmap::new_transparent(tw, th), ClipMask::full(tw, th))
-                                {
+                                let tile_key_hash = hash_f64_slice(&base_ctm, color_key ^ 0x5A17_F00Du64);
+                                let tile_cached = pat_ref.and_then(|r| {
+                                    self.form_cache
+                                        .pattern_tile
+                                        .get(&(r, tw, th, tile_key_hash))
+                                        .cloned()
+                                });
+                                let tile_arc = if let Some(t) = tile_cached {
+                                    Some(t)
+                                } else if let Some(mut tile_pix) = Pixmap::new_transparent(tw, th) {
                                     let tile_ctm = mat_mul(
                                         base_ctm,
                                         [1.0, 0.0, 0.0, 1.0, -(bx0 as f64), -(by0 as f64)],
@@ -3572,11 +3665,28 @@ impl<'a> Interpreter<'a> {
                                     let mut bp = Path::new();
                                     let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
                                     let dev_bp = bp.transform(tile_ctm);
-                                    tile_clip.intersect_path(&dev_bp, FillRule::NonZero);
+                                    let tile_clip_opt = if let Some([rx0, ry0, rx1, ry1]) =
+                                        path_as_axis_rect_transformed(&dev_bp, IDENTITY_MAT)
+                                    {
+                                        if rx0 <= 0.0
+                                            && ry0 <= 0.0
+                                            && rx1 >= tw as f64
+                                            && ry1 >= th as f64
+                                        {
+                                            None
+                                        } else {
+                                            Some(Arc::new(ClipMask::from_rect(tw, th, rx0, ry0, rx1, ry1)))
+                                        }
+                                    } else {
+                                        ClipMask::full(tw, th).map(|mut tc| {
+                                            tc.intersect_path(&dev_bp, FillRule::NonZero);
+                                            Arc::new(tc)
+                                        })
+                                    };
 
                                     let mut gs = GraphicsState {
                                         ctm: tile_ctm,
-                                        clip: Some(Arc::new(tile_clip)),
+                                        clip: tile_clip_opt,
                                         fill_alpha: 1.0,
                                         stroke_alpha: 1.0,
                                         blend_mode: BlendMode::Normal,
@@ -3601,9 +3711,9 @@ impl<'a> Interpreter<'a> {
                                         gstate_stack: Vec::new(),
                                         current_path: Path::new(),
                                         pending_clip: None,
-            pending_clip_fill: None,
-            clip_batch: Vec::new(),
-            clip_batch_bbox: [0; 4],
+                                        pending_clip_fill: None,
+                                        clip_batch: Vec::new(),
+                                        clip_batch_bbox: [0; 4],
                                         text_matrix: IDENTITY_MAT,
                                         text_line_matrix: IDENTITY_MAT,
                                         font_cache: self.font_cache,
@@ -3622,13 +3732,13 @@ impl<'a> Interpreter<'a> {
                                         image_pixels_decoded: self.image_pixels_decoded,
                                         depth: self.depth + 1,
                                         pattern_depth: self.pattern_depth,
-            in_pattern_mean: self.in_pattern_mean,
+                                        in_pattern_mean: self.in_pattern_mean,
                                         in_compat: false,
                                         text_clip_path: Path::new(),
                                         oc_stack: Vec::new(),
                                         type3_d0_mode: paint_type == 2,
                                         type3_saw_d0: false,
-            type3_wx: None,
+                                        type3_wx: None,
                                         knockout: false,
                                         group_backdrop: None,
                                         group_alpha: None,
@@ -3643,41 +3753,131 @@ impl<'a> Interpreter<'a> {
                                     self.form_calls = sub.form_calls;
                                     self.smask_calls = sub.smask_calls;
                                     self.glyph_draws = sub.glyph_draws;
+                                    let arc = Arc::new(tile_pix);
+                                    if let Some(r) = pat_ref {
+                                        if self.form_cache.pattern_tile.len() < 128
+                                            && (tw as u64) * (th as u64) <= 1_048_576
+                                        {
+                                            self.form_cache
+                                                .pattern_tile
+                                                .insert((r, tw, th, tile_key_hash), Arc::clone(&arc));
+                                        }
+                                    }
+                                    Some(arc)
+                                } else {
+                                    None
+                                };
 
+                                if let Some(tile_pix) = tile_arc {
                                     if (tw as i64) <= step_w && (th as i64) <= step_h {
-                                        for y in 0..roi_h {
-                                            let dy = my0 as i64 + y as i64;
-                                            let ty = (dy - by0).rem_euclid(step_h) as u32;
-                                            if ty >= th {
-                                                continue;
+                                        if !self.knockout
+                                            && self.group_alpha.is_none()
+                                            && self.group_shape.is_none()
+                                            && self.gstate.blend_mode == BlendMode::Normal
+                                        {
+                                            self.pixmap.composite_tiled_integer_over(
+                                                &tile_pix,
+                                                bx0,
+                                                by0,
+                                                step_w,
+                                                step_h,
+                                                mx0,
+                                                my0,
+                                                mx1,
+                                                my1,
+                                                paint_alpha,
+                                                mask,
+                                            );
+                                            if pat_ref.is_some() {
+                                                self.active_patterns.pop();
                                             }
-                                            let dst_row = y as usize * roi_w as usize;
-                                            let src_row = ty as usize * tw as usize;
-                                            for x in 0..roi_w {
-                                                let dx = mx0 as i64 + x as i64;
-                                                let tx = (dx - bx0).rem_euclid(step_w) as u32;
-                                                if tx >= tw {
-                                                    continue;
-                                                }
-                                                let soff = (src_row + tx as usize) * 4;
-                                                if tile_pix.data[soff + 3] == 0 {
-                                                    continue;
-                                                }
-                                                let doff = (dst_row + x as usize) * 4;
-                                                temp_pix.data[doff..doff + 4]
-                                                    .copy_from_slice(&tile_pix.data[soff..soff + 4]);
-                                            }
+                                            self.pattern_depth -= 1;
+                                            return;
                                         }
-                                        rendered_fast = true;
+                                        if let Some(mut temp_pix) =
+                                            Pixmap::new_transparent(roi_w, roi_h)
+                                        {
+                                            let step_w_u = step_w as usize;
+                                            let tx_start =
+                                                (mx0 as i64 - bx0).rem_euclid(step_w) as usize;
+                                            let tw_u = tw as usize;
+                                            for y in 0..roi_h {
+                                                let dy = my0 as i64 + y as i64;
+                                                let ty = (dy - by0).rem_euclid(step_h) as u32;
+                                                if ty >= th {
+                                                    continue;
+                                                }
+                                                let dst_row = y as usize * roi_w as usize;
+                                                let src_row = ty as usize * tw_u;
+                                                let mut tx = tx_start;
+                                                for x in 0..roi_w as usize {
+                                                    if tx < tw_u {
+                                                        let soff = (src_row + tx) * 4;
+                                                        if tile_pix.data[soff + 3] != 0 {
+                                                            let doff = (dst_row + x) * 4;
+                                                            temp_pix.data[doff..doff + 4]
+                                                                .copy_from_slice(
+                                                                    &tile_pix.data[soff..soff + 4],
+                                                                );
+                                                        }
+                                                    }
+                                                    tx += 1;
+                                                    if tx == step_w_u {
+                                                        tx = 0;
+                                                    }
+                                                }
+                                            }
+                                            self.pixmap.composite_over_at_ex(
+                                                &temp_pix,
+                                                mx0,
+                                                my0,
+                                                paint_alpha,
+                                                self.gstate.blend_mode,
+                                                Some(mask),
+                                                self.knockout,
+                                                self.group_backdrop.as_deref(),
+                                                None,
+                                                self.group_alpha.as_deref_mut(),
+                                                self.group_shape.as_deref_mut(),
+                                            );
+                                            if pat_ref.is_some() {
+                                                self.active_patterns.pop();
+                                            }
+                                            self.pattern_depth -= 1;
+                                            return;
+                                        }
                                     } else if nx.saturating_mul(ny) <= 16_384 {
-                                        for iy in iy0..=iy1 {
-                                            for ix in ix0..=ix1 {
-                                                let dx = bx0 + ix * (sx_int as i64) - mx0 as i64;
-                                                let dy = by0 + iy * (sy_int as i64) - my0 as i64;
-                                                temp_pix.blit_over_signed(&tile_pix, dx, dy);
+                                        if let Some(mut temp_pix) =
+                                            Pixmap::new_transparent(roi_w, roi_h)
+                                        {
+                                            for iy in iy0..=iy1 {
+                                                for ix in ix0..=ix1 {
+                                                    let dx =
+                                                        bx0 + ix * (sx_int as i64) - mx0 as i64;
+                                                    let dy =
+                                                        by0 + iy * (sy_int as i64) - my0 as i64;
+                                                    temp_pix.blit_over_signed(&tile_pix, dx, dy);
+                                                }
                                             }
+                                            self.pixmap.composite_over_at_ex(
+                                                &temp_pix,
+                                                mx0,
+                                                my0,
+                                                paint_alpha,
+                                                self.gstate.blend_mode,
+                                                Some(mask),
+                                                self.knockout,
+                                                self.group_backdrop.as_deref(),
+                                                None,
+                                                self.group_alpha.as_deref_mut(),
+                                                self.group_shape.as_deref_mut(),
+                                            );
+                                            if pat_ref.is_some() {
+                                                self.active_patterns.pop();
+                                            }
+                                            self.pattern_depth -= 1;
+                                            return;
                                         }
-                                        rendered_fast = true;
                                     }
                                 }
                             }
@@ -3685,10 +3885,10 @@ impl<'a> Interpreter<'a> {
 
                         // Rotated / fractional-step single-tile path: render cell (0,0) once in
                         // pattern-aligned coordinates (supersampled when small) and sample modulo
-                        // (XStep, YStep) across `mask`. Avoids O(nx*ny) cell rasterizations (`babel`).
-                        if !rendered_fast
-                            && max_step >= 0.45
-                            && max_step <= 256.0
+                        // (XStep, YStep) across `mask`. Avoids O(nx*ny) cell rasterizations (`babel`,
+                        // `7384872` 4K fractional-step background tiles).
+                        if max_step >= 0.45
+                            && max_step <= 2048.0
                             && nx.saturating_mul(ny) >= 4
                             && bb_w <= x_step + 1e-4
                             && bb_h <= y_step + 1e-4
@@ -3702,10 +3902,11 @@ impl<'a> Interpreter<'a> {
                             } else {
                                 1.0
                             };
+                            let max_dim = if ss <= 1.0 { 1536 } else { 512 };
                             let tw = ((base_ctm[0].hypot(base_ctm[1]) * bb_w * ss).ceil() as u32)
-                                .clamp(64, 512);
+                                .clamp(64, max_dim);
                             let th = ((base_ctm[2].hypot(base_ctm[3]) * bb_h * ss).ceil() as u32)
-                                .clamp(64, 512);
+                                .clamp(64, max_dim);
                             let tile_cached = pat_ref.and_then(|r| {
                                 self.form_cache
                                     .pattern_tile
@@ -3858,142 +4059,144 @@ impl<'a> Interpreter<'a> {
                         }
 
                         // General fallback path (large zoomed-in cells or overlapping BBox > Step).
-                        if !rendered_fast && nx.saturating_mul(ny) <= 16_384 {
-                            let shift = [1.0, 0.0, 0.0, 1.0, -(mx0 as f64), -(my0 as f64)];
-                            let roi_base_ctm = mat_mul(base_ctm, shift);
-                            let mut bp = Path::new();
-                            let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
+                        if nx.saturating_mul(ny) <= 16_384 {
+                            if let Some(mut temp_pix) = Pixmap::new_transparent(roi_w, roi_h) {
+                                let shift = [1.0, 0.0, 0.0, 1.0, -(mx0 as f64), -(my0 as f64)];
+                                let roi_base_ctm = mat_mul(base_ctm, shift);
+                                let mut bp = Path::new();
+                                let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
 
-                            for iy in iy0..=iy1 {
-                                for ix in ix0..=ix1 {
-                                    let t = [
-                                        1.0,
-                                        0.0,
-                                        0.0,
-                                        1.0,
-                                        ix as f64 * x_step,
-                                        iy as f64 * y_step,
-                                    ];
-                                    let cell_ctm = mat_mul(t, roi_base_ctm);
-                                    let dev_bp = bp.transform(cell_ctm);
-                                    if let Some(bb) = dev_bp.bounds() {
-                                        if bb[2] <= 0.0
-                                            || bb[0] >= roi_w as f64
-                                            || bb[3] <= 0.0
-                                            || bb[1] >= roi_h as f64
-                                        {
+                                for iy in iy0..=iy1 {
+                                    for ix in ix0..=ix1 {
+                                        let t = [
+                                            1.0,
+                                            0.0,
+                                            0.0,
+                                            1.0,
+                                            ix as f64 * x_step,
+                                            iy as f64 * y_step,
+                                        ];
+                                        let cell_ctm = mat_mul(t, roi_base_ctm);
+                                        let dev_bp = bp.transform(cell_ctm);
+                                        if let Some(bb) = dev_bp.bounds() {
+                                            if bb[2] <= 0.0
+                                                || bb[0] >= roi_w as f64
+                                                || bb[3] <= 0.0
+                                                || bb[1] >= roi_h as f64
+                                            {
+                                                continue;
+                                            }
+                                        } else {
                                             continue;
                                         }
-                                    } else {
-                                        continue;
-                                    }
-                                    let cell_clip_opt = if crate::raster::path_covers_rect(
-                                        &dev_bp,
-                                        0.0,
-                                        0.0,
-                                        roi_w as f64,
-                                        roi_h as f64,
-                                    ) {
-                                        None
-                                    } else if let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) {
-                                        cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
-                                        Some(Arc::new(cell_clip))
-                                    } else {
-                                        continue;
-                                    };
-
-                                    let mut gs = GraphicsState {
-                                        ctm: cell_ctm,
-                                        clip: cell_clip_opt,
-                                        fill_alpha: 1.0,
-                                        stroke_alpha: 1.0,
-                                        blend_mode: BlendMode::Normal,
-                                        ..Default::default()
-                                    };
-                                    if paint_type == 2 {
-                                        let (pcs, pcol) = if is_stroke {
-                                            (&saved_scs, &saved_scol)
+                                        let cell_clip_opt = if crate::raster::path_covers_rect(
+                                            &dev_bp,
+                                            0.0,
+                                            0.0,
+                                            roi_w as f64,
+                                            roi_h as f64,
+                                        ) {
+                                            None
+                                        } else if let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) {
+                                            cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
+                                            Some(Arc::new(cell_clip))
                                         } else {
-                                            (&saved_cs, &saved_col)
+                                            continue;
                                         };
-                                        gs.fill_cs = pcs.clone();
-                                        gs.fill_color = pcol.clone();
-                                        gs.stroke_cs = pcs.clone();
-                                        gs.stroke_color = pcol.clone();
+
+                                        let mut gs = GraphicsState {
+                                            ctm: cell_ctm,
+                                            clip: cell_clip_opt,
+                                            fill_alpha: 1.0,
+                                            stroke_alpha: 1.0,
+                                            blend_mode: BlendMode::Normal,
+                                            ..Default::default()
+                                        };
+                                        if paint_type == 2 {
+                                            let (pcs, pcol) = if is_stroke {
+                                                (&saved_scs, &saved_scol)
+                                            } else {
+                                                (&saved_cs, &saved_col)
+                                            };
+                                            gs.fill_cs = pcs.clone();
+                                            gs.fill_color = pcol.clone();
+                                            gs.stroke_cs = pcs.clone();
+                                            gs.stroke_color = pcol.clone();
+                                        }
+                                        let mut sub = Interpreter {
+                                            doc: self.doc,
+                                            pixmap: &mut temp_pix,
+                                            initial_ctm: cell_ctm,
+                                            gstate: gs,
+                                            gstate_stack: Vec::new(),
+                                            current_path: Path::new(),
+                                            pending_clip: None,
+                                            pending_clip_fill: None,
+                                            clip_batch: Vec::new(),
+                                            clip_batch_bbox: [0; 4],
+                                            text_matrix: IDENTITY_MAT,
+                                            text_line_matrix: IDENTITY_MAT,
+                                            font_cache: self.font_cache,
+                                            named_font_cache: self.named_font_cache,
+                                            res_scope: pat_scope,
+                                            next_scope: self.next_scope,
+                                            form_cache: self.form_cache,
+                                            smask_img_cache: self.smask_img_cache,
+                                            limits: self.limits,
+                                            op_count: self.op_count,
+                                            form_op_count: self.form_op_count,
+                                            form_calls: self.form_calls,
+                                            smask_calls: self.smask_calls,
+                                            glyph_draws: self.glyph_draws,
+                                            text_steps: self.text_steps,
+                                            image_pixels_decoded: self.image_pixels_decoded,
+                                            depth: self.depth + 1,
+                                            pattern_depth: self.pattern_depth,
+                                            in_pattern_mean: self.in_pattern_mean,
+                                            in_compat: false,
+                                            text_clip_path: Path::new(),
+                                            oc_stack: Vec::new(),
+                                            type3_d0_mode: paint_type == 2,
+                                            type3_saw_d0: false,
+                                            type3_wx: None,
+                                            knockout: false,
+                                            group_backdrop: None,
+                                            group_alpha: None,
+                                            group_shape: None,
+                                            active_forms: self.active_forms.clone(),
+                                            active_patterns: self.active_patterns.clone(),
+                                            active_type3: self.active_type3.clone(),
+                                        };
+                                        let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                        self.op_count = sub.op_count;
+                                        self.form_op_count = sub.form_op_count;
+                                        self.form_calls = sub.form_calls;
+                                        self.smask_calls = sub.smask_calls;
+                                        self.glyph_draws = sub.glyph_draws;
+                                        if self.op_count > self.limits.max_content_ops {
+                                            break;
+                                        }
                                     }
-                                    let mut sub = Interpreter {
-                                        doc: self.doc,
-                                        pixmap: &mut temp_pix,
-                                        initial_ctm: cell_ctm,
-                                        gstate: gs,
-                                        gstate_stack: Vec::new(),
-                                        current_path: Path::new(),
-                                        pending_clip: None,
-            pending_clip_fill: None,
-            clip_batch: Vec::new(),
-            clip_batch_bbox: [0; 4],
-                                        text_matrix: IDENTITY_MAT,
-                                        text_line_matrix: IDENTITY_MAT,
-                                        font_cache: self.font_cache,
-                                        named_font_cache: self.named_font_cache,
-                                        res_scope: pat_scope,
-                                        next_scope: self.next_scope,
-                                        form_cache: self.form_cache,
-                                        smask_img_cache: self.smask_img_cache,
-                                        limits: self.limits,
-                                        op_count: self.op_count,
-                                        form_op_count: self.form_op_count,
-                                        form_calls: self.form_calls,
-                                        smask_calls: self.smask_calls,
-                                        glyph_draws: self.glyph_draws,
-                                        text_steps: self.text_steps,
-                                        image_pixels_decoded: self.image_pixels_decoded,
-                                        depth: self.depth + 1,
-                                        pattern_depth: self.pattern_depth,
-            in_pattern_mean: self.in_pattern_mean,
-                                        in_compat: false,
-                                        text_clip_path: Path::new(),
-                                        oc_stack: Vec::new(),
-                                        type3_d0_mode: paint_type == 2,
-                                        type3_saw_d0: false,
-            type3_wx: None,
-                                        knockout: false,
-                                        group_backdrop: None,
-                                        group_alpha: None,
-                                        group_shape: None,
-                                        active_forms: self.active_forms.clone(),
-                                        active_patterns: self.active_patterns.clone(),
-                                        active_type3: self.active_type3.clone(),
-                                    };
-                                    let _ = sub.execute_stream(&pat_bytes, &pat_res);
-                                    self.op_count = sub.op_count;
-                                    self.form_op_count = sub.form_op_count;
-                                    self.form_calls = sub.form_calls;
-                                    self.smask_calls = sub.smask_calls;
-                                    self.glyph_draws = sub.glyph_draws;
                                     if self.op_count > self.limits.max_content_ops {
                                         break;
                                     }
                                 }
-                                if self.op_count > self.limits.max_content_ops {
-                                    break;
-                                }
+
+                                self.pixmap.composite_over_at_ex(
+                                    &temp_pix,
+                                    mx0,
+                                    my0,
+                                    paint_alpha,
+                                    self.gstate.blend_mode,
+                                    Some(mask),
+                                    self.knockout,
+                                    self.group_backdrop.as_deref(),
+                                    None,
+                                    self.group_alpha.as_deref_mut(),
+                                    self.group_shape.as_deref_mut(),
+                                );
                             }
                         }
-
-                        self.pixmap.composite_over_at_ex(
-                            &temp_pix,
-                            mx0,
-                            my0,
-                            paint_alpha,
-                            self.gstate.blend_mode,
-                            Some(mask),
-                            self.knockout,
-                            self.group_backdrop.as_deref(),
-                            None,
-                            self.group_alpha.as_deref_mut(),
-                            self.group_shape.as_deref_mut(),
-                        );
                     }
                 }
             }
@@ -4891,6 +5094,25 @@ impl<'a> Interpreter<'a> {
         let glyph_limit = MAX_GLYPH_DRAWS;
         let step_limit = 200_000usize;
 
+        let simple_fill_text = trm_mode == 0
+            && self.gstate.fill_pattern.is_none()
+            && !self.gstate.fill_cs.is_none();
+        let can_glyph_cache = simple_fill_text
+            && !self.knockout
+            && self.gstate.blend_mode == BlendMode::Normal
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none();
+        let cached_fill_rgb = if simple_fill_text {
+            self.gstate.fill_cs.to_rgb(&self.gstate.fill_color)
+        } else {
+            [0.0; 3]
+        };
+        #[inline]
+        fn norm_f32_bits(v: f64) -> u32 {
+            let f = v as f32;
+            if f == 0.0 { 0 } else { f.to_bits() }
+        }
+
         let mut i = 0;
         while i < bytes.len() {
             self.text_steps += 1;
@@ -4912,31 +5134,65 @@ impl<'a> Interpreter<'a> {
 
             if !hidden && !skip_tiny && trm_mode != 3 && (on_screen || matches!(trm_mode, 4..=7)) {
                 self.glyph_draws += 1;
-                let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
-                if !outline.is_empty() {
-                    let dev_outline = outline.transform(trm);
-                    let do_fill = matches!(trm_mode, 0 | 2 | 4 | 6)
-                        && (self.gstate.fill_pattern.is_some() || !self.gstate.fill_cs.is_none());
-                    let do_stroke = matches!(trm_mode, 1 | 2 | 5 | 6)
-                        && (self.gstate.stroke_pattern.is_some()
-                            || !self.gstate.stroke_cs.is_none());
-                    let do_clip = matches!(trm_mode, 4..=7);
-                    if do_fill {
-                        if let Some(pat_name) = self.gstate.fill_pattern.clone() {
-                            let mut pat_clip = eff_clip
-                                .as_deref()
-                                .cloned()
-                                .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
-                            if let Some(ref mut cm) = pat_clip {
-                                cm.intersect_path(&dev_outline, FillRule::NonZero);
-                                self.paint_pattern(&pat_name, resources, cm, self.gstate.fill_alpha, false);
+                if can_glyph_cache && trm[4].is_finite() && trm[5].is_finite() {
+                    let fx = trm[4].floor();
+                    let fy = trm[5].floor();
+                    let sub_x = ((trm[4] - fx) * 4.0).floor().clamp(0.0, 3.0) as u8;
+                    let sub_y = ((trm[5] - fy) * 4.0).floor().clamp(0.0, 3.0) as u8;
+                    let gkey: GlyphMaskKey = (
+                        font.font_id,
+                        code,
+                        adv_bytes as u8,
+                        [
+                            norm_f32_bits(trm[0]),
+                            norm_f32_bits(trm[1]),
+                            norm_f32_bits(trm[2]),
+                            norm_f32_bits(trm[3]),
+                        ],
+                        sub_x,
+                        sub_y,
+                    );
+                    if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
+                        self.pixmap.blit_glyph_mask(
+                            mask,
+                            fx as i32,
+                            fy as i32,
+                            cached_fill_rgb,
+                            self.gstate.fill_alpha,
+                            eff_clip.as_deref(),
+                        );
+                    } else {
+                        let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
+                        if let Some(mask) = CachedGlyphMask::rasterize(
+                            &outline,
+                            [trm[0], trm[1], trm[2], trm[3]],
+                            sub_x,
+                            sub_y,
+                        ) {
+                            self.pixmap.blit_glyph_mask(
+                                &mask,
+                                fx as i32,
+                                fy as i32,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                                eff_clip.as_deref(),
+                            );
+                            let entry_bytes = mask.alpha.len() + 64;
+                            if self.form_cache.glyph_masks.len() >= 8192
+                                || self.form_cache.glyph_masks_bytes + entry_bytes
+                                    > 12 * 1024 * 1024
+                            {
+                                self.form_cache.glyph_masks.clear();
+                                self.form_cache.glyph_masks_bytes = 0;
                             }
-                        } else {
-                            let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
-                            self.pixmap.fill_path_ex(
-                                &dev_outline,
+                            self.form_cache.glyph_masks_bytes += entry_bytes;
+                            self.form_cache.glyph_masks.insert(gkey, mask);
+                        } else if !outline.is_empty() {
+                            self.pixmap.fill_path_transformed(
+                                &outline,
+                                trm,
                                 FillRule::NonZero,
-                                rgb,
+                                cached_fill_rgb,
                                 self.gstate.fill_alpha,
                                 self.gstate.blend_mode,
                                 eff_clip.as_deref(),
@@ -4947,56 +5203,110 @@ impl<'a> Interpreter<'a> {
                             );
                         }
                     }
-                    if do_stroke {
-                        // ISO 32000 §9.3.6: text stroke width is in user space (`ctm`), NOT multiplied
-                        // by font size (`Tfs`). Transform `dev_outline` with IDENTITY_MAT and scaled width.
-                        let mut text_stroke = self.gstate.stroke.clone();
-                        let t_scale = (self.gstate.ctm[0].hypot(self.gstate.ctm[1])
-                            * self.gstate.ctm[2].hypot(self.gstate.ctm[3]))
-                        .sqrt()
-                        .max(1e-6);
-                        text_stroke.width *= t_scale;
-                        if let Ok((st, da)) = stroke_to_path(
-                            &dev_outline,
-                            IDENTITY_MAT,
-                            (self.pixmap.width, self.pixmap.height),
-                            &text_stroke,
-                            self.limits,
-                        ) {
-                            if let Some(pat_name) = self.gstate.stroke_pattern.clone() {
-                                let mut pat_clip = eff_clip
-                                    .as_deref()
-                                    .cloned()
-                                    .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
-                                if let Some(ref mut cm) = pat_clip {
-                                    cm.intersect_path(&st, FillRule::NonZero);
-                                    self.paint_pattern(
-                                        &pat_name,
-                                        resources,
-                                        cm,
-                                        self.gstate.stroke_alpha * da,
-                                        true,
+                } else {
+                    let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
+                    if !outline.is_empty() {
+                        if simple_fill_text {
+                            self.pixmap.fill_path_transformed(
+                                &outline,
+                                trm,
+                                FillRule::NonZero,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                                self.gstate.blend_mode,
+                                eff_clip.as_deref(),
+                                self.knockout,
+                                self.group_backdrop.as_deref(),
+                                self.group_alpha.as_deref_mut(),
+                                self.group_shape.as_deref_mut(),
+                            );
+                        } else {
+                            let dev_outline = outline.transform(trm);
+                            let do_fill = matches!(trm_mode, 0 | 2 | 4 | 6)
+                                && (self.gstate.fill_pattern.is_some()
+                                    || !self.gstate.fill_cs.is_none());
+                            let do_stroke = matches!(trm_mode, 1 | 2 | 5 | 6)
+                                && (self.gstate.stroke_pattern.is_some()
+                                    || !self.gstate.stroke_cs.is_none());
+                            let do_clip = matches!(trm_mode, 4..=7);
+                            if do_fill {
+                                if let Some(pat_name) = self.gstate.fill_pattern.clone() {
+                                    let mut pat_clip = eff_clip
+                                        .as_deref()
+                                        .cloned()
+                                        .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
+                                    if let Some(ref mut cm) = pat_clip {
+                                        cm.intersect_path(&dev_outline, FillRule::NonZero);
+                                        self.paint_pattern(&pat_name, resources, cm, self.gstate.fill_alpha, false);
+                                    }
+                                } else {
+                                    let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+                                    self.pixmap.fill_path_ex(
+                                        &dev_outline,
+                                        FillRule::NonZero,
+                                        rgb,
+                                        self.gstate.fill_alpha,
+                                        self.gstate.blend_mode,
+                                        eff_clip.as_deref(),
+                                        self.knockout,
+                                        self.group_backdrop.as_deref(),
+                                        self.group_alpha.as_deref_mut(),
+                                        self.group_shape.as_deref_mut(),
                                     );
                                 }
-                            } else {
-                                let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
-                                self.pixmap.fill_path_ex(
-                                    &st,
-                                    FillRule::NonZero,
-                                    rgb,
-                                    self.gstate.stroke_alpha * da,
-                                    self.gstate.blend_mode,
-                                    eff_clip.as_deref(),
-                                    self.knockout,
-                                    self.group_backdrop.as_deref(),
-                                    self.group_alpha.as_deref_mut(),
-                                    self.group_shape.as_deref_mut(),
-                                );
+                            }
+                            if do_stroke {
+                                // ISO 32000 §9.3.6: text stroke width is in user space (`ctm`), NOT multiplied
+                                // by font size (`Tfs`). Transform `dev_outline` with IDENTITY_MAT and scaled width.
+                                let mut text_stroke = self.gstate.stroke.clone();
+                                let t_scale = (self.gstate.ctm[0].hypot(self.gstate.ctm[1])
+                                    * self.gstate.ctm[2].hypot(self.gstate.ctm[3]))
+                                .sqrt()
+                                .max(1e-6);
+                                text_stroke.width *= t_scale;
+                                if let Ok((st, da)) = stroke_to_path(
+                                    &dev_outline,
+                                    IDENTITY_MAT,
+                                    (self.pixmap.width, self.pixmap.height),
+                                    &text_stroke,
+                                    self.limits,
+                                ) {
+                                    if let Some(pat_name) = self.gstate.stroke_pattern.clone() {
+                                        let mut pat_clip = eff_clip
+                                            .as_deref()
+                                            .cloned()
+                                            .or_else(|| ClipMask::full(self.pixmap.width, self.pixmap.height));
+                                        if let Some(ref mut cm) = pat_clip {
+                                            cm.intersect_path(&st, FillRule::NonZero);
+                                            self.paint_pattern(
+                                                &pat_name,
+                                                resources,
+                                                cm,
+                                                self.gstate.stroke_alpha * da,
+                                                true,
+                                            );
+                                        }
+                                    } else {
+                                        let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                                        self.pixmap.fill_path_ex(
+                                            &st,
+                                            FillRule::NonZero,
+                                            rgb,
+                                            self.gstate.stroke_alpha * da,
+                                            self.gstate.blend_mode,
+                                            eff_clip.as_deref(),
+                                            self.knockout,
+                                            self.group_backdrop.as_deref(),
+                                            self.group_alpha.as_deref_mut(),
+                                            self.group_shape.as_deref_mut(),
+                                        );
+                                    }
+                                }
+                            }
+                            if do_clip {
+                                self.text_clip_path.append(&dev_outline);
                             }
                         }
-                    }
-                    if do_clip {
-                        self.text_clip_path.append(&dev_outline);
                     }
                 }
             }
@@ -5874,11 +6184,33 @@ impl<'a> Interpreter<'a> {
                 || saved.blend_mode != BlendMode::Normal
                 || saved.smask.is_some())
         {
-            let comp_clip = self.effective_clip();
-            let roi = if let Some(ref cc) = comp_clip {
-                cc.non_zero_bounds()
+            let use_dual_clip = !self.knockout
+                && saved.blend_mode == BlendMode::Normal
+                && self.group_alpha.is_none()
+                && self.group_shape.is_none()
+                && self.gstate.clip.is_some()
+                && self.gstate.smask.is_some();
+            let (comp_clip, roi) = if use_dual_clip {
+                let c = self.gstate.clip.as_ref().unwrap();
+                let sm = self.gstate.smask.as_ref().unwrap();
+                let x0 = c.bx0.max(sm.bx0);
+                let y0 = c.by0.max(sm.by0);
+                let x1 = c.bx1.min(sm.bx1);
+                let y1 = c.by1.min(sm.by1);
+                let r = if x0 < x1 && y0 < y1 {
+                    Some((x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+                } else {
+                    None
+                };
+                (None, r)
             } else {
-                Some((0, 0, self.pixmap.width, self.pixmap.height))
+                let cc = self.effective_clip();
+                let r = if let Some(ref cc) = cc {
+                    cc.non_zero_bounds()
+                } else {
+                    Some((0, 0, self.pixmap.width, self.pixmap.height))
+                };
+                (cc, r)
             };
             if let Some((gx0, gy0, gx1, gy1)) = roi {
                 let gw = gx1 - gx0;
@@ -5988,19 +6320,30 @@ impl<'a> Interpreter<'a> {
                             group_pix.remove_non_isolated_backdrop(bd, ga);
                         }
                     }
-                    self.pixmap.composite_over_at_ex(
-                        &group_pix,
-                        gx0,
-                        gy0,
-                        saved.fill_alpha,
-                        saved.blend_mode,
-                        comp_clip.as_deref(),
-                        self.knockout,
-                        self.group_backdrop.as_deref(),
-                        child_shape_done.as_deref(),
-                        self.group_alpha.as_deref_mut(),
-                        self.group_shape.as_deref_mut(),
-                    );
+                    if use_dual_clip {
+                        self.pixmap.composite_over_at_dual_clip(
+                            &group_pix,
+                            gx0,
+                            gy0,
+                            saved.fill_alpha,
+                            self.gstate.clip.as_deref(),
+                            self.gstate.smask.as_deref(),
+                        );
+                    } else {
+                        self.pixmap.composite_over_at_ex(
+                            &group_pix,
+                            gx0,
+                            gy0,
+                            saved.fill_alpha,
+                            saved.blend_mode,
+                            comp_clip.as_deref(),
+                            self.knockout,
+                            self.group_backdrop.as_deref(),
+                            child_shape_done.as_deref(),
+                            self.group_alpha.as_deref_mut(),
+                            self.group_shape.as_deref_mut(),
+                        );
+                    }
                 }
             }
         } else {
