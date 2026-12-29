@@ -511,6 +511,131 @@ fn rasterize_gouraud_tri_opaque(
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_gouraud_tri_f32_strip(
+    strip: &mut [u8],
+    w: usize,
+    sy0: usize,
+    sy1: usize,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    c0: [u8; 3],
+    c1: [u8; 3],
+    c2: [u8; 3],
+    bb: Option<[f64; 4]>,
+    inv_ctm: Option<[f64; 6]>,
+) {
+    let min_y = p0.1.min(p1.1).min(p2.1);
+    let max_y = p0.1.max(p1.1).max(p2.1);
+    let eps_y = (max_y - min_y) * 2e-4 + 1e-5;
+    let y0_i = ((min_y - eps_y - 0.5).ceil() as isize).max(sy0 as isize);
+    let y1_i = ((max_y + eps_y - 0.5).floor() as isize + 1).min(sy1 as isize);
+    if y0_i >= y1_i {
+        return;
+    }
+    let min_x = p0.0.min(p1.0).min(p2.0);
+    let max_x = p0.0.max(p1.0).max(p2.0);
+    let eps_x = (max_x - min_x) * 2e-4 + 1e-5;
+    let x0_i = ((min_x - eps_x - 0.5).ceil() as isize).max(0);
+    let x1_i = ((max_x + eps_x - 0.5).floor() as isize + 1).min(w as isize);
+    if x0_i >= x1_i {
+        return;
+    }
+
+    let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+    if area.abs() < 1e-5 {
+        return;
+    }
+
+    let x0 = x0_i as usize;
+    let x1 = x1_i as usize;
+    let y0 = y0_i as usize;
+    let y1 = y1_i as usize;
+
+    // Fast single-pixel-center path (common for dense sub-pixel lattice meshes):
+    // tests inclusion without float division; only divides when the pixel is actually hit.
+    if x0 + 1 == x1 && y0 + 1 == y1 {
+        let px = x0 as f32 + 0.5;
+        let py = y0 as f32 + 0.5;
+        let e0 = (p1.0 - px) * (p2.1 - py) - (p2.0 - px) * (p1.1 - py);
+        let e1 = (p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py);
+        let e2 = area - e0 - e1;
+        let thr = -1e-4 * area.abs();
+        let inside = if area > 0.0 {
+            e0 >= thr && e1 >= thr && e2 >= thr
+        } else {
+            e0 <= -thr && e1 <= -thr && e2 <= -thr
+        };
+        if !inside {
+            return;
+        }
+        if let (Some(bb), Some(inv)) = (bb, inv_ctm) {
+            let (ux, uy) = mat_transform_point(inv, px as f64, py as f64);
+            if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                return;
+            }
+        }
+        let inv_area = 1.0f32 / area;
+        let w0 = e0 * inv_area;
+        let w1 = e1 * inv_area;
+        let w2 = 1.0 - w0 - w1;
+        let off = ((y0 - sy0) * w + x0) * 4;
+        strip[off] = (w0 * c0[0] as f32 + w1 * c1[0] as f32 + w2 * c2[0] as f32 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        strip[off + 1] = (w0 * c0[1] as f32 + w1 * c1[1] as f32 + w2 * c2[1] as f32 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        strip[off + 2] = (w0 * c0[2] as f32 + w1 * c1[2] as f32 + w2 * c2[2] as f32 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        strip[off + 3] = 255;
+        return;
+    }
+
+    let inv_area = 1.0f32 / area;
+    let c0r = c0[0] as f32;
+    let c0g = c0[1] as f32;
+    let c0b = c0[2] as f32;
+    let c1r = c1[0] as f32;
+    let c1g = c1[1] as f32;
+    let c1b = c1[2] as f32;
+    let c2r = c2[0] as f32;
+    let c2g = c2[1] as f32;
+    let c2b = c2[2] as f32;
+
+    let dw0_dx = (p1.1 - p2.1) * inv_area;
+    let dw1_dx = (p2.1 - p0.1) * inv_area;
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row_off = (y - sy0) * w;
+        let px0 = x0 as f32 + 0.5;
+        let mut w0 = ((p1.0 - px0) * (p2.1 - py) - (p2.0 - px0) * (p1.1 - py)) * inv_area;
+        let mut w1 = ((p2.0 - px0) * (p0.1 - py) - (p0.0 - px0) * (p2.1 - py)) * inv_area;
+        for x in x0..x1 {
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                let mut ok = true;
+                if let (Some(bb), Some(inv)) = (bb, inv_ctm) {
+                    let (ux, uy) = mat_transform_point(inv, x as f64 + 0.5, py as f64);
+                    if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let off = (row_off + x) * 4;
+                    strip[off] = (w0 * c0r + w1 * c1r + w2 * c2r + 0.5).clamp(0.0, 255.0) as u8;
+                    strip[off + 1] = (w0 * c0g + w1 * c1g + w2 * c2g + 0.5).clamp(0.0, 255.0) as u8;
+                    strip[off + 2] = (w0 * c0b + w1 * c1b + w2 * c2b + 0.5).clamp(0.0, 255.0) as u8;
+                    strip[off + 3] = 255;
+                }
+            }
+            w0 += dw0_dx;
+            w1 += dw1_dx;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lattice_mesh(
     pixmap: &mut Pixmap,
@@ -555,59 +680,149 @@ fn render_lattice_mesh(
     let (y0, y1) = decode.get(1).copied().unwrap_or((0.0, 1.0));
     const MAX_LATTICE_VERTS: usize = 20_000_000;
 
-    let mut prev_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
-    let mut cur_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
-    let mut total_verts = 0usize;
-
     let fast_u16_rgb8 = bp_coord == 16
         && bp_comp == 8
         && matches!(cs, ColorSpace::DeviceRGB)
         && func.is_none();
 
     if fast_u16_rgb8 {
+        let row_bytes = verts_per_row * 7;
+        let max_rows = (MAX_LATTICE_VERTS / verts_per_row).max(2);
+        let n_rows = (data.len() / row_bytes).min(max_rows);
+        if n_rows < 2 {
+            return;
+        }
         let sx = (x1 - x0) / 65535.0;
         let sy = (y1 - y0) / 65535.0;
         let (r0, r1) = decode.get(2).copied().unwrap_or((0.0, 1.0));
         let (g0, g1) = decode.get(3).copied().unwrap_or((0.0, 1.0));
         let (b0, b1) = decode.get(4).copied().unwrap_or((0.0, 1.0));
-        let sr = ((r1 - r0) / 255.0) as f32;
-        let sg = ((g1 - g0) / 255.0) as f32;
-        let sb = ((b1 - b0) / 255.0) as f32;
-        let r0f = r0 as f32;
-        let g0f = g0 as f32;
-        let b0f = b0 as f32;
-        let row_bytes = verts_per_row * 7;
-        let mut pos = 0usize;
+        let default_rgb_decode = r0 == 0.0 && r1 == 1.0 && g0 == 0.0 && g1 == 1.0 && b0 == 0.0 && b1 == 1.0;
+        let sr = (r1 - r0) as f32;
+        let sg = (g1 - g0) as f32;
+        let sb = (b1 - b0) as f32;
+        let r0_255 = (r0 * 255.0) as f32;
+        let g0_255 = (g0 * 255.0) as f32;
+        let b0_255 = (b0 * 255.0) as f32;
 
-        while pos + row_bytes <= data.len() && total_verts < MAX_LATTICE_VERTS {
-            cur_row.clear();
-            let row_slice = &data[pos..pos + row_bytes];
-            for ch in row_slice.chunks_exact(7) {
-                let ux = x0 + u16::from_be_bytes([ch[0], ch[1]]) as f64 * sx;
-                let uy = y0 + u16::from_be_bytes([ch[2], ch[3]]) as f64 * sy;
-                let p = mat_transform_point(ctm, ux, uy);
-                let col = [
-                    r0f + ch[4] as f32 * sr,
-                    g0f + ch[5] as f32 * sg,
-                    b0f + ch[6] as f32 * sb,
-                ];
-                cur_row.push((p, col));
-            }
-            pos += row_bytes;
-            total_verts += verts_per_row;
-            if !prev_row.is_empty() {
-                for i in 0..verts_per_row - 1 {
-                    let (pa, ca) = prev_row[i];
-                    let (pb, cb) = prev_row[i + 1];
-                    let (pc, cc) = cur_row[i];
-                    let (pd, cd) = cur_row[i + 1];
-                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pa, pb, pc, ca, cb, cc, bb, inv_ctm);
-                    rasterize_gouraud_tri_opaque(&mut mesh_pix.data, w, h, pb, pd, pc, cb, cd, cc, bb, inv_ctm);
-                }
-            }
-            std::mem::swap(&mut prev_row, &mut cur_row);
+        // Decode all rows in parallel into compact device-space vertices + 32-vertex block Y bounds.
+        #[derive(Clone, Copy)]
+        struct LVert {
+            x: f32,
+            y: f32,
+            c: [u8; 3],
         }
+        const BLOCK_W: usize = 32;
+        let n_blocks = (verts_per_row.saturating_sub(1) + BLOCK_W - 1) / BLOCK_W;
+        let mut verts: Vec<LVert> = vec![
+            LVert {
+                x: 0.0,
+                y: 0.0,
+                c: [0, 0, 0]
+            };
+            n_rows * verts_per_row
+        ];
+        let mut block_bounds: Vec<(f32, f32)> =
+            vec![(f32::INFINITY, f32::NEG_INFINITY); n_rows * n_blocks];
+
+        verts
+            .par_chunks_mut(verts_per_row)
+            .zip(block_bounds.par_chunks_mut(n_blocks))
+            .enumerate()
+            .for_each(|(ri, (vrow, bbounds))| {
+                let slice = &data[ri * row_bytes..(ri + 1) * row_bytes];
+                for (dst, ch) in vrow.iter_mut().zip(slice.chunks_exact(7)) {
+                    let ux = x0 + u16::from_be_bytes([ch[0], ch[1]]) as f64 * sx;
+                    let uy = y0 + u16::from_be_bytes([ch[2], ch[3]]) as f64 * sy;
+                    let (px, py) = mat_transform_point(ctm, ux, uy);
+                    let col = if default_rgb_decode {
+                        [ch[4], ch[5], ch[6]]
+                    } else {
+                        [
+                            (r0_255 + ch[4] as f32 * sr + 0.5).clamp(0.0, 255.0) as u8,
+                            (g0_255 + ch[5] as f32 * sg + 0.5).clamp(0.0, 255.0) as u8,
+                            (b0_255 + ch[6] as f32 * sb + 0.5).clamp(0.0, 255.0) as u8,
+                        ]
+                    };
+                    *dst = LVert {
+                        x: px as f32,
+                        y: py as f32,
+                        c: col,
+                    };
+                }
+                for (bi, slot) in bbounds.iter_mut().enumerate() {
+                    let c0 = bi * BLOCK_W;
+                    let c1 = (c0 + BLOCK_W + 1).min(verts_per_row);
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for v in &vrow[c0..c1] {
+                        min_y = min_y.min(v.y);
+                        max_y = max_y.max(v.y);
+                    }
+                    *slot = (min_y, max_y);
+                }
+            });
+
+        // Parallel horizontal-strip rasterization in exact painter's order (zero locks!):
+        // each strip skips >95% of blocks via O(1) 32-vertex block Y-range culling.
+        let strip_h = ((h + 15) / 16).max(16);
+        let verts_ref = &verts;
+        let bbounds_ref = &block_bounds;
+        mesh_pix
+            .data
+            .par_chunks_mut(w * 4 * strip_h)
+            .enumerate()
+            .for_each(|(si, strip)| {
+                let sy0 = si * strip_h;
+                let sh = strip.len() / (w * 4);
+                let sy1 = sy0 + sh;
+                let sy0_f = sy0 as f32;
+                let sy1_f = sy1 as f32;
+                for j in 0..n_rows - 1 {
+                    let bb0 = &bbounds_ref[j * n_blocks..(j + 1) * n_blocks];
+                    let bb1 = &bbounds_ref[(j + 1) * n_blocks..(j + 2) * n_blocks];
+                    let prev_r = &verts_ref[j * verts_per_row..(j + 1) * verts_per_row];
+                    let cur_r = &verts_ref[(j + 1) * verts_per_row..(j + 2) * verts_per_row];
+                    for bi in 0..n_blocks {
+                        let (r0_min, r0_max) = bb0[bi];
+                        let (r1_min, r1_max) = bb1[bi];
+                        if r0_max.max(r1_max) <= sy0_f || r0_min.min(r1_min) >= sy1_f {
+                            continue;
+                        }
+                        let c0 = bi * BLOCK_W;
+                        let c1 = (c0 + BLOCK_W).min(verts_per_row - 1);
+                        for i in c0..c1 {
+                            let a = prev_r[i];
+                            let b = prev_r[i + 1];
+                            let c = cur_r[i];
+                            let d = cur_r[i + 1];
+                            let q_min_y = a.y.min(b.y).min(c.y).min(d.y);
+                            let q_max_y = a.y.max(b.y).max(c.y).max(d.y);
+                            if q_max_y < sy0_f + 0.49
+                                || q_min_y > sy1_f - 0.49
+                                || (q_min_y - 0.502).ceil() > (q_max_y - 0.498).floor()
+                            {
+                                continue;
+                            }
+                            let q_min_x = a.x.min(b.x).min(c.x).min(d.x);
+                            let q_max_x = a.x.max(b.x).max(c.x).max(d.x);
+                            if (q_min_x - 0.502).ceil() > (q_max_x - 0.498).floor() {
+                                continue;
+                            }
+                            rasterize_gouraud_tri_f32_strip(
+                                strip, w, sy0, sy1, (a.x, a.y), (b.x, b.y), (c.x, c.y), a.c, b.c, c.c, bb, inv_ctm,
+                            );
+                            rasterize_gouraud_tri_f32_strip(
+                                strip, w, sy0, sy1, (b.x, b.y), (d.x, d.y), (c.x, c.y), b.c, d.c, c.c, bb, inv_ctm,
+                            );
+                        }
+                    }
+                }
+            });
     } else {
+        let mut prev_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
+        let mut cur_row: Vec<((f64, f64), [f32; 3])> = Vec::with_capacity(verts_per_row);
+        let mut total_verts = 0usize;
         let mut r = MeshBitReader::new(data);
         while total_verts < MAX_LATTICE_VERTS {
             cur_row.clear();
@@ -1143,11 +1358,50 @@ pub fn parse_patch_mesh(
 
         last_pts = Some(pts);
         last_cols = Some(cols);
-        tessellate_bicubic(&pts, &cols, 6, &mut tris, max_tris);
+        let steps = adaptive_patch_steps(&pts);
+        tessellate_bicubic(&pts, &cols, steps, &mut tris, max_tris);
         r.align_byte();
     }
 
     tris
+}
+
+/// Choose exact minimal subdivision for a bicubic tensor patch: flat bilinear patches
+/// use `steps = 1` (2 exact triangles instead of 72), gentle curves use `3`, curved patches `6`.
+fn adaptive_patch_steps(pts: &[(f64, f64); 16]) -> usize {
+    let p00 = pts[0];
+    let p03 = pts[3];
+    let p30 = pts[12];
+    let p33 = pts[15];
+    let diag = (p33.0 - p00.0)
+        .hypot(p33.1 - p00.1)
+        .max((p30.0 - p03.0).hypot(p30.1 - p03.1));
+    if diag < 1e-9 {
+        return 1;
+    }
+    let mut max_dev = 0.0f64;
+    for i in 0..4 {
+        let u = i as f64 / 3.0;
+        let iu = 1.0 - u;
+        for j in 0..4 {
+            let v = j as f64 / 3.0;
+            let iv = 1.0 - v;
+            let bx = iu * (iv * p00.0 + v * p03.0) + u * (iv * p30.0 + v * p33.0);
+            let by = iu * (iv * p00.1 + v * p03.1) + u * (iv * p30.1 + v * p33.1);
+            let p = pts[i * 4 + j];
+            let d = (p.0 - bx).hypot(p.1 - by);
+            if d > max_dev {
+                max_dev = d;
+            }
+        }
+    }
+    if max_dev <= diag * 1e-3 {
+        1
+    } else if max_dev <= diag * 2e-2 {
+        3
+    } else {
+        6
+    }
 }
 
 fn coons_to_tensor(c: &[(f64, f64); 16]) -> [(f64, f64); 16] {

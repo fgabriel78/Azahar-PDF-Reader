@@ -176,9 +176,7 @@ impl Document {
             if enc_dict.is_none() {
                 if let PdfObject::Ref(r) = enc_obj {
                     if let Ok(scanned) = crate::xref::scan_objects_fallback(&data, &limits) {
-                        for (num, entry) in scanned.entries {
-                            xref.entries.insert(num, entry);
-                        }
+                        xref.entries.extend_from(scanned.entries);
                         if xref.trailer.get("Root").is_none() {
                             if let Some(root) = scanned.trailer.get("Root").cloned() {
                                 xref.trailer.insert("Root".to_string(), root);
@@ -222,9 +220,7 @@ impl Document {
         let first_idx_res = doc.init_pages();
         if first_idx_res.is_err() || doc.page_count() == 0 {
             if let Ok(scanned) = crate::xref::scan_objects_fallback(&doc.data, &doc.limits) {
-                for (num, entry) in scanned.entries {
-                    doc.xref.entries.insert(num, entry);
-                }
+                doc.xref.entries.extend_from(scanned.entries);
                 if let Some(root) = scanned.trailer.get("Root").cloned() {
                     doc.xref.trailer.entry("Root".to_string()).or_insert(root);
                 }
@@ -1089,7 +1085,7 @@ impl Document {
     }
 
     pub fn max_obj_num(&self) -> u32 {
-        self.xref.entries.keys().copied().max().unwrap_or(0)
+        self.xref.entries.max_key()
     }
 
     /// Evaluate whether an optional content object (`/OCG` or `/OCMD`) is visible.

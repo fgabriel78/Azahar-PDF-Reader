@@ -1,17 +1,41 @@
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{Dict, ObjRef, PdfObject, PdfStream};
 
-#[inline]
+/// 256-byte PDF character class LUT: 1 = whitespace, 2 = delimiter, 0 = regular.
+const CHAR_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[0] = 1;
+    t[9] = 1;
+    t[10] = 1;
+    t[12] = 1;
+    t[13] = 1;
+    t[32] = 1;
+    t[b'(' as usize] = 2;
+    t[b')' as usize] = 2;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 2;
+    t[b'[' as usize] = 2;
+    t[b']' as usize] = 2;
+    t[b'{' as usize] = 2;
+    t[b'}' as usize] = 2;
+    t[b'/' as usize] = 2;
+    t[b'%' as usize] = 2;
+    t
+};
+
+#[inline(always)]
 pub fn is_whitespace(b: u8) -> bool {
-    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+    CHAR_CLASS[b as usize] == 1
 }
 
-#[inline]
+#[inline(always)]
 pub fn is_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
+    CHAR_CLASS[b as usize] == 2
+}
+
+#[inline(always)]
+fn is_ws_or_delim(b: u8) -> bool {
+    CHAR_CLASS[b as usize] != 0
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +125,7 @@ impl<'a> Lexer<'a> {
                 let mut has_hash = false;
                 while p < len {
                     let c = self.data[p];
-                    if is_whitespace(c) || is_delimiter(c) {
+                    if is_ws_or_delim(c) {
                         break;
                     }
                     if c == b'#' {
@@ -124,11 +148,7 @@ impl<'a> Lexer<'a> {
             _ => {
                 let start = self.pos;
                 let mut p = start + 1;
-                while p < len {
-                    let c = self.data[p];
-                    if is_whitespace(c) || is_delimiter(c) {
-                        break;
-                    }
+                while p < len && !is_ws_or_delim(self.data[p]) {
                     p += 1;
                 }
                 self.pos = p;
@@ -581,7 +601,11 @@ fn parse_number_fast<'a>(raw: &'a [u8]) -> Option<ContentToken<'a>> {
         return Some(ContentToken::Int(if neg { -v } else { v }));
     }
     if !overflow && frac_digits < POW10.len() {
-        let f = (mantissa as f64) / POW10[frac_digits];
+        let f = if frac_digits == 0 {
+            mantissa as f64
+        } else {
+            (mantissa as f64) / POW10[frac_digits]
+        };
         return Some(ContentToken::Real(if neg { -f } else { f }));
     }
     match parse_number(raw)? {

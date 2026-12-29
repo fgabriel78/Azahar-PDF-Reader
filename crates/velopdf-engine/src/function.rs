@@ -2876,7 +2876,7 @@ fn exec_ssa_loop1_8(lp: &SsaLoop1, r: &mut [[f64; 8]; 32]) {
                 brent_lam = 0;
             } else {
                 brent_lam += 1;
-                let mut any_cycled = false;
+                let mut cyc_mask = 0u8;
                 for l in 0..8 {
                     let mut all_match = true;
                     for (idx, &s) in lp.state_regs.iter().enumerate() {
@@ -2887,22 +2887,38 @@ fn exec_ssa_loop1_8(lp: &SsaLoop1, r: &mut [[f64; 8]; 32]) {
                         }
                     }
                     if all_match {
-                        any_cycled = true;
-                        break;
+                        cyc_mask |= 1 << l;
                     }
                 }
-                if any_cycled {
-                    let next_iter = iter + 1;
-                    if next_iter < lp.count {
-                        for l in 0..8 {
-                            let mut sr = [0.0f64; 32];
-                            for s in 0..lp.window {
-                                sr[s] = r[s][l];
+                if cyc_mask != 0 {
+                    let rem = lp.count - 1 - iter;
+                    let full_cycles = rem / brent_lam;
+                    let skip = full_cycles * brent_lam;
+                    for l in 0..8 {
+                        let mut sr = [0.0f64; 32];
+                        for s in 0..lp.window {
+                            sr[s] = r[s][l];
+                        }
+                        let mut lane_start = iter + 1;
+                        if (cyc_mask & (1 << l)) != 0 && skip > 0 {
+                            let exact = lp.counters.iter().all(|&(c, delta)| {
+                                let v = sr[c as usize];
+                                v.is_finite()
+                                    && v.fract() == 0.0
+                                    && v.abs() + (skip as f64) * delta.abs() < 4.5e15
+                            });
+                            if exact {
+                                for &(c, delta) in &lp.counters {
+                                    sr[c as usize] += (skip as f64) * delta;
+                                }
+                                lane_start += skip;
                             }
-                            exec_ssa_loop1_scalar(lp, &mut sr, next_iter);
-                            for s in 0..lp.window {
-                                r[s][l] = sr[s];
-                            }
+                        }
+                        if lane_start < lp.count {
+                            exec_ssa_loop1_scalar(lp, &mut sr, lane_start);
+                        }
+                        for s in 0..lp.window {
+                            r[s][l] = sr[s];
                         }
                     }
                     return;
@@ -3006,40 +3022,142 @@ fn build_int_rec_phases(steps: &[IntRecStep]) -> Vec<IntRecPhase> {
 }
 
 /// Vectorized 8-lane execution of `SsaLoop2` with early-exit & Brent cycle detection.
+/// Stays in 8-lane SIMD while all 8 lanes satisfy guard 1 (handling partial guard 2 via
+/// masked lane writebacks), dropping to scalar only when guard 1 diverges or a lane cycles.
 fn exec_ssa_loop2_8(lp: &SsaLoop2, r: &mut [[f64; 8]; 32]) {
     if lp.count == 0 {
         return;
     }
-    // Check guard 1 on all 8 lanes upfront: if all 8 already escaped and early-exit holds, skip instantly.
-    if lp.early_exit_on_g1_false {
+    let mut brent_power = 32usize;
+    let mut brent_lam = 0usize;
+    let mut saved = [[0u64; 8]; 16];
+    let mut has_saved = false;
+
+    let mut iter = 0usize;
+    while iter < lp.count {
         eval_ssa_ops_8(&lp.u1.guard_ops, r);
-        let mask = eval_ssa_cmp_mask8(lp.u1.guard_cmp, r);
-        if mask == 0 {
+        let m1 = eval_ssa_cmp_mask8(lp.u1.guard_cmp, r);
+        if m1 == 0 && lp.early_exit_on_g1_false {
             return;
         }
-        for l in 0..8 {
-            if (mask & (1 << l)) != 0 {
-                let mut sr = [0.0f64; 32];
-                for s in 0..lp.window {
-                    sr[s] = r[s][l];
+        if m1 != 0xFF {
+            for l in 0..8 {
+                if !lp.early_exit_on_g1_false || (m1 & (1 << l)) != 0 {
+                    let mut sr = [0.0f64; 32];
+                    for s in 0..lp.window {
+                        sr[s] = r[s][l];
+                    }
+                    exec_ssa_loop2_scalar(lp, &mut sr, iter);
+                    for s in 0..lp.window {
+                        r[s][l] = sr[s];
+                    }
                 }
-                exec_ssa_loop2_scalar(lp, &mut sr, 0);
-                for s in 0..lp.window {
-                    r[s][l] = sr[s];
+            }
+            return;
+        }
+
+        eval_ssa_ops_8(&lp.u1.body_ops, r);
+        let mut next1 = [[0.0f64; 8]; 16];
+        for (k, &(_, src)) in lp.u1.writebacks.iter().enumerate() {
+            next1[k] = r[src as usize];
+        }
+        for (k, &(slot, _)) in lp.u1.writebacks.iter().enumerate() {
+            r[slot as usize] = next1[k];
+        }
+
+        eval_ssa_ops_8(&lp.u2.guard_ops, r);
+        let m2 = eval_ssa_cmp_mask8(lp.u2.guard_cmp, r);
+        if m2 != 0 {
+            eval_ssa_ops_8(&lp.u2.body_ops, r);
+            let mut next2 = [[0.0f64; 8]; 16];
+            for (k, &(_, src)) in lp.u2.writebacks.iter().enumerate() {
+                next2[k] = r[src as usize];
+            }
+            if m2 == 0xFF {
+                for (k, &(slot, _)) in lp.u2.writebacks.iter().enumerate() {
+                    r[slot as usize] = next2[k];
+                }
+            } else {
+                for (k, &(slot, _)) in lp.u2.writebacks.iter().enumerate() {
+                    for l in 0..8 {
+                        if (m2 & (1 << l)) != 0 {
+                            r[slot as usize][l] = next2[k][l];
+                        }
+                    }
                 }
             }
         }
-        return;
-    }
-    for l in 0..8 {
-        let mut sr = [0.0f64; 32];
-        for s in 0..lp.window {
-            sr[s] = r[s][l];
+
+        if iter >= 32 {
+            if !has_saved {
+                for (idx, &s) in lp.state_regs.iter().enumerate() {
+                    for l in 0..8 {
+                        saved[idx][l] = r[s as usize][l].to_bits();
+                    }
+                }
+                has_saved = true;
+                brent_lam = 0;
+            } else {
+                brent_lam += 1;
+                let mut cyc_mask = 0u8;
+                for l in 0..8 {
+                    let mut all_match = true;
+                    for (idx, &s) in lp.state_regs.iter().enumerate() {
+                        let v = r[s as usize][l];
+                        if !v.is_finite() || v.to_bits() != saved[idx][l] {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                    if all_match {
+                        cyc_mask |= 1 << l;
+                    }
+                }
+                if cyc_mask != 0 {
+                    let rem = lp.count - 1 - iter;
+                    let full_cycles = rem / brent_lam;
+                    let skip = full_cycles * brent_lam;
+                    for l in 0..8 {
+                        let mut sr = [0.0f64; 32];
+                        for s in 0..lp.window {
+                            sr[s] = r[s][l];
+                        }
+                        let mut lane_start = iter + 1;
+                        if (cyc_mask & (1 << l)) != 0 && skip > 0 {
+                            let exact = lp.counters.iter().all(|&(c, delta)| {
+                                let v = sr[c as usize];
+                                v.is_finite()
+                                    && v.fract() == 0.0
+                                    && v.abs() + (skip as f64) * delta.abs() < 4.5e15
+                            });
+                            if exact {
+                                for &(c, delta) in &lp.counters {
+                                    sr[c as usize] += (skip as f64) * delta;
+                                }
+                                lane_start += skip;
+                            }
+                        }
+                        if lane_start < lp.count {
+                            exec_ssa_loop2_scalar(lp, &mut sr, lane_start);
+                        }
+                        for s in 0..lp.window {
+                            r[s][l] = sr[s];
+                        }
+                    }
+                    return;
+                }
+                if brent_lam == brent_power {
+                    for (idx, &s) in lp.state_regs.iter().enumerate() {
+                        for l in 0..8 {
+                            saved[idx][l] = r[s as usize][l].to_bits();
+                        }
+                    }
+                    brent_power = (brent_power * 2).min(2048);
+                    brent_lam = 0;
+                }
+            }
         }
-        exec_ssa_loop2_scalar(lp, &mut sr, 0);
-        for s in 0..lp.window {
-            r[s][l] = sr[s];
-        }
+        iter += 1;
     }
 }
 

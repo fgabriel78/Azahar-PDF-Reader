@@ -12,9 +12,111 @@ pub enum XrefEntry {
     Compressed { obj_stm: u32, index: usize },
 }
 
+/// Dense-first xref entry map: stores object numbers `< 4_000_000` in a contiguous `Vec`
+/// (zero SipHash overhead and O(1) indexing for multi-million-object PDFs like `infinito`)
+/// with a sparse `HashMap` fallback for huge/non-contiguous object numbers.
+#[derive(Debug, Clone, Default)]
+pub struct XrefEntries {
+    dense: Vec<Option<XrefEntry>>,
+    sparse: HashMap<u32, XrefEntry>,
+    count: usize,
+}
+
+const DENSE_XREF_CAP: usize = 4_000_000;
+
+impl XrefEntries {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reserve_dense(&mut self, max_num_excl: usize) {
+        let target = max_num_excl.min(DENSE_XREF_CAP);
+        if self.dense.len() < target {
+            self.dense.resize(target, None);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn get(&self, num: &u32) -> Option<&XrefEntry> {
+        let idx = *num as usize;
+        if idx < self.dense.len() {
+            self.dense[idx].as_ref()
+        } else {
+            self.sparse.get(num)
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, num: u32, entry: XrefEntry) {
+        let idx = num as usize;
+        if idx < DENSE_XREF_CAP {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, None);
+            }
+            if self.dense[idx].is_none() {
+                self.count += 1;
+            }
+            self.dense[idx] = Some(entry);
+        } else {
+            if self.sparse.insert(num, entry).is_none() {
+                self.count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert_if_absent(&mut self, num: u32, entry: XrefEntry) {
+        let idx = num as usize;
+        if idx < DENSE_XREF_CAP {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, None);
+            }
+            if self.dense[idx].is_none() {
+                self.dense[idx] = Some(entry);
+                self.count += 1;
+            }
+        } else if !self.sparse.contains_key(&num) {
+            self.sparse.insert(num, entry);
+            self.count += 1;
+        }
+    }
+
+    pub fn max_key(&self) -> u32 {
+        let dense_max = self
+            .dense
+            .iter()
+            .rposition(|e| e.is_some())
+            .map(|i| i as u32)
+            .unwrap_or(0);
+        let sparse_max = self.sparse.keys().copied().max().unwrap_or(0);
+        dense_max.max(sparse_max)
+    }
+
+    pub fn extend_from(&mut self, other: XrefEntries) {
+        for (i, slot) in other.dense.into_iter().enumerate() {
+            if let Some(e) = slot {
+                self.insert(i as u32, e);
+            }
+        }
+        for (k, v) in other.sparse {
+            self.insert(k, v);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct XrefTable {
-    pub entries: HashMap<u32, XrefEntry>,
+    pub entries: XrefEntries,
     pub trailer: Dict,
     pub last_startxref: u64,
     pub used_xref_stream: bool,
@@ -59,7 +161,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
         return scan_objects_fallback(data, limits);
     };
 
-    let mut entries: HashMap<u32, XrefEntry> = HashMap::new();
+    let mut entries = XrefEntries::new();
     let mut trailer: Option<Dict> = None;
     let mut visited: HashSet<u64> = HashSet::new();
     let mut current_off = Some(start);
@@ -149,7 +251,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
 
 fn parse_classic_xref(
     lex: &mut Lexer<'_>,
-    entries: &mut HashMap<u32, XrefEntry>,
+    entries: &mut XrefEntries,
     limits: &Limits,
 ) -> Result<Dict> {
     let kw = lex.read_token()?;
@@ -205,16 +307,15 @@ fn parse_classic_xref(
         for (i, (offset, gen, flag)) in raw_entries.into_iter().enumerate() {
             let obj_num = base_num.saturating_add(i as u32);
             // Newer incremental updates take precedence: only insert if absent.
-            entries.entry(obj_num).or_insert_with(|| {
-                if flag == "n" && offset >= 0 && gen >= 0 && gen <= u16::MAX as i64 {
-                    XrefEntry::InUse {
-                        offset: offset as u64,
-                        gen: gen as u16,
-                    }
-                } else {
-                    XrefEntry::Free
+            let entry = if flag == "n" && offset >= 0 && gen >= 0 && gen <= u16::MAX as i64 {
+                XrefEntry::InUse {
+                    offset: offset as u64,
+                    gen: gen as u16,
                 }
-            });
+            } else {
+                XrefEntry::Free
+            };
+            entries.insert_if_absent(obj_num, entry);
             if entries.len() > limits.max_objects {
                 return Err(PdfError::LimitExceeded("total xref objects"));
             }
@@ -229,7 +330,7 @@ fn parse_classic_xref(
 fn parse_xref_stream(
     data: &[u8],
     offset: usize,
-    entries: &mut HashMap<u32, XrefEntry>,
+    entries: &mut XrefEntries,
     limits: &Limits,
 ) -> Result<Dict> {
     let mut lex = Lexer::new(data, offset, limits);
@@ -308,6 +409,14 @@ fn parse_xref_stream(
     };
 
     let mut pos = 0usize;
+    let max_end = ranges
+        .iter()
+        .map(|&(f, c)| (f as usize).saturating_add(c as usize))
+        .max()
+        .unwrap_or(0);
+    if max_end <= limits.max_objects.saturating_add(1024) {
+        entries.reserve_dense(max_end);
+    }
     for (first, count) in ranges {
         for i in 0..count {
             if pos + entry_size > decoded.len() {
@@ -330,7 +439,7 @@ fn parse_xref_stream(
             };
             pos += entry_size;
             let obj_num = first.saturating_add(i);
-            entries.entry(obj_num).or_insert_with(|| match f0 {
+            let entry = match f0 {
                 0 => XrefEntry::Free,
                 1 => XrefEntry::InUse {
                     offset: f1,
@@ -341,7 +450,8 @@ fn parse_xref_stream(
                     index: f2 as usize,
                 },
                 _ => XrefEntry::Free,
-            });
+            };
+            entries.insert_if_absent(obj_num, entry);
             if entries.len() > limits.max_objects {
                 return Err(PdfError::LimitExceeded("total xref stream objects"));
             }
@@ -353,7 +463,7 @@ fn parse_xref_stream(
 
 /// Fallback linear scan for PDFs with missing or slightly broken `startxref`.
 pub fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> {
-    let mut entries = HashMap::new();
+    let mut entries = XrefEntries::new();
     let mut trailer = Dict::new();
     let mut i = 0usize;
     while i < data.len() {

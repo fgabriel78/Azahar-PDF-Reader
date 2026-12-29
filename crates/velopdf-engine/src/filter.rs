@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
+use rayon::prelude::*;
 
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{Dict, PdfObject};
@@ -523,9 +524,8 @@ pub fn decode_flate_image_downsampled(
             Ok(())
         });
 
-        // Consumer (current thread): unfilter PNG/TIFF predictors + u32 box-average into `out`.
+        // Consumer: in-place PNG/TIFF unfilter per batch + column-parallel Rayon box-average.
         let mut prev_row = vec![0u8; row_bytes];
-        let mut cur_row = vec![0u8; row_bytes];
         let mut accum = vec![0u32; tw * nc];
         let mut dy = 0usize;
         let mut sy0 = 0usize;
@@ -536,30 +536,46 @@ pub fn decode_flate_image_downsampled(
         };
         let mut rows_in_band = 0u32;
         let mut src_y = 0usize;
+        let data_off = if use_png { 1usize } else { 0usize };
+        let use_par_accum = sw >= 4096 && tw >= 128;
 
-        while let Ok((buf, n_rows)) = rx.recv() {
-            for r in 0..n_rows {
-                let row_slice = &buf[r * raw_stride..(r + 1) * raw_stride];
-                let active_row: &[u8] = if use_png {
-                    let ft = row_slice[0];
-                    let src = &row_slice[1..];
-                    unfilter_png_row(ft, src, &prev_row, &mut cur_row, bpp);
-                    std::mem::swap(&mut prev_row, &mut cur_row);
-                    &prev_row
-                } else if use_tiff {
-                    cur_row.copy_from_slice(row_slice);
+        while let Ok((mut buf, n_rows)) = rx.recv() {
+            // Pass 1: unfilter all rows in this batch in-place (zero per-row prev_row copies:
+            // row r reads directly from row r-1 inside `buf`, copying `prev_row` only once/batch!).
+            if use_png && n_rows > 0 {
+                let ft0 = buf[0];
+                unfilter_png_row_in_place(ft0, &mut buf[1..raw_stride], &prev_row, bpp);
+                for r in 1..n_rows {
+                    let row_start = r * raw_stride;
+                    let (head, tail) = buf.split_at_mut(row_start);
+                    let prev_slice = &head[row_start - raw_stride + 1..row_start];
+                    let ft = tail[0];
+                    let cur_slice = &mut tail[1..raw_stride];
+                    unfilter_png_row_in_place(ft, cur_slice, prev_slice, bpp);
+                }
+                let last_start = (n_rows - 1) * raw_stride;
+                prev_row.copy_from_slice(&buf[last_start + 1..last_start + raw_stride]);
+            } else if use_tiff {
+                for r in 0..n_rows {
+                    let row = &mut buf[r * raw_stride..(r + 1) * raw_stride];
                     for i in nc..row_bytes {
-                        cur_row[i] = cur_row[i].wrapping_add(cur_row[i - nc]);
+                        row[i] = row[i].wrapping_add(row[i - nc]);
                     }
-                    std::mem::swap(&mut prev_row, &mut cur_row);
-                    &prev_row
-                } else {
-                    row_slice
-                };
+                }
+            }
 
+            // Pass 2: accumulate each contiguous sub-range belonging to the same output row `dy`.
+            let mut r = 0usize;
+            while r < n_rows {
                 while dy < th && src_y >= sy1 {
                     if rows_in_band > 0 {
-                        flush_downsample_row(&accum, rows_in_band, &x_ranges, nc, &mut out[dy * tw * nc..(dy + 1) * tw * nc]);
+                        flush_downsample_row(
+                            &accum,
+                            rows_in_band,
+                            &x_ranges,
+                            nc,
+                            &mut out[dy * tw * nc..(dy + 1) * tw * nc],
+                        );
                     }
                     accum.fill(0);
                     rows_in_band = 0;
@@ -571,11 +587,37 @@ pub fn decode_flate_image_downsampled(
                             .min(sh as u64) as usize;
                     }
                 }
-                if dy < th && src_y >= sy0 {
-                    rows_in_band += 1;
-                    accumulate_row_u32(active_row, &x_ranges, nc, &mut accum);
+                if dy >= th {
+                    break;
                 }
-                src_y += 1;
+                if src_y < sy0 {
+                    let skip = (sy0 - src_y).min(n_rows - r);
+                    r += skip;
+                    src_y += skip;
+                    continue;
+                }
+                let take = (sy1 - src_y).min(n_rows - r);
+                let batch_slice = &buf[r * raw_stride..(r + take) * raw_stride];
+                if use_par_accum && take >= 4 {
+                    accumulate_rows_parallel(
+                        batch_slice,
+                        raw_stride,
+                        data_off,
+                        take,
+                        &x_ranges,
+                        nc,
+                        &mut accum,
+                    );
+                } else {
+                    for k in 0..take {
+                        let active_row =
+                            &batch_slice[k * raw_stride + data_off..(k + 1) * raw_stride];
+                        accumulate_row_u32(active_row, &x_ranges, nc, &mut accum);
+                    }
+                }
+                rows_in_band += take as u32;
+                r += take;
+                src_y += take;
             }
             let _ = ret_tx.send(buf);
         }
@@ -602,68 +644,59 @@ pub fn decode_flate_image_downsampled(
 }
 
 #[inline]
-fn unfilter_png_row(ft: u8, src: &[u8], prev: &[u8], cur: &mut [u8], bpp: usize) {
-    let n = src.len();
+fn unfilter_png_row_in_place(ft: u8, row: &mut [u8], prev: &[u8], bpp: usize) {
+    let n = row.len();
     match (ft, bpp) {
-        (0, _) => cur.copy_from_slice(src),
+        (0, _) => {}
         (1, 3) => {
             let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
-            for (s, c) in src.chunks_exact(3).zip(cur.chunks_exact_mut(3)) {
-                a0 = s[0].wrapping_add(a0);
-                a1 = s[1].wrapping_add(a1);
-                a2 = s[2].wrapping_add(a2);
+            for c in row.chunks_exact_mut(3) {
+                a0 = c[0].wrapping_add(a0);
+                a1 = c[1].wrapping_add(a1);
+                a2 = c[2].wrapping_add(a2);
                 c[0] = a0;
                 c[1] = a1;
                 c[2] = a2;
             }
         }
         (1, _) => {
-            cur[..bpp].copy_from_slice(&src[..bpp]);
             for i in bpp..n {
-                cur[i] = src[i].wrapping_add(cur[i - bpp]);
+                row[i] = row[i].wrapping_add(row[i - bpp]);
             }
         }
         (2, _) => {
-            for ((c, &s), &p) in cur.iter_mut().zip(src.iter()).zip(prev.iter()) {
-                *c = s.wrapping_add(p);
+            for (c, &p) in row.iter_mut().zip(prev.iter()) {
+                *c = c.wrapping_add(p);
             }
         }
         (3, 3) => {
             let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
-            for ((s, p), c) in src
-                .chunks_exact(3)
-                .zip(prev.chunks_exact(3))
-                .zip(cur.chunks_exact_mut(3))
-            {
-                a0 = s[0].wrapping_add(((a0 as u16 + p[0] as u16) >> 1) as u8);
-                a1 = s[1].wrapping_add(((a1 as u16 + p[1] as u16) >> 1) as u8);
-                a2 = s[2].wrapping_add(((a2 as u16 + p[2] as u16) >> 1) as u8);
+            for (c, p) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
+                a0 = c[0].wrapping_add(((a0 as u16 + p[0] as u16) >> 1) as u8);
+                a1 = c[1].wrapping_add(((a1 as u16 + p[1] as u16) >> 1) as u8);
+                a2 = c[2].wrapping_add(((a2 as u16 + p[2] as u16) >> 1) as u8);
                 c[0] = a0;
                 c[1] = a1;
                 c[2] = a2;
             }
         }
         (3, _) => {
-            for i in 0..bpp {
-                cur[i] = src[i].wrapping_add(prev[i] >> 1);
+            for i in 0..bpp.min(n) {
+                row[i] = row[i].wrapping_add(prev[i] >> 1);
             }
             for i in bpp..n {
-                let avg = ((cur[i - bpp] as u16 + prev[i] as u16) >> 1) as u8;
-                cur[i] = src[i].wrapping_add(avg);
+                let avg = ((row[i - bpp] as u16 + prev[i] as u16) >> 1) as u8;
+                row[i] = row[i].wrapping_add(avg);
             }
         }
         (4, 3) => {
             let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
             let (mut c0, mut c1, mut c2) = (0u8, 0u8, 0u8);
-            for ((s, p), dst) in src
-                .chunks_exact(3)
-                .zip(prev.chunks_exact(3))
-                .zip(cur.chunks_exact_mut(3))
-            {
+            for (dst, p) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
                 let (b0, b1, b2) = (p[0], p[1], p[2]);
-                a0 = s[0].wrapping_add(paeth(a0, b0, c0));
-                a1 = s[1].wrapping_add(paeth(a1, b1, c1));
-                a2 = s[2].wrapping_add(paeth(a2, b2, c2));
+                a0 = dst[0].wrapping_add(paeth(a0, b0, c0));
+                a1 = dst[1].wrapping_add(paeth(a1, b1, c1));
+                a2 = dst[2].wrapping_add(paeth(a2, b2, c2));
                 c0 = b0;
                 c1 = b1;
                 c2 = b2;
@@ -673,15 +706,40 @@ fn unfilter_png_row(ft: u8, src: &[u8], prev: &[u8], cur: &mut [u8], bpp: usize)
             }
         }
         (4, _) => {
-            for i in 0..bpp {
-                cur[i] = src[i].wrapping_add(paeth(0, prev[i], 0));
+            for i in 0..bpp.min(n) {
+                row[i] = row[i].wrapping_add(paeth(0, prev[i], 0));
             }
             for i in bpp..n {
-                cur[i] = src[i].wrapping_add(paeth(cur[i - bpp], prev[i], prev[i - bpp]));
+                row[i] = row[i].wrapping_add(paeth(row[i - bpp], prev[i], prev[i - bpp]));
             }
         }
-        _ => cur.copy_from_slice(src),
+        _ => {}
     }
+}
+
+fn accumulate_rows_parallel(
+    batch_slice: &[u8],
+    raw_stride: usize,
+    data_off: usize,
+    n_rows: usize,
+    x_ranges: &[(usize, usize)],
+    nc: usize,
+    accum: &mut [u32],
+) {
+    let tw = x_ranges.len();
+    let chunk_cols = ((tw + 7) / 8).max(32);
+    accum
+        .par_chunks_mut(chunk_cols * nc)
+        .enumerate()
+        .for_each(|(ci, acc_chunk)| {
+            let col0 = ci * chunk_cols;
+            let n_cols = acc_chunk.len() / nc;
+            let xr = &x_ranges[col0..col0 + n_cols];
+            for k in 0..n_rows {
+                let row = &batch_slice[k * raw_stride + data_off..(k + 1) * raw_stride];
+                accumulate_row_u32(row, xr, nc, acc_chunk);
+            }
+        });
 }
 
 #[inline]
