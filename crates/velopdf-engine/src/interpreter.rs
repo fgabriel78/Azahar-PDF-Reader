@@ -4579,6 +4579,8 @@ impl<'a> Interpreter<'a> {
         let mut is_vert = false;
         let mut is_shift_jis = false;
         let mut is_adobe_uni_cmap = false;
+        let mut is_identity_cmap = false;
+        let mut is_japan1_ordering = false;
         let mut embedded_cmap = None;
         if let Some(enc_obj) = fdict.get("Encoding") {
             match self.doc.resolve(enc_obj) {
@@ -4586,6 +4588,9 @@ impl<'a> Interpreter<'a> {
                     is_vert = n.ends_with("-V");
                     if n.contains("RKSJ") {
                         is_shift_jis = true;
+                    }
+                    if n == "Identity-H" || n == "Identity-V" {
+                        is_identity_cmap = true;
                     }
                     if n.starts_with("UniJIS-")
                         || n.starts_with("UniKS-")
@@ -4612,6 +4617,19 @@ impl<'a> Interpreter<'a> {
                 if let Some(first) = arr.first() {
                     if let Ok(sub) = self.doc.resolve(first) {
                         if let Some(sdict) = sub.as_dict() {
+                            if let Some(csi_obj) = sdict.get("CIDSystemInfo") {
+                                if let Ok(csi) = self.doc.resolve(csi_obj) {
+                                    if let Some(ord) = csi
+                                        .dict_get("Ordering")
+                                        .and_then(|o| self.doc.resolve(o).ok())
+                                        .and_then(|o| o.as_bytes().map(|b| b.to_vec()))
+                                    {
+                                        if ord == b"Japan1" {
+                                            is_japan1_ordering = true;
+                                        }
+                                    }
+                                }
+                            }
                             let dw = sdict.get("DW").and_then(|o| o.as_f64()).unwrap_or(1000.0);
                             let dw2 = sdict
                                 .get("DW2")
@@ -4807,6 +4825,8 @@ impl<'a> Interpreter<'a> {
         font.is_vertical = is_vert;
         font.is_shift_jis = is_shift_jis;
         font.is_adobe_uni_cmap = is_adobe_uni_cmap;
+        font.is_adobe_japan1_cid =
+            !font.is_embedded && is_japan1_ordering && (is_identity_cmap || embedded_cmap.is_some());
         if let Some(cm) = embedded_cmap {
             font.code_byte_lens = cm.code_byte_lens;
             font.cid_cmap = cm.cid_ranges;

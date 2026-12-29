@@ -18,6 +18,11 @@ This project incorporates the following third-party Rust crates and bundled data
 - **License**: zlib License (zlib-rs) / MIT OR Apache-2.0 (flate2)
 - **Usage**: Pure-Rust SIMD `FlateDecode` decompression.
 
+## Adobe CMap Resources (`adobe_japan1_ucs2.zlib`)
+- **Upstream origin**: Adobe `cmap-resources` (`Adobe-Japan1-7/CMap/UniJIS-*`, https://github.com/adobe-type-tools/cmap-resources)
+- **License**: BSD-3-Clause (Copyright Adobe Systems Incorporated)
+- **Usage**: Compact Adobe-Japan1 CID-to-Unicode lookup table for non-embedded Japanese `CIDFont` fonts using `/Identity-H` / `/Identity-V` without `/ToUnicode`.
+
 ## Other notable Rust dependencies
 - `ttf-parser` (MIT OR Apache-2.0) — TrueType/OpenType/CFF font outline parsing.
 - `moxcms` (BSD-3-Clause OR Apache-2.0) — ICC color profile transforms.

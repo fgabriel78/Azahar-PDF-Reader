@@ -20,6 +20,7 @@ pub struct LoadedFont {
     pub is_vertical: bool,
     pub is_shift_jis: bool,
     pub is_adobe_uni_cmap: bool,
+    pub is_adobe_japan1_cid: bool,
     pub is_embedded: bool,
     pub is_symbolic: bool,
     pub has_explicit_encoding: bool,
@@ -45,6 +46,7 @@ impl Default for LoadedFont {
             is_vertical: false,
             is_shift_jis: false,
             is_adobe_uni_cmap: false,
+            is_adobe_japan1_cid: false,
             is_embedded: false,
             is_symbolic: false,
             has_explicit_encoding: false,
@@ -515,6 +517,11 @@ impl LoadedFont {
             }
         }
         let mapped = self.map_cid_with_len(code, blen);
+        if self.is_adobe_japan1_cid {
+            if let Some(ch) = adobe_japan1_cid_to_char(mapped) {
+                return ch;
+            }
+        }
         if mapped != code {
             return char::from_u32(mapped as u32).unwrap_or(' ');
         }
@@ -605,6 +612,34 @@ impl ttf_parser::OutlineBuilder for TtfPathBuilder<'_> {
         }
         self.path.close();
     }
+}
+
+/// Map an Adobe-Japan1 CID (0..=23059) to its canonical Unicode scalar value using a
+/// delta-encoded zlib-compressed table derived from Adobe `cmap-resources` (BSD-3-Clause).
+pub fn adobe_japan1_cid_to_char(cid: u16) -> Option<char> {
+    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        use std::io::Read;
+        const COMPRESSED: &[u8] = include_bytes!("data/adobe_japan1_ucs2.zlib");
+        let mut dec = flate2::read::ZlibDecoder::new(COMPRESSED);
+        let mut raw = Vec::with_capacity(46_200);
+        if dec.read_to_end(&mut raw).is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let mut acc: u16 = 0;
+        for chunk in raw.chunks_exact(2) {
+            let delta = u16::from_le_bytes([chunk[0], chunk[1]]);
+            acc = acc.wrapping_add(delta);
+            out.push(acc);
+        }
+        out
+    });
+    table
+        .get(cid as usize)
+        .copied()
+        .filter(|&u| u != 0)
+        .and_then(|u| char::from_u32(u as u32))
 }
 
 /// Basic WinAnsiEncoding mapping for bytes 0x80..=0x9F.
@@ -1907,5 +1942,15 @@ mod tests {
         assert_eq!(font.resolve_ttf_glyph_id(&face, 83, 1, 'S'), Some(ttf_parser::GlyphId(5)));
         assert_eq!(font.resolve_ttf_glyph_id(&face, 1, 1, 'ó'), Some(ttf_parser::GlyphId(1)));
         assert_eq!(font.resolve_ttf_glyph_id(&face, 32, 1, ' '), Some(ttf_parser::GlyphId(2)));
+    }
+
+    #[test]
+    fn maps_adobe_japan1_cids_to_canonical_unicode() {
+        assert_eq!(adobe_japan1_cid_to_char(0x0D8B), Some('備'));
+        assert_eq!(adobe_japan1_cid_to_char(0x07DF), Some('考'));
+        assert_eq!(adobe_japan1_cid_to_char(0x027F), Some('：'));
+        assert_eq!(adobe_japan1_cid_to_char(0x0CD4), Some('日'));
+        assert_eq!(adobe_japan1_cid_to_char(0x0E8A), Some('本'));
+        assert_eq!(adobe_japan1_cid_to_char(1), Some(' '));
     }
 }
