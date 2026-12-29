@@ -4,7 +4,10 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, Sense, Stroke,
     StrokeKind,
 };
-use azahar_engine::{pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, LinkTarget};
+use azahar_engine::{
+    pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, FormFieldKind,
+    FormFieldValue, LinkTarget,
+};
 use azahar_i18n::TextKey;
 use azahar_sign::SignatureStatus;
 
@@ -449,7 +452,7 @@ fn norm_rect_to_screen(page_rect: Rect, norm: [f32; 4], extra_rot: i32) -> Rect 
 #[allow(clippy::too_many_arguments)]
 fn draw_page_card(
     tab: &mut DocTab,
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     palette: &AppPalette,
     tr: Option<&azahar_i18n::Translator>,
     rect: Rect,
@@ -950,6 +953,8 @@ fn draw_page_card(
         ctx_resp = Some(resp);
     }
 
+    paint_form_fields(tab, ui, rect, page_idx, extra_rot);
+
     // 5. Right-click context menu on page
     if let (Some(resp), Some(tr)) = (ctx_resp, tr) {
         resp.context_menu(|ui| {
@@ -997,6 +1002,166 @@ fn draw_page_card(
                 ui.close();
             }
         });
+    }
+}
+
+fn paint_form_fields(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    page_rect: Rect,
+    page_idx: usize,
+    extra_rot: i32,
+) {
+    let field_count = tab.form_fields.len();
+    for field_idx in 0..field_count {
+        let kind = tab.form_fields[field_idx].kind.clone();
+        let name = tab.form_fields[field_idx].name.clone();
+        let field_ref = tab.form_fields[field_idx].object_ref;
+        let widgets = tab.form_fields[field_idx].widgets.clone();
+        for (widget_idx, widget) in widgets.iter().enumerate() {
+            if widget.page_idx != page_idx {
+                continue;
+            }
+            let rect = norm_rect_to_screen(page_rect, widget.rect, extra_rot).shrink(1.0);
+            if rect.width() < 5.0 || rect.height() < 5.0 {
+                continue;
+            }
+
+            let mut value = tab.form_fields[field_idx].value.clone();
+            let changed = match (&kind, &mut value) {
+                (
+                    FormFieldKind::Text {
+                        multiline,
+                        password,
+                        max_len,
+                    },
+                    FormFieldValue::Text(text),
+                ) => {
+                    let response = if *multiline {
+                        ui.put(
+                            rect,
+                            egui::TextEdit::multiline(text)
+                                .desired_width(rect.width())
+                                .desired_rows((rect.height() / 16.0).floor().max(2.0) as usize)
+                                .password(*password),
+                        )
+                    } else {
+                        ui.put(
+                            rect,
+                            egui::TextEdit::singleline(text)
+                                .desired_width(rect.width())
+                                .password(*password),
+                        )
+                    };
+                    if let Some(max_len) = max_len {
+                        let truncated = text.chars().take(*max_len).collect::<String>();
+                        if truncated != *text {
+                            *text = truncated;
+                        }
+                    }
+                    response.on_hover_text(&name).changed()
+                }
+                (FormFieldKind::CheckBox, FormFieldValue::CheckBox(checked)) => ui
+                    .put(rect, egui::Checkbox::new(checked, ""))
+                    .on_hover_text(&name)
+                    .changed(),
+                (FormFieldKind::Radio, FormFieldValue::Radio(selected)) => {
+                    let is_selected = selected.as_deref() == Some(&widget.export_value);
+                    let response = ui.put(rect, egui::RadioButton::new(is_selected, ""));
+                    let clicked = response.on_hover_text(&name).clicked();
+                    if clicked {
+                        *selected = Some(widget.export_value.clone());
+                    }
+                    clicked
+                }
+                (
+                    FormFieldKind::Choice {
+                        options,
+                        combo,
+                        multi_select,
+                    },
+                    FormFieldValue::Choice(selected),
+                ) => {
+                    let selected_text = selected
+                        .iter()
+                        .map(|value| {
+                            options
+                                .iter()
+                                .find(|option| &option.value == value)
+                                .map(|option| option.label.as_str())
+                                .unwrap_or(value)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if *combo && options.is_empty() {
+                        if selected.is_empty() {
+                            selected.push(String::new());
+                        }
+                        ui.put(
+                            rect,
+                            egui::TextEdit::singleline(&mut selected[0])
+                                .desired_width(rect.width()),
+                        )
+                        .on_hover_text(&name)
+                        .changed()
+                    } else {
+                        let mut changed = false;
+                        let response =
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                ui.set_min_size(rect.size());
+                                egui::ComboBox::from_id_salt((
+                                    "form_choice",
+                                    tab.id,
+                                    field_ref,
+                                    widget_idx,
+                                ))
+                                .width(rect.width())
+                                .selected_text(if selected_text.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    selected_text
+                                })
+                                .show_ui(ui, |ui| {
+                                    for option in options {
+                                        if *multi_select {
+                                            let mut checked = selected.contains(&option.value);
+                                            if ui.checkbox(&mut checked, &option.label).changed() {
+                                                if checked {
+                                                    selected.push(option.value.clone());
+                                                } else {
+                                                    selected.retain(|value| value != &option.value);
+                                                }
+                                                changed = true;
+                                            }
+                                        } else {
+                                            let current =
+                                                selected.first().cloned().unwrap_or_default();
+                                            let mut next = current;
+                                            if ui
+                                                .selectable_value(
+                                                    &mut next,
+                                                    option.value.clone(),
+                                                    &option.label,
+                                                )
+                                                .clicked()
+                                            {
+                                                *selected = vec![next];
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        response.response.on_hover_text(&name);
+                        changed
+                    }
+                }
+                _ => false,
+            };
+            if changed {
+                tab.set_form_value(field_idx, value);
+            }
+        }
     }
 }
 

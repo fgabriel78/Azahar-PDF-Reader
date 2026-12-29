@@ -113,7 +113,11 @@ pub fn add_annotations(pdf_bytes: &[u8], annotations: &[PdfAnnotation]) -> Resul
         let offset = output.len();
         let mut page_body = format!("{} {} obj\n<<", page_ref.num, page_ref.gen);
         for (key, value) in &updated_page {
-            page_body.push_str(&format!(" /{key} {}", serialize_pdf_obj(value)));
+            page_body.push_str(&format!(
+                " /{} {}",
+                escape_pdf_name(key),
+                serialize_pdf_obj(value)
+            ));
         }
         page_body.push_str(" >>\nendobj\n");
         output.extend_from_slice(page_body.as_bytes());
@@ -330,14 +334,14 @@ fn pdf_utf16_hex(value: &str) -> String {
     out
 }
 
-fn serialize_pdf_obj(obj: &PdfObject) -> String {
+pub(crate) fn serialize_pdf_obj(obj: &PdfObject) -> String {
     match obj {
         PdfObject::Null => "null".to_string(),
         PdfObject::Bool(value) => value.to_string(),
         PdfObject::Int(value) => value.to_string(),
         PdfObject::Real(value) if value.fract() == 0.0 => format!("{value:.1}"),
         PdfObject::Real(value) => format!("{value}"),
-        PdfObject::Name(value) => format!("/{value}"),
+        PdfObject::Name(value) => format!("/{}", escape_pdf_name(value)),
         PdfObject::Str(bytes) => {
             let mut out = String::from("<");
             for byte in bytes {
@@ -357,7 +361,11 @@ fn serialize_pdf_obj(obj: &PdfObject) -> String {
         PdfObject::Dict(values) => {
             let mut out = String::from("<<");
             for (key, value) in values {
-                out.push_str(&format!(" /{key} {}", serialize_pdf_obj(value)));
+                out.push_str(&format!(
+                    " /{} {}",
+                    escape_pdf_name(key),
+                    serialize_pdf_obj(value)
+                ));
             }
             out.push_str(" >>");
             out
@@ -367,6 +375,23 @@ fn serialize_pdf_obj(obj: &PdfObject) -> String {
         }
         PdfObject::Stream(_) => "null".to_string(),
     }
+}
+
+fn escape_pdf_name(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if (33..=126).contains(&byte)
+            && !matches!(
+                byte,
+                b'#' | b'%' | b'(' | b')' | b'/' | b'<' | b'>' | b'[' | b']' | b'{' | b'}'
+            )
+        {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("#{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

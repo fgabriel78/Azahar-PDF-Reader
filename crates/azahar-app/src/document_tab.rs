@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::TextureHandle;
 use azahar_engine::{
-    extract_page_links, extract_page_text_notes, Document, DocumentInfo, PageLink, PageText,
-    PageTextNote,
+    extract_form_fields, extract_page_links, extract_page_text_notes, Document, DocumentInfo,
+    FormField, FormFieldValue, PageLink, PageText, PageTextNote,
 };
 use azahar_sign::{SignatureStatus, VerifyReport};
 
@@ -137,6 +137,7 @@ pub struct DocTab {
     pub annotations: Vec<PendingAnnotation>,
     pub annotations_saved: bool,
     pub annotation_tool: AnnotationTool,
+    pub form_fields: Vec<FormField>,
 
     pub textures: HashMap<CacheKey, TextureHandle>,
     pub lru: VecDeque<CacheKey>,
@@ -161,6 +162,7 @@ impl DocTab {
     ) -> Self {
         let page_count = doc.page_count();
         let doc_info = doc.info();
+        let form_fields = extract_form_fields(&doc);
         let page_sizes_pt = (0..page_count)
             .map(|i| {
                 doc.page_info(i)
@@ -211,6 +213,7 @@ impl DocTab {
             annotations: Vec::new(),
             annotations_saved: false,
             annotation_tool: AnnotationTool::None,
+            form_fields,
             textures: HashMap::new(),
             lru: VecDeque::new(),
             pending_keys: HashMap::new(),
@@ -429,6 +432,18 @@ impl DocTab {
         self.text_notes_cache
             .insert(page_idx, Arc::clone(&extracted));
         extracted
+    }
+
+    pub fn has_form_changes(&self) -> bool {
+        self.form_fields
+            .iter()
+            .any(|field| field.value != field.initial_value)
+    }
+
+    pub fn set_form_value(&mut self, field_idx: usize, value: FormFieldValue) {
+        if let Some(field) = self.form_fields.get_mut(field_idx) {
+            field.value = value;
+        }
     }
 
     /// Select all extracted text on `page_idx`.

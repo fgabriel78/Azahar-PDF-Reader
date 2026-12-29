@@ -18,6 +18,7 @@ pub enum RibbonTab {
     Home,
     View,
     Annotate,
+    Fill,
     Sign,
 }
 
@@ -351,12 +352,23 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
         .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for (rt, key) in [
+                let active_has_forms = app
+                    .active_tab
+                    .and_then(|idx| app.tabs.get(idx))
+                    .is_some_and(|tab| !tab.form_fields.is_empty());
+                if app.ribbon_tab == RibbonTab::Fill && !active_has_forms {
+                    app.ribbon_tab = RibbonTab::Home;
+                }
+                let mut categories = vec![
                     (RibbonTab::Home, TextKey::RibbonHome),
                     (RibbonTab::View, TextKey::RibbonView),
                     (RibbonTab::Annotate, TextKey::RibbonAnnotate),
-                    (RibbonTab::Sign, TextKey::RibbonSign),
-                ] {
+                ];
+                if active_has_forms {
+                    categories.push((RibbonTab::Fill, TextKey::RibbonFill));
+                }
+                categories.push((RibbonTab::Sign, TextKey::RibbonSign));
+                for (rt, key) in categories {
                     let active = app.ribbon_tab == rt;
                     let label = app.tr.t(key);
                     let font = if active { font_semibold(13.0) } else { font_regular(13.0) };
@@ -409,6 +421,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     let mut ribbon_save = false;
     let mut ribbon_print = false;
     let mut ribbon_save_annotations = false;
+    let mut ribbon_save_forms = false;
     let mut ribbon_copy = false;
     let mut ribbon_sign = false;
     let mut ribbon_verify = false;
@@ -932,6 +945,26 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                     ribbon_save_annotations = true;
                                 }
                             }
+                            RibbonTab::Fill => {
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
+                                    app.tr.t(TextKey::FormSaveCopy),
+                                    false,
+                                    tab.has_form_changes(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save_forms = true;
+                                }
+                                ribbon_divider(ui, palette);
+                                ui.label(rich_regular(
+                                    app.tr.t(TextKey::FormFillHint),
+                                    12.0,
+                                    palette.text_muted,
+                                ));
+                            }
                             RibbonTab::Sign => {
                                 if ribbon_button(
                                     ui,
@@ -1048,6 +1081,9 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     }
     if ribbon_save_annotations {
         app.save_annotated_copy_active_tab();
+    }
+    if ribbon_save_forms {
+        app.save_filled_form_copy_active_tab();
     }
     if ribbon_print {
         app.print_active_tab(&ctx);

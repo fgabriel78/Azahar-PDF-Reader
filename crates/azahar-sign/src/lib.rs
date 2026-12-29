@@ -4,11 +4,13 @@
 
 pub mod pkcs12;
 pub mod annotations;
+pub mod forms;
 pub mod sign;
 pub mod verify;
 
 pub use pkcs12::{generate_test_p12, load_pkcs12, SigningIdentity};
 pub use annotations::{add_annotations, PdfAnnotation, PdfAnnotationKind};
+pub use forms::fill_form_fields;
 pub use sign::{sign_pdf, SignOptions, SignatureSubFilter, VisibleSignatureRect};
 pub use verify::{verify_pdf, SignatureInfo, SignatureStatus, VerifyReport};
 

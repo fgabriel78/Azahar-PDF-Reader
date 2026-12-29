@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod document;
 pub mod filter;
 pub mod font;
+pub mod forms;
 pub mod function;
 pub mod interpreter;
 pub mod lexer;
@@ -28,6 +29,9 @@ pub mod type1_cff;
 pub mod xref;
 
 pub use document::{fit_dimensions, Document, DocumentInfo, PageEntry};
+pub use forms::{
+    extract_form_fields, FormChoiceOption, FormField, FormFieldKind, FormFieldValue, FormWidget,
+};
 pub use annotations::{extract_page_text_notes, PageTextNote};
 pub use limits::{Limits, PdfError, Result};
 pub use links::{extract_page_links, normalize_pdf_rect, pdf_rect_from_norm, LinkTarget, PageLink};
