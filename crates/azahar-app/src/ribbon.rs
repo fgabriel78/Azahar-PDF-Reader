@@ -9,8 +9,8 @@ use crate::document_tab::{LayoutMode, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
 use crate::sidebar::SidebarTab;
 use crate::theme::{
-    font_regular, font_semibold, layout_single_line_ellipsis, rich_regular, rich_semibold,
-    AppPalette, ReadingMode,
+    blend_opaque, font_regular, font_semibold, layout_single_line_ellipsis, rich_regular,
+    rich_semibold, AppPalette, ReadingMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -954,9 +954,20 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
             .exact_size(36.0)
             .frame(
                 egui::Frame::default()
-                    .fill(palette.accent_soft)
+                    .fill(blend_opaque(
+                        palette.surface,
+                        palette.accent,
+                        if palette.dark { 0.24 } else { 0.12 },
+                    ))
                     .inner_margin(Margin::symmetric(12, 4))
-                    .stroke(Stroke::new(1.0_f32, palette.accent.linear_multiply(0.55))),
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        blend_opaque(
+                            palette.surface,
+                            palette.accent,
+                            if palette.dark { 0.55 } else { 0.40 },
+                        ),
+                    )),
             )
             .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1025,9 +1036,20 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
             .exact_size(34.0)
             .frame(
                 egui::Frame::default()
-                    .fill(b_col.linear_multiply(if palette.dark { 0.22 } else { 0.13 }))
+                    .fill(blend_opaque(
+                        palette.surface,
+                        b_col,
+                        if palette.dark { 0.22 } else { 0.12 },
+                    ))
                     .inner_margin(Margin::symmetric(12, 4))
-                    .stroke(Stroke::new(1.0_f32, b_col.linear_multiply(0.45))),
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        blend_opaque(
+                            palette.surface,
+                            b_col,
+                            if palette.dark { 0.45 } else { 0.35 },
+                        ),
+                    )),
             )
             .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {

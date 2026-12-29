@@ -34,6 +34,23 @@ pub fn rich_semibold(text: impl Into<String>, size: f32, color: Color32) -> Rich
         .color(color)
 }
 
+/// Opaquely blend `fg` over `bg` by `alpha` (`0.0..=1.0`) so top-level panels
+/// do not darken against the raw window clear color.
+pub fn blend_opaque(bg: Color32, fg: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let r = (bg.r() as f32 * inv + fg.r() as f32 * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (bg.g() as f32 * inv + fg.g() as f32 * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (bg.b() as f32 * inv + fg.b() as f32 * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(r, g, b)
+}
+
 /// Lay out a single line of text that truncates cleanly with an ellipsis (`…`)
 /// according to actual glyph pixel width rather than an arbitrary character count.
 pub fn layout_single_line_ellipsis(

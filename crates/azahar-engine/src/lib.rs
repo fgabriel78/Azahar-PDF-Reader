@@ -439,4 +439,93 @@ mod tests {
             .expect("selection_between should return selected text");
         assert!(sel.contains("Azahar"), "got selection: {sel:?}");
     }
+
+    #[test]
+    fn lazy_balanced_page_tree_past_checkpoint_512() {
+        // 600-page balanced 2-level /Pages tree: root (obj 2) -> 60 intermediate /Pages (10 pages each).
+        let groups = 60usize;
+        let per_group = 10usize;
+        let total = groups * per_group;
+        let root_id = 2usize;
+        let first_group_id = 3usize;
+        let first_page_id = first_group_id + groups;
+        let num_objs = first_page_id + total;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut offs = vec![0usize; num_objs];
+
+        offs[1] = out.len();
+        out.extend_from_slice(
+            format!("1 0 obj\n<< /Type /Catalog /Pages {root_id} 0 R >>\nendobj\n").as_bytes(),
+        );
+
+        let root_kids: String = (0..groups)
+            .map(|g| format!("{} 0 R", first_group_id + g))
+            .collect::<Vec<_>>()
+            .join(" ");
+        offs[root_id] = out.len();
+        out.extend_from_slice(
+            format!(
+                "{root_id} 0 obj\n<< /Type /Pages /Kids [{root_kids}] /Count {total} >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+
+        for g in 0..groups {
+            let gid = first_group_id + g;
+            let kids: String = (0..per_group)
+                .map(|j| format!("{} 0 R", first_page_id + g * per_group + j))
+                .collect::<Vec<_>>()
+                .join(" ");
+            offs[gid] = out.len();
+            out.extend_from_slice(
+                format!(
+                    "{gid} 0 obj\n<< /Type /Pages /Parent {root_id} 0 R /Kids [{kids}] /Count {per_group} >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+
+        for g in 0..groups {
+            let gid = first_group_id + g;
+            for j in 0..per_group {
+                let pid = first_page_id + g * per_group + j;
+                offs[pid] = out.len();
+                out.extend_from_slice(
+                    format!(
+                        "{pid} 0 obj\n<< /Type /Page /Parent {gid} 0 R /MediaBox [0 0 200 300] >>\nendobj\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {num_objs}\n0000000000 65535 f \n").as_bytes());
+        for o in &offs[1..num_objs] {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {num_objs} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = Document::from_bytes(Arc::new(out)).unwrap();
+        assert_eq!(doc.page_count(), total);
+
+        // Sequential scan matching DocTab::new (populates checkpoints past index 512).
+        for i in 0..total {
+            assert!(
+                doc.page_info(i).is_ok(),
+                "sequential page_info({i}) failed"
+            );
+        }
+
+        assert!(doc.page_info(575).is_ok());
+        assert!(doc.page_info(599).is_ok());
+        assert!(doc.page_info(0).is_ok());
+        assert!(doc.page_info(525).is_ok());
+        assert!(doc.render_page_fit(599, 64).is_ok());
+    }
 }

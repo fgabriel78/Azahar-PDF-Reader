@@ -241,7 +241,7 @@ struct LazyPages {
     root_dict: Dict,
     total_count: usize,
     cache: Mutex<HashMap<usize, Arc<PageEntry>>>,
-    checkpoints: Mutex<Vec<(usize, ObjRef, InheritedPageAttrs)>>,
+    checkpoints: Mutex<Vec<(usize, usize, ObjRef, InheritedPageAttrs)>>,
 }
 
 struct CachedObjStm {
@@ -842,54 +842,48 @@ impl Document {
             }
         }
 
-        // Start from the nearest checkpoint <= target_idx (or root).
-        let (mut cur_idx, start_ref, start_dict, start_attrs) = {
+        match self.get_lazy_page_inner(lazy, target_idx, true) {
+            Err(PdfError::InvalidPage(_)) => self.get_lazy_page_inner(lazy, target_idx, false),
+            res => res,
+        }
+    }
+
+    fn get_lazy_page_inner(
+        &self,
+        lazy: &LazyPages,
+        target_idx: usize,
+        use_checkpoints: bool,
+    ) -> Result<Arc<PageEntry>> {
+        let empty_attrs = || InheritedPageAttrs {
+            media_box: None,
+            crop_box: None,
+            rotate: 0,
+            resources: Arc::new(Dict::new()),
+        };
+
+        // Start from the tightest containing checkpoint [start, end) covering target_idx (or root).
+        let (mut cur_idx, start_ref, start_dict, start_attrs) = if use_checkpoints {
             let cps = lazy.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
-            let pos = cps.partition_point(|(idx, _, _)| *idx <= target_idx);
-            if pos > 0 {
-                let (cp_idx, cp_ref, ref cp_attrs) = cps[pos - 1];
+            let pos = cps.partition_point(|(s, _, _, _)| *s <= target_idx);
+            let best = cps[..pos]
+                .iter()
+                .filter(|(s, e, _, _)| *s <= target_idx && target_idx < *e)
+                .min_by_key(|(s, e, _, _)| (e - s, std::cmp::Reverse(*s)));
+            if let Some(&(cp_idx, _, cp_ref, ref cp_attrs)) = best {
                 if let Ok(obj) = self.get_object(cp_ref) {
                     if let Some(d) = obj.as_dict().cloned() {
                         (cp_idx, Some(cp_ref), d, cp_attrs.clone())
                     } else {
-                        (
-                            0,
-                            lazy.root_ref,
-                            lazy.root_dict.clone(),
-                            InheritedPageAttrs {
-                                media_box: None,
-                                crop_box: None,
-                                rotate: 0,
-                                resources: Arc::new(Dict::new()),
-                            },
-                        )
+                        (0, lazy.root_ref, lazy.root_dict.clone(), empty_attrs())
                     }
                 } else {
-                    (
-                        0,
-                        lazy.root_ref,
-                        lazy.root_dict.clone(),
-                        InheritedPageAttrs {
-                            media_box: None,
-                            crop_box: None,
-                            rotate: 0,
-                            resources: Arc::new(Dict::new()),
-                        },
-                    )
+                    (0, lazy.root_ref, lazy.root_dict.clone(), empty_attrs())
                 }
             } else {
-                (
-                    0,
-                    lazy.root_ref,
-                    lazy.root_dict.clone(),
-                    InheritedPageAttrs {
-                        media_box: None,
-                        crop_box: None,
-                        rotate: 0,
-                        resources: Arc::new(Dict::new()),
-                    },
-                )
+                (0, lazy.root_ref, lazy.root_dict.clone(), empty_attrs())
             }
+        } else {
+            (0, lazy.root_ref, lazy.root_dict.clone(), empty_attrs())
         };
 
         let mut stack: Vec<(Option<ObjRef>, Dict, InheritedPageAttrs)> =
@@ -971,26 +965,41 @@ impl Document {
                 continue;
             }
 
-            // Record sparse checkpoints along deep page chains every 512 pages.
-            if let Some(r) = node_ref {
-                if cur_idx >= last_cp_idx + 512 {
-                    last_cp_idx = cur_idx;
-                    let mut cps = lazy.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
-                    let pos = cps.partition_point(|(idx, _, _)| *idx < cur_idx);
-                    if cps.get(pos).map_or(true, |(idx, _, _)| *idx != cur_idx) && cps.len() < 4096 {
-                        cps.insert(
-                            pos,
-                            (
-                                cur_idx,
-                                r,
-                                InheritedPageAttrs {
-                                    media_box: inherited.media_box,
-                                    crop_box: inherited.crop_box,
-                                    rotate: inherited.rotate,
-                                    resources: Arc::clone(&inherited.resources),
-                                },
-                            ),
-                        );
+            let parent_count = dict
+                .get("Count")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(|o| o.as_int())
+                .filter(|&c| c > 0)
+                .map(|c| c as usize);
+
+            // Record sparse checkpoints with explicit [start, end) bounds every 512 pages.
+            if use_checkpoints {
+                if let (Some(r), Some(cnt)) = (node_ref, parent_count) {
+                    if cnt > 0 && cur_idx > 0 && cur_idx >= last_cp_idx + 512 {
+                        last_cp_idx = cur_idx;
+                        let end_idx = cur_idx.saturating_add(cnt);
+                        let mut cps = lazy.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+                        let pos = cps.partition_point(|(s, e, _, _)| (*s, *e) < (cur_idx, end_idx));
+                        if cps
+                            .get(pos)
+                            .map_or(true, |(s, e, _, _)| (*s, *e) != (cur_idx, end_idx))
+                            && cps.len() < 4096
+                        {
+                            cps.insert(
+                                pos,
+                                (
+                                    cur_idx,
+                                    end_idx,
+                                    r,
+                                    InheritedPageAttrs {
+                                        media_box: inherited.media_box,
+                                        crop_box: inherited.crop_box,
+                                        rotate: inherited.rotate,
+                                        resources: Arc::clone(&inherited.resources),
+                                    },
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1001,13 +1010,6 @@ impl Document {
                 rotate,
                 resources,
             };
-
-            let parent_count = dict
-                .get("Count")
-                .and_then(|o| self.resolve(o).ok())
-                .and_then(|o| o.as_int())
-                .filter(|&c| c > 0)
-                .map(|c| c as usize);
 
             if let Some(kids_obj) = dict.get("Kids") {
                 if let Ok(kids_res) = self.resolve(kids_obj) {
@@ -1028,22 +1030,35 @@ impl Document {
                                         // Tight zero-alloc loop along consecutive plain `/Pages` links.
                                         while cur_idx < target_idx && steps < max_steps {
                                             steps += 1;
-                                            if cur_idx >= last_cp_idx + 512 {
+                                            if use_checkpoints
+                                                && cur_cnt > 0
+                                                && cur_idx > 0
+                                                && cur_idx >= last_cp_idx + 512
+                                            {
                                                 last_cp_idx = cur_idx;
+                                                let end_idx = cur_idx.saturating_add(cur_cnt);
                                                 let mut cps = lazy
                                                     .checkpoints
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner());
-                                                let pos = cps
-                                                    .partition_point(|(idx, _, _)| *idx < cur_idx);
+                                                let pos = cps.partition_point(|(s, e, _, _)| {
+                                                    (*s, *e) < (cur_idx, end_idx)
+                                                });
                                                 if cps
                                                     .get(pos)
-                                                    .map_or(true, |(idx, _, _)| *idx != cur_idx)
+                                                    .map_or(true, |(s, e, _, _)| {
+                                                        (*s, *e) != (cur_idx, end_idx)
+                                                    })
                                                     && cps.len() < 4096
                                                 {
                                                     cps.insert(
                                                         pos,
-                                                        (cur_idx, cur_ref, next_attrs.clone()),
+                                                        (
+                                                            cur_idx,
+                                                            end_idx,
+                                                            cur_ref,
+                                                            next_attrs.clone(),
+                                                        ),
                                                     );
                                                 }
                                             }

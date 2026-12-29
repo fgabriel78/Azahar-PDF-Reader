@@ -194,7 +194,7 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
     if let (Some(vis), Some(ap_n), Some(f_n)) = (&opts.visible, ap_num, font_num) {
         let f_off = out.len();
         out.extend_from_slice(
-            format!("{f_n} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+            format!("{f_n} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
                 .as_bytes(),
         );
         new_offsets.push((f_n, 0, f_off));
@@ -206,14 +206,20 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Digitally signed");
+        let avail_w = (w - 12.0).max(20.0);
+        let cn_size =
+            (avail_w / (identity.subject_cn.chars().count().max(1) as f64 * 0.62)).clamp(5.0, 8.0);
+        let reason_size =
+            (avail_w / (reason_line.chars().count().max(1) as f64 * 0.55)).clamp(5.0, 6.5);
         let stream_txt = format!(
             "q\n\
+             0 0 {w:.2} {h:.2} re W n\n\
              0.95 0.97 1 rg 0 0 {w:.2} {h:.2} re f\n\
              0.12 0.35 0.65 RG 1.2 w 0.6 0.6 {:.2} {:.2} re S\n\
              0.10 0.25 0.50 rg\n\
-             BT /F1 8 Tf 6 {:.2} Td {} Tj ET\n\
+             BT /F1 {cn_size:.2} Tf 6 {:.2} Td {} Tj ET\n\
              0.20 0.20 0.20 rg\n\
-             BT /F1 6.5 Tf 6 {:.2} Td {} Tj ET\n\
+             BT /F1 {reason_size:.2} Tf 6 {:.2} Td {} Tj ET\n\
              BT /F1 6 Tf 6 {:.2} Td {} Tj ET\n\
              Q",
             w - 1.2,
@@ -666,9 +672,9 @@ mod tests {
             600.0,
             b"0.1 0.3 0.7 rg 40 500 320 40 re f",
         );
-        let p12 = generate_test_p12("Ana García", "secret123").unwrap();
+        let p12 = generate_test_p12("Ana Muñoz García", "secret123").unwrap();
         let id = load_pkcs12(&p12, "secret123").unwrap();
-        assert_eq!(id.subject_cn, "Ana García");
+        assert_eq!(id.subject_cn, "Ana Muñoz García");
 
         // 1. Sign with PAdES-B visible stamp
         let signed = sign_pdf(
@@ -699,6 +705,13 @@ mod tests {
         assert_eq!(s1.page_idx, Some(0));
         let wr = s1.widget_rect.expect("visible signature should have normalized widget_rect");
         assert!(wr[0] > 0.0 && wr[2] > wr[0] && wr[1] > 0.0 && wr[3] > wr[1]);
+
+        assert!(
+            signed
+                .windows(b"/Encoding /WinAnsiEncoding".len())
+                .any(|w| w == b"/Encoding /WinAnsiEncoding"),
+            "visible signature font must declare /Encoding /WinAnsiEncoding"
+        );
 
         // Ensure signed PDF still renders cleanly (with visible stamp!)
         let doc = Document::from_bytes(Arc::new(signed.clone())).unwrap();
