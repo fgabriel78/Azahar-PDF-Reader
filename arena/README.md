@@ -1,19 +1,19 @@
-# Integración de VeloPDF con PDF-Arena
+# Integración de Azahar PDF Reader con PDF-Arena
 
-Este directorio contiene la ficha (`velopdf.json`) lista para enviar un Pull Request a [`devruso-php-caca/pdf-arena`](https://github.com/devruso-php-caca/pdf-arena).
+Este directorio contiene la ficha (`azahar.json`) lista para enviar un Pull Request a [`devruso-php-caca/pdf-arena`](https://github.com/devruso-php-caca/pdf-arena).
 
 ## Protocolo del adaptador
 
-El binario `velopdf-arena` implementa exactamente el protocolo común definido en `medir/adaptadores/comun.h`:
+El binario `azahar-arena` implementa exactamente el protocolo común definido en `medir/adaptadores/comun.h`:
 
 ```text
-velopdf-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
+azahar-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 ```
 
 Emite una línea JSON por paso con `flush()` inmediato a `stdout`:
 
 ```json
-{"paso":"motor","nombre":"VeloPDF","version":"0.2.0"}
+{"paso":"motor","nombre":"Azahar PDF Reader","version":"0.2.0"}
 {"paso":"abrir","s":0.002140,"paginas":1}
 {"paso":"pagina","n":1,"s":0.008420,"pt":[612.000,792.000],"px":[773,1000]}
 ```
@@ -23,13 +23,13 @@ La escritura del archivo `PREFIJO_pN.ppm` (formato binario `P6`) queda fuera de 
 ## Compilación en la arena
 
 ```sh
-cargo build --release -p velopdf-arena
+cargo build --release -p azahar-arena
 ```
 
 En `medir/arena.py` puedes añadir el paso de compilación instalando desde tu etiqueta/commit fijado:
 
 ```sh
-cargo install --git https://github.com/<tu-usuario>/velopdf --tag v0.2.0 --bin velopdf-arena --locked
+cargo install --git https://github.com/fgabriel78/Azahar-PDF-Reader --tag v0.2.0 --bin azahar-arena --locked
 ```
 
 ## Probar localmente contra la suite de PDF-Arena
@@ -43,7 +43,7 @@ python3 hostil.py todos
 python3 corrientes.py
 ```
 
-Después ejecuta `velopdf-arena` sobre cualquiera de los PDFs generados en `./out/`.
+Después ejecuta `azahar-arena` sobre cualquiera de los PDFs generados en `./out/`.
 
 ## Checklist antes de abrir PR
 

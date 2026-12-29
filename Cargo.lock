@@ -507,6 +507,74 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "azahar-app"
+version = "0.3.0"
+dependencies = [
+ "azahar-engine",
+ "azahar-i18n",
+ "azahar-sign",
+ "eframe",
+ "rfd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "azahar-arena"
+version = "0.3.0"
+dependencies = [
+ "azahar-engine",
+]
+
+[[package]]
+name = "azahar-engine"
+version = "0.3.0"
+dependencies = [
+ "aes 0.8.4",
+ "flate2",
+ "hayro-jbig2",
+ "hayro-jpeg2000",
+ "jpeg-decoder",
+ "md-5",
+ "pdf-standard-fonts",
+ "rayon",
+ "sha2 0.10.9",
+ "skrifa",
+ "ttf-parser",
+]
+
+[[package]]
+name = "azahar-i18n"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "sys-locale",
+]
+
+[[package]]
+name = "azahar-sign"
+version = "0.3.0"
+dependencies = [
+ "azahar-engine",
+ "chrono",
+ "cms 0.2.3",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "digest 0.10.7",
+ "p12-keystore",
+ "p256",
+ "p384",
+ "pkcs8 0.10.2",
+ "rand 0.8.8",
+ "rsa",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "signature",
+ "spki 0.7.3",
+ "x509-cert 0.2.5",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4593,74 +4661,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "png",
  "vello_common",
-]
-
-[[package]]
-name = "velopdf-app"
-version = "0.3.0"
-dependencies = [
- "eframe",
- "rfd",
- "serde",
- "serde_json",
- "velopdf-engine",
- "velopdf-i18n",
- "velopdf-sign",
-]
-
-[[package]]
-name = "velopdf-arena"
-version = "0.3.0"
-dependencies = [
- "velopdf-engine",
-]
-
-[[package]]
-name = "velopdf-engine"
-version = "0.3.0"
-dependencies = [
- "aes 0.8.4",
- "flate2",
- "hayro-jbig2",
- "hayro-jpeg2000",
- "jpeg-decoder",
- "md-5",
- "pdf-standard-fonts",
- "rayon",
- "sha2 0.10.9",
- "skrifa",
- "ttf-parser",
-]
-
-[[package]]
-name = "velopdf-i18n"
-version = "0.3.0"
-dependencies = [
- "serde_json",
- "sys-locale",
-]
-
-[[package]]
-name = "velopdf-sign"
-version = "0.3.0"
-dependencies = [
- "chrono",
- "cms 0.2.3",
- "const-oid 0.9.6",
- "der 0.7.10",
- "digest 0.10.7",
- "p12-keystore",
- "p256",
- "p384",
- "pkcs8 0.10.2",
- "rand 0.8.8",
- "rsa",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "signature",
- "spki 0.7.3",
- "velopdf-engine",
- "x509-cert 0.2.5",
 ]
 
 [[package]]

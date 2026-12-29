@@ -1,0 +1,13 @@
+[package]
+name = "azahar-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PDF-Arena adapter binary implementing the common JSON + PPM protocol"
+
+[[bin]]
+name = "azahar-arena"
+path = "src/main.rs"
+
+[dependencies]
+azahar-engine = { path = "../azahar-engine" }

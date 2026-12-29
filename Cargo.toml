@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/velopdf-engine",
-    "crates/velopdf-arena",
-    "crates/velopdf-i18n",
-    "crates/velopdf-sign",
-    "crates/velopdf-app",
+    "crates/azahar-engine",
+    "crates/azahar-arena",
+    "crates/azahar-i18n",
+    "crates/azahar-sign",
+    "crates/azahar-app",
 ]
 
 [workspace.package]

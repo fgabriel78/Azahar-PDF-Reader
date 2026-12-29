@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Azahar PDF Reader (`velopdf-engine`, `velopdf-arena`, `velopdf-sign`, `velopdf-i18n`, `velopdf-app`) is licensed under the [MIT License](LICENSE).
+Azahar PDF Reader (`azahar-engine`, `azahar-arena`, `azahar-sign`, `azahar-i18n`, `azahar-app`) is licensed under the [MIT License](LICENSE).
 
 This project incorporates the following third-party Rust crates and bundled data assets from crates.io, whose respective licenses and copyright notices are acknowledged below:
 
@@ -28,4 +28,4 @@ This project incorporates the following third-party Rust crates and bundled data
 - `moxcms` (BSD-3-Clause OR Apache-2.0) — ICC color profile transforms.
 - `image` / `zune-jpeg` (MIT OR Apache-2.0) — `DCTDecode` JPEG image decoding.
 - `rayon` (MIT OR Apache-2.0) — Data-parallel rasterization and shading evaluation.
-- `egui` / `eframe` (MIT OR Apache-2.0) — Native desktop UI (`velopdf-app`).
+- `egui` / `eframe` (MIT OR Apache-2.0) — Native desktop UI (`azahar-app`).

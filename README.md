@@ -4,7 +4,7 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
 
 ## Features
 
-- **Custom PDF engine (`velopdf-engine`)**
+- **Custom PDF engine (`azahar-engine`)**
   - Written in pure, 100% memory-safe Rust (no `unsafe` code and no C/C++ dependencies like MuPDF or PDFium).
   - Checked arithmetic and defensive limits against malformed/hostile PDFs (cyclic `/Pages` trees, cyclic `/Prev` chains, decompression bombs, deep nesting).
   - Parser for classic `xref` tables, hybrid (`/XRefStm`), cross-reference streams (PDF 1.5+), and `ObjStm`.
@@ -15,11 +15,11 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Type 1–7 shadings (Function-based, Axial, Radial, Free-Form, Lattice, Coons, and Tensor-Product) and a bounded PostScript Type 4 compiler/VM.
   - Embedded TrueType/OpenType/CFF/Type 1/Type 3 fonts (`ttf-parser`), 14 standard fonts (`pdf-standard-fonts`, derived from PDFium), system font fallback, and annotation appearance painting (`/AP /N`, including visible signature stamps).
 
-- **PDF-Arena adapter (`velopdf-arena`)**
+- **PDF-Arena adapter (`azahar-arena`)**
   - Implements the exact `medir/adaptadores/comun.h` protocol (`motor`, `abrir`, `pagina`, `P6` PPM output outside the timer).
   - Ready-to-submit metadata in [`arena/azahar.json`](arena/azahar.json) and instructions in [`arena/README.md`](arena/README.md).
 
-- **Electronic signatures (`velopdf-sign`)**
+- **Electronic signatures (`azahar-sign`)**
   - Loads `.p12`/`.pfx` certificates (RSA and ECDSA P-256/P-384, including BER normalization and real-world CA/FNMT chains) plus a built-in test `.p12` generator.
   - Signs via **incremental update** (preserving original bytes and previous signatures):
     - **PAdES-B (`ETSI.CAdES.detached`)** with the `id-aa-signingCertificateV2` attribute.
@@ -27,11 +27,11 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
     - Optional visible signature stamp on the current page (`/AP /N`).
   - Full cryptographic verification of `/ByteRange`, `messageDigest`, and CMS signatures (RSA/ECDSA).
 
-- **Multi-language UI (`velopdf-i18n`)**
+- **Multi-language UI (`azahar-i18n`)**
   - Built-in Spanish (`es`) and English (`en`) with automatic system locale detection and live language switching.
   - Extensible by loading external JSON translation files (`Translator::from_file`).
 
-- **Lightweight desktop app (`velopdf-app`)**
+- **Lightweight desktop app (`azahar-app`)**
   - Native cross-platform UI built with `egui`/`eframe` (no WebView or Electron).
   - Official **Azahar PDF Reader** icon embedded in the executable (`.rsrc`), window chrome, and home screen.
   - Asynchronous render worker with LRU cache for smooth navigation.
@@ -44,10 +44,10 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
 cargo test --workspace
 
 # Build optimized release binaries
-cargo build --release -p velopdf-arena -p velopdf-app
+cargo build --release -p azahar-arena -p azahar-app
 
 # Run the PDF-Arena adapter
-./target/release/velopdf-arena document.pdf 1000 output 1
+./target/release/azahar-arena document.pdf 1000 output 1
 
 # Launch the desktop reader
 ./target/release/azahar-pdf-reader document.pdf
@@ -55,11 +55,11 @@ cargo build --release -p velopdf-arena -p velopdf-app
 
 ## Workspace layout
 
-- `crates/velopdf-engine` — Pure-Rust PDF rendering engine
-- `crates/velopdf-arena` — CLI adapter for PDF-Arena
-- `crates/velopdf-i18n` — Typed translations (`es`, `en` + external JSON files)
-- `crates/velopdf-sign` — PAdES-B / PKCS#7 electronic signing and verification
-- `crates/velopdf-app` — Lightweight desktop UI (`egui`/`eframe`)
+- `crates/azahar-engine` — Pure-Rust PDF rendering engine
+- `crates/azahar-arena` — CLI adapter for PDF-Arena
+- `crates/azahar-i18n` — Typed translations (`es`, `en` + external JSON files)
+- `crates/azahar-sign` — PAdES-B / PKCS#7 electronic signing and verification
+- `crates/azahar-app` — Lightweight desktop UI (`egui`/`eframe`)
 - `arena/` — Azahar metadata and PDF-Arena submission guide
 
 ## License and third-party notices

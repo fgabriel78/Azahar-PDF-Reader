@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Cross-platform (Windows/macOS/Linux) benchmark harness for VeloPDF against PDF-Arena corpora.
+"""Cross-platform (Windows/macOS/Linux) benchmark harness for Azahar PDF Reader against PDF-Arena corpora.
 
 Does NOT modify anything inside the pdf-arena repository; imports its scoring logic read-only
-and executes `velopdf-arena` using `subprocess.run` with timeouts.
+and executes `azahar-arena` using `subprocess.run` with timeouts.
 
 Usage:
   python arena/bench.py conforme [--limit N] [--filter SUBSTR]
@@ -25,9 +25,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARENA_ROOT = r"C:\Users\fgabr\Dev\pdf-arena"
-DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "velopdf-arena.exe")
+DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "azahar-arena.exe")
 if not os.path.exists(DEFAULT_BIN):
-    DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "velopdf-arena")
+    DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "azahar-arena")
 
 sys.path.insert(0, ARENA_ROOT)
 sys.path.insert(0, os.path.join(ARENA_ROOT, "medir"))
@@ -114,7 +114,7 @@ def cmd_conforme(args):
     by_cat = collections.defaultdict(lambda: [0, 0])
     failures = []
 
-    with tempfile.TemporaryDirectory(prefix="velopdf_conf_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="azahar_conf_") as tmp:
         for name, (cat, desc, objetivo, _fn) in items:
             pdf = os.path.join(corpus, f"{name}.pdf")
             if not os.path.exists(pdf):
@@ -189,7 +189,7 @@ def cmd_hostil(args):
     cierres = []
     cuelgues = []
 
-    with tempfile.TemporaryDirectory(prefix="velopdf_hostil_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="azahar_hostil_") as tmp:
         for name in cases:
             pdf = os.path.join(corpus, f"{name}.pdf")
             if not os.path.exists(pdf):
@@ -227,7 +227,7 @@ def cmd_corrientes(args):
     total_by_tipo = collections.Counter()
     failures = []
 
-    with tempfile.TemporaryDirectory(prefix="velopdf_corr_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="azahar_corr_") as tmp:
         for idx, entry in enumerate(paginas):
             tipos = entry.get("tipos", [])
             umbral = entry.get("umbral", 0.025)
@@ -290,7 +290,7 @@ def cmd_monstruos(args):
         "malla",
     ]
     print(f"{'MONSTRUO':14s} {'ESTADO':10s} {'ABRIR_S':>9s} {'PAG_S':>9s} {'PX':>12s} DETALLE")
-    with tempfile.TemporaryDirectory(prefix="velopdf_mon_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="azahar_mon_") as tmp:
         for name in names:
             pdf = os.path.join(out_dir, f"singularidad_{name}.pdf")
             if not os.path.exists(pdf):
@@ -484,7 +484,7 @@ def cmd_reales(args):
         pdf = os.path.join(pdf_dir, f"{name}.pdf")
         if not os.path.exists(pdf):
             return name, "error", 0.0, "missing_pdf", None, None, None
-        with tempfile.TemporaryDirectory(prefix="velopdf_real_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="azahar_real_") as tmp:
             prefix = os.path.join(tmp, "r")
             rc, out, err, dt, timed_out = run_adapter(args.bin, pdf, REALES_LADO, prefix, [1], args.timeout)
             err_msg = ""

@@ -16,7 +16,7 @@
       "de": "pdfium",
       "tipo": "piezas",
       "que": "fuentes PDF Standard-14 (Foxit/PDFium BSD-3-Clause vía pdf-standard-fonts) y tabla LUT CMYK 9x9x9x9 muestreada del perfil por defecto de PDFium",
-      "prueba": "https://github.com/fgabriel78/Azahar-PDF-Reader/blob/main/crates/velopdf-engine/src/cmyk_lut.rs"
+      "prueba": "https://github.com/fgabriel78/Azahar-PDF-Reader/blob/main/crates/azahar-engine/src/cmyk_lut.rs"
     }
   ]
 }
