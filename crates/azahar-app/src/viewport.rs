@@ -18,7 +18,10 @@ use crate::document_tab::{
 };
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::sidebar::SidebarTab;
-use crate::theme::{font_semibold, rich_regular, rich_semibold, AppPalette};
+use crate::theme::{
+    blend_opaque, font_regular, font_semibold, layout_single_line_ellipsis, rich_regular,
+    rich_semibold, AppPalette, ReadingMode,
+};
 
 const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_GAP_X: f32 = 12.0;
@@ -953,7 +956,16 @@ fn draw_page_card(
         ctx_resp = Some(resp);
     }
 
-    paint_form_fields(tab, ui, rect, page_idx, extra_rot);
+    let forms_interactive = tab.annotation_tool == AnnotationTool::None && !tab.hand_tool;
+    paint_form_fields(
+        tab,
+        ui,
+        palette,
+        rect,
+        page_idx,
+        extra_rot,
+        forms_interactive,
+    );
 
     // 5. Right-click context menu on page
     if let (Some(resp), Some(tr)) = (ctx_resp, tr) {
@@ -1005,29 +1017,177 @@ fn draw_page_card(
     }
 }
 
+struct FormVisualColors {
+    paper: Color32,
+    bg: Color32,
+    border: Color32,
+    border_hover: Color32,
+    border_focus: Color32,
+    fg: Color32,
+    mark: Color32,
+    sel_bg: Color32,
+    hover_bg: Color32,
+}
+
+fn rgb_f32_to_color32(rgb: [f32; 3]) -> Color32 {
+    Color32::from_rgb(
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn adapt_form_colors(
+    mode: ReadingMode,
+    palette: &AppPalette,
+    bg_rgb: Option<[f32; 3]>,
+    border_rgb: Option<[f32; 3]>,
+    text_rgb: Option<[f32; 3]>,
+) -> FormVisualColors {
+    let paper = mode.paper_color();
+    if mode == ReadingMode::Night {
+        let bg = Color32::from_rgb(40, 44, 52);
+        let border = Color32::from_rgb(92, 104, 118);
+        let fg = Color32::from_rgb(232, 237, 243);
+        let mark = palette.accent;
+        return FormVisualColors {
+            paper,
+            bg,
+            border,
+            border_hover: blend_opaque(border, palette.accent, 0.55),
+            border_focus: palette.accent,
+            fg,
+            mark,
+            sel_bg: blend_opaque(bg, palette.accent, 0.30),
+            hover_bg: blend_opaque(bg, palette.accent, 0.14),
+        };
+    }
+
+    let raw_bg = bg_rgb.map(rgb_f32_to_color32).unwrap_or(Color32::WHITE);
+    let bg = if mode == ReadingMode::Day {
+        raw_bg
+    } else {
+        // Tint field background gently to match EyeProtection / Parchment paper.
+        Color32::from_rgb(
+            ((raw_bg.r() as u16 * paper.r() as u16) / 255) as u8,
+            ((raw_bg.g() as u16 * paper.g() as u16) / 255) as u8,
+            ((raw_bg.b() as u16 * paper.b() as u16) / 255) as u8,
+        )
+    };
+    let border = border_rgb
+        .map(rgb_f32_to_color32)
+        .unwrap_or(Color32::from_rgb(156, 174, 188));
+    let fg = text_rgb
+        .map(rgb_f32_to_color32)
+        .unwrap_or(Color32::from_rgb(23, 46, 72));
+    // Prefer the widget's own saturated border color for checkmarks/radio dots (matches PDF style).
+    let mark = border_rgb
+        .filter(|[r, g, b]| {
+            let max = r.max(*g).max(*b);
+            let min = r.min(*g).min(*b);
+            max - min > 0.12
+        })
+        .map(rgb_f32_to_color32)
+        .unwrap_or(palette.accent);
+
+    FormVisualColors {
+        paper,
+        bg,
+        border,
+        border_hover: blend_opaque(border, palette.accent, 0.55),
+        border_focus: palette.accent,
+        fg,
+        mark,
+        sel_bg: blend_opaque(bg, palette.accent, 0.16),
+        hover_bg: blend_opaque(bg, palette.accent, 0.08),
+    }
+}
+
+fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, half_w: f32, open: bool, color: Color32) {
+    let hw = half_w.clamp(3.0, 6.0);
+    let hh = hw * 0.55;
+    let stroke = Stroke::new((hw * 0.34).clamp(1.25, 2.0), color);
+    let pts = if open {
+        [
+            pos2(center.x - hw, center.y + hh),
+            pos2(center.x, center.y - hh),
+            pos2(center.x + hw, center.y + hh),
+        ]
+    } else {
+        [
+            pos2(center.x - hw, center.y - hh),
+            pos2(center.x, center.y + hh),
+            pos2(center.x + hw, center.y - hh),
+        ]
+    };
+    painter.line_segment([pts[0], pts[1]], stroke);
+    painter.line_segment([pts[1], pts[2]], stroke);
+}
+
+fn paint_checkmark(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let p0 = pos2(rect.left() + w * 0.21, rect.top() + h * 0.53);
+    let p1 = pos2(rect.left() + w * 0.42, rect.top() + h * 0.74);
+    let p2 = pos2(rect.left() + w * 0.80, rect.top() + h * 0.27);
+    let stroke_w = (w.min(h) * 0.14).clamp(1.5, 3.2);
+    let stroke = Stroke::new(stroke_w, color);
+    painter.line_segment([p0, p1], stroke);
+    painter.line_segment([p1, p2], stroke);
+}
+
 fn paint_form_fields(
     tab: &mut DocTab,
     ui: &mut egui::Ui,
+    palette: &AppPalette,
     page_rect: Rect,
     page_idx: usize,
     extra_rot: i32,
+    interactive: bool,
 ) {
+    if tab.form_fields.is_empty() {
+        return;
+    }
+    let (page_w_pt, page_h_pt) = tab.page_size_pt(page_idx);
+    let px_per_pt = (page_rect.height() / (page_h_pt as f32).max(1.0))
+        .min(page_rect.width() / (page_w_pt as f32).max(1.0))
+        .max(0.25);
+    let reading_mode = tab.reading_mode;
     let field_count = tab.form_fields.len();
+
     for field_idx in 0..field_count {
         let kind = tab.form_fields[field_idx].kind.clone();
-        let name = tab.form_fields[field_idx].name.clone();
+        let label = tab.form_fields[field_idx].display_label().to_string();
         let field_ref = tab.form_fields[field_idx].object_ref;
+        let field_font_size_pt = tab.form_fields[field_idx].font_size_pt;
+        let field_text_color = tab.form_fields[field_idx].text_color;
+        let field_alignment = tab.form_fields[field_idx].alignment;
         let widgets = tab.form_fields[field_idx].widgets.clone();
+
         for (widget_idx, widget) in widgets.iter().enumerate() {
             if widget.page_idx != page_idx {
                 continue;
             }
-            let rect = norm_rect_to_screen(page_rect, widget.rect, extra_rot).shrink(1.0);
+            let rect = norm_rect_to_screen(page_rect, widget.rect, extra_rot);
             if rect.width() < 5.0 || rect.height() < 5.0 {
                 continue;
             }
 
+            let colors = adapt_form_colors(
+                reading_mode,
+                palette,
+                widget.bg_color,
+                widget.border_color,
+                field_text_color,
+            );
+            let border_w = if widget.border_width_pt > 0.0 {
+                (widget.border_width_pt * px_per_pt).clamp(0.85, 2.2)
+            } else {
+                1.0
+            };
+            let is_listbox = tab.form_fields[field_idx].widget_is_listbox(widget);
             let mut value = tab.form_fields[field_idx].value.clone();
+
             let changed = match (&kind, &mut value) {
                 (
                     FormFieldKind::Text {
@@ -1037,122 +1197,825 @@ fn paint_form_fields(
                     },
                     FormFieldValue::Text(text),
                 ) => {
-                    let response = if *multiline {
-                        ui.put(
-                            rect,
-                            egui::TextEdit::multiline(text)
-                                .desired_width(rect.width())
-                                .desired_rows((rect.height() / 16.0).floor().max(2.0) as usize)
-                                .password(*password),
-                        )
+                    let base_pt = field_font_size_pt.unwrap_or_else(|| {
+                        if *multiline {
+                            10.0
+                        } else {
+                            (widget.size_pt[1] * 0.45).clamp(8.5, 13.0)
+                        }
+                    });
+                    let font_px = if *multiline {
+                        (base_pt * px_per_pt).clamp(8.0, 28.0)
                     } else {
-                        ui.put(
-                            rect,
-                            egui::TextEdit::singleline(text)
-                                .desired_width(rect.width())
-                                .password(*password),
-                        )
+                        (base_pt * px_per_pt).clamp(8.0, (rect.height() * 0.72).max(8.0))
                     };
-                    if let Some(max_len) = max_len {
-                        let truncated = text.chars().take(*max_len).collect::<String>();
-                        if truncated != *text {
-                            *text = truncated;
+                    let edit_id = ui
+                        .scope_id()
+                        .with(("form_text", tab.id, field_ref, widget_idx));
+                    let has_focus = interactive && ui.memory(|m| m.has_focus(edit_id));
+                    let hovered = interactive && ui.rect_contains_pointer(rect);
+                    let border_stroke = if has_focus {
+                        Stroke::new(1.5_f32.max(border_w), colors.border_focus)
+                    } else if hovered {
+                        Stroke::new(border_w, colors.border_hover)
+                    } else {
+                        Stroke::new(border_w, colors.border)
+                    };
+
+                    // Opaque backing covers the stale static PDF `/AP` text completely.
+                    ui.painter()
+                        .rect_filled(rect.expand(0.5), CornerRadius::same(1), colors.bg);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(1),
+                        border_stroke,
+                        StrokeKind::Inside,
+                    );
+
+                    if !interactive {
+                        let pad_x = (4.0 * px_per_pt).clamp(3.0, 9.0);
+                        let display = if *password {
+                            "•".repeat(text.chars().count())
+                        } else {
+                            text.clone()
+                        };
+                        let clip = rect.shrink(1.5).intersect(ui.clip_rect());
+                        let painter = ui.painter().with_clip_rect(clip);
+                        if *multiline {
+                            let pad_y = (3.0 * px_per_pt).clamp(2.0, 6.0);
+                            painter.text(
+                                pos2(rect.left() + pad_x, rect.top() + pad_y),
+                                Align2::LEFT_TOP,
+                                display,
+                                font_regular(font_px),
+                                colors.fg,
+                            );
+                        } else {
+                            let galley = layout_single_line_ellipsis(
+                                ui,
+                                display,
+                                font_regular(font_px),
+                                colors.fg,
+                                (rect.width() - pad_x * 2.0).max(8.0),
+                            );
+                            let tx = match field_alignment {
+                                1 => rect.center().x - galley.size().x * 0.5,
+                                2 => rect.right() - pad_x - galley.size().x,
+                                _ => rect.left() + pad_x,
+                            };
+                            let ty = rect.center().y - galley.size().y * 0.5;
+                            painter.galley(pos2(tx, ty), galley, colors.fg);
+                        }
+                        false
+                    } else {
+                        let bg_resp = ui.interact(
+                            rect,
+                            ui.scope_id()
+                                .with(("form_text_bg", tab.id, field_ref, widget_idx)),
+                            Sense::click(),
+                        );
+                        if bg_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Text);
+                        }
+                        if bg_resp.clicked() {
+                            ui.memory_mut(|m| m.request_focus(edit_id));
+                        }
+
+                        let h_align = match field_alignment {
+                            1 => egui::Align::Center,
+                            2 => egui::Align::Max,
+                            _ => egui::Align::Min,
+                        };
+                        let pad_x = (4.0 * px_per_pt).clamp(3.0, 9.0);
+                        let mut changed = false;
+
+                        if *multiline {
+                            let pad_y = (3.0 * px_per_pt).clamp(2.0, 6.0);
+                            let inner = Rect::from_min_max(
+                                pos2(rect.left() + pad_x, rect.top() + pad_y),
+                                pos2(
+                                    (rect.right() - pad_x).max(rect.left() + pad_x + 4.0),
+                                    (rect.bottom() - pad_y).max(rect.top() + pad_y + 4.0),
+                                ),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("form_ml_scroll", tab.id, field_ref, widget_idx))
+                                    .max_height(inner.height())
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let mut te = egui::TextEdit::multiline(text)
+                                            .id(edit_id)
+                                            .frame(egui::Frame::NONE)
+                                            .font(font_regular(font_px))
+                                            .text_color(colors.fg)
+                                            .align(Align2([h_align, egui::Align::Min]))
+                                            .desired_width(inner.width())
+                                            .desired_rows(
+                                                ((inner.height() / (font_px * 1.25)).floor() as usize)
+                                                    .max(2),
+                                            )
+                                            .password(*password);
+                                        if let Some(limit) = *max_len {
+                                            te = te.char_limit(limit);
+                                        }
+                                        let resp = ui.add(te);
+                                        if resp.changed() {
+                                            changed = true;
+                                        }
+                                    });
+                            });
+                        } else {
+                            let line_h = (font_px * 1.38).min((rect.height() - 2.0).max(10.0));
+                            let text_rect = Rect::from_min_max(
+                                pos2(rect.left() + pad_x, rect.center().y - line_h * 0.5),
+                                pos2(
+                                    (rect.right() - pad_x).max(rect.left() + pad_x + 4.0),
+                                    rect.center().y + line_h * 0.5,
+                                ),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                                ui.set_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+                                ui.spacing_mut().interact_size.y = text_rect.height();
+                                let mut te = egui::TextEdit::singleline(text)
+                                    .id(edit_id)
+                                    .frame(egui::Frame::NONE)
+                                    .font(font_regular(font_px))
+                                    .text_color(colors.fg)
+                                    .align(Align2([h_align, egui::Align::Center]))
+                                    .desired_width(text_rect.width())
+                                    .password(*password);
+                                if let Some(limit) = *max_len {
+                                    te = te.char_limit(limit);
+                                }
+                                let resp = ui.add(te);
+                                if resp.changed() {
+                                    changed = true;
+                                }
+                            });
+                        }
+
+                        if let Some(limit) = max_len {
+                            if text.chars().count() > *limit {
+                                *text = text.chars().take(*limit).collect();
+                                changed = true;
+                            }
+                        }
+                        changed
+                    }
+                }
+                (FormFieldKind::CheckBox, FormFieldValue::CheckBox(checked)) => {
+                    let cb_id = ui
+                        .scope_id()
+                        .with(("form_cb", tab.id, field_ref, widget_idx));
+                    let resp = if interactive {
+                        Some(ui.interact(rect, cb_id, Sense::click()))
+                    } else {
+                        None
+                    };
+                    let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                    let focused = resp.as_ref().is_some_and(|r| r.has_focus());
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let mut toggled = resp.as_ref().is_some_and(|r| r.clicked());
+                    if focused
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                        })
+                    {
+                        toggled = true;
+                    }
+                    if toggled {
+                        *checked = !*checked;
+                    }
+
+                    // Erase the static PDF checkbox & checkmark behind this widget.
+                    ui.painter()
+                        .rect_filled(rect.expand(0.75), CornerRadius::same(2), colors.paper);
+                    let box_fill = if hovered { colors.hover_bg } else { colors.bg };
+                    let box_stroke = if focused {
+                        Stroke::new(1.6_f32.max(border_w), colors.border_focus)
+                    } else if hovered {
+                        Stroke::new(border_w.max(1.2), colors.border_hover)
+                    } else {
+                        Stroke::new(border_w.max(1.0), colors.border)
+                    };
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(2), box_fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(2),
+                        box_stroke,
+                        StrokeKind::Inside,
+                    );
+                    if *checked {
+                        paint_checkmark(ui.painter(), rect, colors.mark);
+                    }
+                    if let Some(r) = resp {
+                        r.on_hover_text(&label);
+                    }
+                    toggled
+                }
+                (
+                    FormFieldKind::Radio { no_toggle_to_off },
+                    FormFieldValue::Radio(selected),
+                ) => {
+                    let rb_id = ui
+                        .scope_id()
+                        .with(("form_rb", tab.id, field_ref, widget_idx));
+                    let resp = if interactive {
+                        Some(ui.interact(rect, rb_id, Sense::click()))
+                    } else {
+                        None
+                    };
+                    let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                    let focused = resp.as_ref().is_some_and(|r| r.has_focus());
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let mut activated = resp.as_ref().is_some_and(|r| r.clicked());
+                    if focused
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                        })
+                    {
+                        activated = true;
+                    }
+                    let was_selected = selected.as_deref() == Some(&widget.export_value);
+                    let mut changed = false;
+                    if activated {
+                        if was_selected && !*no_toggle_to_off {
+                            *selected = None;
+                            changed = true;
+                        } else if !was_selected {
+                            *selected = Some(widget.export_value.clone());
+                            changed = true;
                         }
                     }
-                    response.on_hover_text(&name).changed()
-                }
-                (FormFieldKind::CheckBox, FormFieldValue::CheckBox(checked)) => ui
-                    .put(rect, egui::Checkbox::new(checked, ""))
-                    .on_hover_text(&name)
-                    .changed(),
-                (FormFieldKind::Radio, FormFieldValue::Radio(selected)) => {
                     let is_selected = selected.as_deref() == Some(&widget.export_value);
-                    let response = ui.put(rect, egui::RadioButton::new(is_selected, ""));
-                    let clicked = response.on_hover_text(&name).clicked();
-                    if clicked {
-                        *selected = Some(widget.export_value.clone());
+
+                    // Erase the static PDF radio circle/dot behind this widget.
+                    ui.painter()
+                        .rect_filled(rect.expand(0.75), CornerRadius::same(2), colors.paper);
+                    let center = rect.center();
+                    let radius = (rect.width().min(rect.height()) * 0.44).max(3.5);
+                    let fill = if hovered { colors.hover_bg } else { colors.bg };
+                    let stroke = if focused {
+                        Stroke::new(1.6_f32.max(border_w), colors.border_focus)
+                    } else if hovered {
+                        Stroke::new(border_w.max(1.2), colors.border_hover)
+                    } else {
+                        Stroke::new(border_w.max(1.0), colors.border)
+                    };
+                    ui.painter().circle_filled(center, radius, fill);
+                    ui.painter().circle_stroke(center, radius, stroke);
+                    if is_selected {
+                        ui.painter()
+                            .circle_filled(center, (radius * 0.48).max(2.0), colors.mark);
                     }
-                    clicked
+                    if let Some(r) = resp {
+                        r.on_hover_text(&label);
+                    }
+                    changed
                 }
                 (
                     FormFieldKind::Choice {
                         options,
-                        combo,
+                        editable,
                         multi_select,
+                        ..
                     },
                     FormFieldValue::Choice(selected),
                 ) => {
-                    let selected_text = selected
-                        .iter()
-                        .map(|value| {
-                            options
-                                .iter()
-                                .find(|option| &option.value == value)
-                                .map(|option| option.label.as_str())
-                                .unwrap_or(value)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if *combo && options.is_empty() {
-                        if selected.is_empty() {
-                            selected.push(String::new());
-                        }
-                        ui.put(
-                            rect,
-                            egui::TextEdit::singleline(&mut selected[0])
-                                .desired_width(rect.width()),
-                        )
-                        .on_hover_text(&name)
-                        .changed()
+                    let base_pt = field_font_size_pt.unwrap_or(10.5);
+                    let font_px = if is_listbox {
+                        (base_pt * px_per_pt).clamp(8.5, 22.0)
                     } else {
+                        (base_pt * px_per_pt).clamp(8.5, (rect.height() * 0.68).max(8.5))
+                    };
+
+                    if is_listbox && !options.is_empty() {
+                        // Scrollable multi-row ListBox covering the entire widget rect.
+                        let hovered = interactive && ui.rect_contains_pointer(rect);
+                        let border_stroke = if hovered {
+                            Stroke::new(border_w, colors.border_hover)
+                        } else {
+                            Stroke::new(border_w, colors.border)
+                        };
+                        ui.painter()
+                            .rect_filled(rect.expand(0.5), CornerRadius::same(1), colors.bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(1),
+                            border_stroke,
+                            StrokeKind::Inside,
+                        );
+
+                        let inner = rect.shrink(1.5);
+                        let row_h = (font_px * 1.62).clamp(18.0, 36.0);
+                        let pad_x = (6.0 * px_per_pt).clamp(4.0, 10.0);
                         let mut changed = false;
-                        let response =
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                                ui.set_min_size(rect.size());
-                                egui::ComboBox::from_id_salt((
-                                    "form_choice",
-                                    tab.id,
-                                    field_ref,
-                                    widget_idx,
-                                ))
-                                .width(rect.width())
-                                .selected_text(if selected_text.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    selected_text
-                                })
-                                .show_ui(ui, |ui| {
-                                    for option in options {
+
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                            egui::ScrollArea::vertical()
+                                .id_salt(("form_list_scroll", tab.id, field_ref, widget_idx))
+                                .max_height(inner.height())
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let avail_w = ui.available_width().max(inner.width());
+                                    for (opt_i, opt) in options.iter().enumerate() {
+                                        let is_sel = selected.contains(&opt.value);
+                                        let sense = if interactive {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        };
+                                        let (row_rect, row_resp) =
+                                            ui.allocate_exact_size(vec2(avail_w, row_h), sense);
+                                        let row_hov = interactive && row_resp.hovered();
+                                        if row_hov {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if is_sel {
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                CornerRadius::ZERO,
+                                                colors.sel_bg,
+                                            );
+                                            let bar = Rect::from_min_max(
+                                                row_rect.left_top(),
+                                                pos2(row_rect.left() + 3.0, row_rect.bottom()),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar,
+                                                CornerRadius::ZERO,
+                                                palette.accent,
+                                            );
+                                        } else if row_hov {
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                CornerRadius::ZERO,
+                                                colors.hover_bg,
+                                            );
+                                        }
+
+                                        let mut text_left = row_rect.left() + pad_x;
                                         if *multi_select {
-                                            let mut checked = selected.contains(&option.value);
-                                            if ui.checkbox(&mut checked, &option.label).changed() {
-                                                if checked {
-                                                    selected.push(option.value.clone());
+                                            let cb_sz = (font_px * 0.95).clamp(10.0, 15.0);
+                                            let cb_rect = Rect::from_center_size(
+                                                pos2(text_left + cb_sz * 0.5, row_rect.center().y),
+                                                vec2(cb_sz, cb_sz),
+                                            );
+                                            ui.painter().rect_filled(
+                                                cb_rect,
+                                                CornerRadius::same(2),
+                                                colors.bg,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                cb_rect,
+                                                CornerRadius::same(2),
+                                                Stroke::new(
+                                                    1.0,
+                                                    if is_sel {
+                                                        palette.accent
+                                                    } else {
+                                                        colors.border
+                                                    },
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                            if is_sel {
+                                                paint_checkmark(
+                                                    ui.painter(),
+                                                    cb_rect,
+                                                    palette.accent,
+                                                );
+                                            }
+                                            text_left += cb_sz + 6.0;
+                                        }
+
+                                        let text_font = if is_sel {
+                                            font_semibold(font_px)
+                                        } else {
+                                            font_regular(font_px)
+                                        };
+                                        let text_col = if is_sel {
+                                            palette.accent
+                                        } else {
+                                            colors.fg
+                                        };
+                                        let galley = layout_single_line_ellipsis(
+                                            ui,
+                                            &opt.label,
+                                            text_font,
+                                            text_col,
+                                            (row_rect.right() - text_left - pad_x).max(8.0),
+                                        );
+                                        let ty = row_rect.center().y - galley.size().y * 0.5;
+                                        ui.painter().galley(
+                                            pos2(text_left, ty),
+                                            galley,
+                                            text_col,
+                                        );
+
+                                        if interactive && row_resp.clicked() {
+                                            if *multi_select {
+                                                if is_sel {
+                                                    selected.retain(|v| v != &opt.value);
                                                 } else {
-                                                    selected.retain(|value| value != &option.value);
+                                                    selected.push(opt.value.clone());
                                                 }
                                                 changed = true;
-                                            }
-                                        } else {
-                                            let current =
-                                                selected.first().cloned().unwrap_or_default();
-                                            let mut next = current;
-                                            if ui
-                                                .selectable_value(
-                                                    &mut next,
-                                                    option.value.clone(),
-                                                    &option.label,
-                                                )
-                                                .clicked()
+                                            } else if selected.first() != Some(&opt.value)
+                                                || selected.len() != 1
                                             {
-                                                *selected = vec![next];
+                                                *selected = vec![opt.value.clone()];
                                                 changed = true;
                                             }
                                         }
+                                        let _ = opt_i;
                                     }
                                 });
+                        });
+                        changed
+                    } else if *editable && options.is_empty() {
+                        // Editable choice with no preset options behaves like a single-line text box.
+                        if selected.is_empty() {
+                            selected.push(String::new());
+                        }
+                        let edit_id = ui
+                            .scope_id()
+                            .with(("form_choice_edit", tab.id, field_ref, widget_idx));
+                        let has_focus = interactive && ui.memory(|m| m.has_focus(edit_id));
+                        let hovered = interactive && ui.rect_contains_pointer(rect);
+                        let border_stroke = if has_focus {
+                            Stroke::new(1.5_f32.max(border_w), colors.border_focus)
+                        } else if hovered {
+                            Stroke::new(border_w, colors.border_hover)
+                        } else {
+                            Stroke::new(border_w, colors.border)
+                        };
+                        ui.painter()
+                            .rect_filled(rect.expand(0.5), CornerRadius::same(1), colors.bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(1),
+                            border_stroke,
+                            StrokeKind::Inside,
+                        );
+                        if !interactive {
+                            false
+                        } else {
+                            let pad_x = (4.0 * px_per_pt).clamp(3.0, 9.0);
+                            let line_h = (font_px * 1.38).min((rect.height() - 2.0).max(10.0));
+                            let text_rect = Rect::from_min_max(
+                                pos2(rect.left() + pad_x, rect.center().y - line_h * 0.5),
+                                pos2(
+                                    (rect.right() - pad_x).max(rect.left() + pad_x + 4.0),
+                                    rect.center().y + line_h * 0.5,
+                                ),
+                            );
+                            let mut changed = false;
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                                ui.set_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+                                ui.spacing_mut().interact_size.y = text_rect.height();
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut selected[0])
+                                        .id(edit_id)
+                                        .frame(egui::Frame::NONE)
+                                        .font(font_regular(font_px))
+                                        .text_color(colors.fg)
+                                        .desired_width(text_rect.width()),
+                                );
+                                changed = resp.changed();
                             });
-                        response.response.on_hover_text(&name);
+                            changed
+                        }
+                    } else {
+                        // Crisp full-rect ComboBox dropdown covering the entire PDF widget rect.
+                        let btn_id = ui
+                            .scope_id()
+                            .with(("form_combo", tab.id, field_ref, widget_idx));
+                        let arrow_w = (rect.height() * 0.85).clamp(18.0, 28.0);
+                        let trigger_rect = if *editable {
+                            Rect::from_min_max(
+                                pos2((rect.right() - arrow_w).max(rect.left()), rect.top()),
+                                rect.right_bottom(),
+                            )
+                        } else {
+                            rect
+                        };
+                        let btn_resp = if interactive {
+                            Some(ui.interact(trigger_rect, btn_id, Sense::click()))
+                        } else {
+                            None
+                        };
+                        let popup_id = btn_resp
+                            .as_ref()
+                            .map(egui::Popup::default_response_id);
+                        let is_open = popup_id
+                            .is_some_and(|pid| egui::Popup::is_id_open(ui.ctx(), pid));
+                        let hovered = btn_resp.as_ref().is_some_and(|r| r.hovered());
+                        let focused = btn_resp.as_ref().is_some_and(|r| r.has_focus());
+                        if hovered {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+
+                        let mut changed = false;
+                        // Keyboard support on focused combo box.
+                        if let (Some(pid), true) = (popup_id, focused && !*editable) {
+                            let (open_key, next_key, prev_key) = ui.input(|i| {
+                                (
+                                    i.key_pressed(egui::Key::Space)
+                                        || i.key_pressed(egui::Key::Enter),
+                                    i.key_pressed(egui::Key::ArrowDown),
+                                    i.key_pressed(egui::Key::ArrowUp),
+                                )
+                            });
+                            if open_key {
+                                egui::Popup::toggle_id(ui.ctx(), pid);
+                            } else if !*multi_select && !options.is_empty() && (next_key || prev_key) {
+                                let cur_idx = selected
+                                    .first()
+                                    .and_then(|v| options.iter().position(|o| &o.value == v));
+                                let new_idx = match (cur_idx, next_key) {
+                                    (Some(i), true) => (i + 1).min(options.len() - 1),
+                                    (Some(i), false) => i.saturating_sub(1),
+                                    (None, _) => 0,
+                                };
+                                let next_val = options[new_idx].value.clone();
+                                if selected.first() != Some(&next_val) {
+                                    *selected = vec![next_val];
+                                    changed = true;
+                                }
+                            }
+                        }
+
+                        let border_stroke = if is_open || focused {
+                            Stroke::new(1.5_f32.max(border_w), colors.border_focus)
+                        } else if hovered {
+                            Stroke::new(border_w, colors.border_hover)
+                        } else {
+                            Stroke::new(border_w, colors.border)
+                        };
+
+                        // Opaque backing covers the stale static PDF `/AP` text completely.
+                        ui.painter()
+                            .rect_filled(rect.expand(0.5), CornerRadius::same(1), colors.bg);
+                        if hovered && !is_open && !*editable {
+                            ui.painter().rect_filled(
+                                rect.shrink(1.0),
+                                CornerRadius::same(1),
+                                colors.hover_bg,
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(1),
+                            border_stroke,
+                            StrokeKind::Inside,
+                        );
+
+                        let pad_x = (5.0 * px_per_pt).clamp(4.0, 10.0);
+                        let text_max_x = (rect.right() - arrow_w).max(rect.left() + pad_x + 4.0);
+
+                        if *editable && interactive {
+                            if selected.is_empty() {
+                                selected.push(String::new());
+                            }
+                            let edit_id = ui
+                                .scope_id()
+                                .with(("form_combo_edit", tab.id, field_ref, widget_idx));
+                            let line_h = (font_px * 1.38).min((rect.height() - 2.0).max(10.0));
+                            let text_rect = Rect::from_min_max(
+                                pos2(rect.left() + pad_x, rect.center().y - line_h * 0.5),
+                                pos2(text_max_x, rect.center().y + line_h * 0.5),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                                ui.set_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+                                ui.spacing_mut().interact_size.y = text_rect.height();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut selected[0])
+                                            .id(edit_id)
+                                            .frame(egui::Frame::NONE)
+                                            .font(font_regular(font_px))
+                                            .text_color(colors.fg)
+                                            .desired_width(text_rect.width()),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        } else {
+                            let selected_text = selected
+                                .iter()
+                                .map(|val| {
+                                    options
+                                        .iter()
+                                        .find(|opt| &opt.value == val)
+                                        .map(|opt| opt.label.as_str())
+                                        .unwrap_or(val.as_str())
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if !selected_text.is_empty() {
+                                let galley = layout_single_line_ellipsis(
+                                    ui,
+                                    selected_text,
+                                    font_regular(font_px),
+                                    colors.fg,
+                                    (text_max_x - (rect.left() + pad_x)).max(8.0),
+                                );
+                                let tx = match field_alignment {
+                                    1 => {
+                                        (rect.left() + pad_x + text_max_x) * 0.5
+                                            - galley.size().x * 0.5
+                                    }
+                                    2 => text_max_x - galley.size().x - 2.0,
+                                    _ => rect.left() + pad_x,
+                                };
+                                let ty = rect.center().y - galley.size().y * 0.5;
+                                let clip = Rect::from_min_max(
+                                    pos2(rect.left() + 1.0, rect.top() + 1.0),
+                                    pos2(text_max_x, rect.bottom() - 1.0),
+                                )
+                                .intersect(ui.clip_rect());
+                                ui.painter()
+                                    .with_clip_rect(clip)
+                                    .galley(pos2(tx, ty), galley, colors.fg);
+                            }
+                        }
+
+                        // Subtle divider + crisp vector chevron in the right slot.
+                        let arrow_center = pos2(rect.right() - arrow_w * 0.5, rect.center().y);
+                        let chevron_col = if is_open || hovered {
+                            palette.accent
+                        } else {
+                            blend_opaque(colors.bg, colors.fg, 0.65)
+                        };
+                        paint_chevron(
+                            ui.painter(),
+                            arrow_center,
+                            (arrow_w * 0.19).clamp(3.2, 5.2),
+                            is_open,
+                            chevron_col,
+                        );
+
+                        if let Some(btn_resp) = btn_resp {
+                            let popup_frame = egui::Frame::default()
+                                .fill(colors.bg)
+                                .stroke(Stroke::new(1.0, colors.border))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(0, 3))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 4],
+                                    blur: 12,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(38),
+                                });
+                            let popup_w = rect.width().max(120.0);
+                            let popup_font_px = font_px.clamp(11.5, 16.0);
+                            let item_h = (popup_font_px * 1.95).clamp(24.0, 34.0);
+                            egui::Popup::from_toggle_button_response(&btn_resp)
+                                .anchor(egui::PopupAnchor::ParentRect(rect))
+                                .close_behavior(if *multi_select {
+                                    egui::PopupCloseBehavior::CloseOnClickOutside
+                                } else {
+                                    egui::PopupCloseBehavior::CloseOnClick
+                                })
+                                .frame(popup_frame)
+                                .width(popup_w)
+                                .gap(2.0)
+                                .show(|ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("form_combo_pop", tab.id, field_ref, widget_idx))
+                                        .max_height(240.0)
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            let w = ui.available_width().max(popup_w);
+                                            for opt in options {
+                                                let is_sel = selected.contains(&opt.value);
+                                                let (opt_rect, opt_resp) = ui.allocate_exact_size(
+                                                    vec2(w, item_h),
+                                                    Sense::click(),
+                                                );
+                                                if opt_resp.hovered() {
+                                                    ui.ctx()
+                                                        .set_cursor_icon(CursorIcon::PointingHand);
+                                                    ui.painter().rect_filled(
+                                                        opt_rect,
+                                                        CornerRadius::ZERO,
+                                                        colors.hover_bg,
+                                                    );
+                                                } else if is_sel {
+                                                    ui.painter().rect_filled(
+                                                        opt_rect,
+                                                        CornerRadius::ZERO,
+                                                        colors.sel_bg,
+                                                    );
+                                                }
+
+                                                let mut tx = opt_rect.left() + 10.0;
+                                                if *multi_select {
+                                                    let cb_rect = Rect::from_center_size(
+                                                        pos2(tx + 6.5, opt_rect.center().y),
+                                                        vec2(13.0, 13.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        cb_rect,
+                                                        CornerRadius::same(2),
+                                                        colors.bg,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        cb_rect,
+                                                        CornerRadius::same(2),
+                                                        Stroke::new(
+                                                            1.0,
+                                                            if is_sel {
+                                                                palette.accent
+                                                            } else {
+                                                                colors.border
+                                                            },
+                                                        ),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                    if is_sel {
+                                                        paint_checkmark(
+                                                            ui.painter(),
+                                                            cb_rect,
+                                                            palette.accent,
+                                                        );
+                                                    }
+                                                    tx += 20.0;
+                                                }
+
+                                                let text_col = if is_sel {
+                                                    palette.accent
+                                                } else {
+                                                    colors.fg
+                                                };
+                                                let font = if is_sel {
+                                                    font_semibold(popup_font_px)
+                                                } else {
+                                                    font_regular(popup_font_px)
+                                                };
+                                                let right_pad = if !*multi_select && is_sel {
+                                                    26.0
+                                                } else {
+                                                    10.0
+                                                };
+                                                let galley = layout_single_line_ellipsis(
+                                                    ui,
+                                                    &opt.label,
+                                                    font,
+                                                    text_col,
+                                                    (opt_rect.right() - tx - right_pad).max(16.0),
+                                                );
+                                                ui.painter().galley(
+                                                    pos2(tx, opt_rect.center().y - galley.size().y * 0.5),
+                                                    galley,
+                                                    text_col,
+                                                );
+                                                if !*multi_select && is_sel {
+                                                    let chk_rect = Rect::from_center_size(
+                                                        pos2(opt_rect.right() - 14.0, opt_rect.center().y),
+                                                        vec2(13.0, 13.0),
+                                                    );
+                                                    paint_checkmark(
+                                                        ui.painter(),
+                                                        chk_rect,
+                                                        palette.accent,
+                                                    );
+                                                }
+
+                                                if opt_resp.clicked() {
+                                                    if *multi_select {
+                                                        if is_sel {
+                                                            selected.retain(|v| v != &opt.value);
+                                                        } else {
+                                                            selected.push(opt.value.clone());
+                                                        }
+                                                        changed = true;
+                                                    } else if selected.first() != Some(&opt.value)
+                                                        || selected.len() != 1
+                                                    {
+                                                        *selected = vec![opt.value.clone()];
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                            if !is_open && !*editable {
+                                btn_resp.on_hover_text(&label);
+                            }
+                        }
                         changed
                     }
                 }

@@ -287,13 +287,43 @@ impl AzaharPdfApp {
             if tab.page_count == 0 {
                 return;
             }
-            (
-                Arc::clone(&tab.doc),
-                tab.raw_bytes.clone(),
-                tab.title.clone(),
-                tab.current_page,
-                tab.extra_rot,
-            )
+            if tab.has_form_changes() {
+                if let Ok(filled_bytes) = fill_form_fields(&tab.raw_bytes, &tab.form_fields) {
+                    if let Ok(filled_doc) = Document::from_bytes(Arc::new(filled_bytes.clone())) {
+                        (
+                            Arc::new(filled_doc),
+                            filled_bytes,
+                            tab.title.clone(),
+                            tab.current_page,
+                            tab.extra_rot,
+                        )
+                    } else {
+                        (
+                            Arc::clone(&tab.doc),
+                            tab.raw_bytes.clone(),
+                            tab.title.clone(),
+                            tab.current_page,
+                            tab.extra_rot,
+                        )
+                    }
+                } else {
+                    (
+                        Arc::clone(&tab.doc),
+                        tab.raw_bytes.clone(),
+                        tab.title.clone(),
+                        tab.current_page,
+                        tab.extra_rot,
+                    )
+                }
+            } else {
+                (
+                    Arc::clone(&tab.doc),
+                    tab.raw_bytes.clone(),
+                    tab.title.clone(),
+                    tab.current_page,
+                    tab.extra_rot,
+                )
+            }
         };
         self.print_in_progress = true;
         let msg = self.tr.t(TextKey::PrintStarted).to_string();
@@ -534,6 +564,10 @@ impl AzaharPdfApp {
     pub fn save_copy_active_tab(&mut self) {
         let Some(idx) = self.active_tab else { return };
         let Some(tab) = self.tabs.get(idx) else { return };
+        if tab.has_form_changes() {
+            self.save_filled_form_copy_active_tab();
+            return;
+        }
         let default_name = tab
             .path
             .as_ref()
@@ -977,7 +1011,11 @@ impl AzaharPdfApp {
                     tab.search_prev();
                 }
                 if esc {
-                    if tab.search_open {
+                    if wants_kb {
+                        if let Some(fid) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(fid));
+                        }
+                    } else if tab.search_open {
                         tab.close_search();
                     } else if tab.selection.is_some() {
                         tab.selection = None;
