@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static NEXT_FONT_ID: AtomicU64 = AtomicU64::new(1);
 
+use crate::document::Document;
 use crate::limits::Limits;
+use crate::object::{ObjRef, PdfObject};
 use crate::path::Path;
 use crate::type1_cff::CffOrType1Font;
 
@@ -31,13 +33,16 @@ pub struct LoadedFont {
     pub is_symbolic: bool,
     pub has_explicit_encoding: bool,
     pub dw2: [f64; 2], // [vy, w1y] in 1000-unit space; ISO default [880, -1000]
-    pub to_unicode: HashMap<u16, char>,
-    pub cid_cmap: Vec<(usize, u16, u16, u16)>, // (byte_len, lo_code, hi_code, start_cid)
+    pub vertical_widths: Vec<(u16, u16, [f64; 3])>,
+    pub to_unicode: HashMap<(u32, usize), char>,
+    pub cid_cmap: Vec<CidRange>,
+    pub cid_notdef: Vec<CidRange>,
+    pub has_embedded_cmap: bool,
     pub cid_to_gid: Option<Vec<u16>>,
     pub code_byte_lens: Vec<(u32, u32, usize)>, // codespacerange (lo, hi, byte_len)
     pub code_to_char: [Option<char>; 256],
     tricky_hinter: Option<Arc<(skrifa::outline::HintingInstance, f64)>>,
-    outline_cache: Arc<Mutex<HashMap<(u16, usize), Arc<Path>>>>,
+    outline_cache: Arc<Mutex<HashMap<(u32, usize), Arc<Path>>>>,
 }
 
 impl Default for LoadedFont {
@@ -62,8 +67,11 @@ impl Default for LoadedFont {
             is_symbolic: false,
             has_explicit_encoding: false,
             dw2: [880.0, -1000.0],
+            vertical_widths: Vec::new(),
             to_unicode: HashMap::new(),
             cid_cmap: Vec::new(),
+            cid_notdef: Vec::new(),
+            has_embedded_cmap: false,
             cid_to_gid: None,
             code_byte_lens: Vec::new(),
             code_to_char: [None; 256],
@@ -149,6 +157,7 @@ impl LoadedFont {
             "courier-boldoblique" | "courier-bolditalic" => {
                 Some((11, pdf_standard_fonts::StandardFont::CourierBoldOblique, 600.0))
             }
+            "symbol" => Some((12, pdf_standard_fonts::StandardFont::Symbol, 500.0)),
             "zapfdingbats" | "dingbats" => {
                 Some((13, pdf_standard_fonts::StandardFont::ZapfDingbats, 790.0))
             }
@@ -262,7 +271,7 @@ impl LoadedFont {
     fn resolve_ttf_glyph_id(
         &self,
         face: &ttf_parser::Face<'_>,
-        code: u16,
+        code: u32,
         blen: usize,
         ch: char,
     ) -> Option<ttf_parser::GlyphId> {
@@ -295,7 +304,7 @@ impl LoadedFont {
 
                 // 1. Windows Symbol (3, 0): try 0xF000 | code, then raw code.
                 if let Some(g) =
-                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 0, 0xF000 | (code as u32 & 0xFF))
+                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 0, 0xF000 | (code & 0xFF))
                 {
                     if g.0 != 0 && g.0 < num_glyphs {
                         return Some(g);
@@ -303,7 +312,7 @@ impl LoadedFont {
                     saw_zero_cmap = true;
                 }
                 if let Some(g) =
-                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 0, code as u32)
+                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 0, code)
                 {
                     if g.0 != 0 && g.0 < num_glyphs {
                         return Some(g);
@@ -313,7 +322,7 @@ impl LoadedFont {
 
                 // 2. Macintosh Roman (1, 0): direct raw code mapping (covers format 0/6 subsets).
                 if let Some(g) =
-                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Macintosh, 0, code as u32)
+                    lookup_cmap_subtable(face, ttf_parser::PlatformId::Macintosh, 0, code)
                 {
                     if g.0 != 0 && g.0 < num_glyphs {
                         return Some(g);
@@ -323,7 +332,7 @@ impl LoadedFont {
 
                 // 2b. Windows Unicode (3, 1): raw code mapping (covers identity/raw fmt6 subsets).
                 if let Some(g) =
-                    valid_nonzero(lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 1, code as u32))
+                    valid_nonzero(lookup_cmap_subtable(face, ttf_parser::PlatformId::Windows, 1, code))
                 {
                     return Some(g);
                 }
@@ -346,7 +355,7 @@ impl LoadedFont {
                 if saw_zero_cmap {
                     return Some(ttf_parser::GlyphId(0));
                 }
-                return (code < num_glyphs).then_some(ttf_parser::GlyphId(code));
+                return (code < u32::from(num_glyphs)).then_some(ttf_parser::GlyphId(code as u16));
             } else {
                 // Non-symbolic TrueType with explicit /Encoding (ISO 32000 §9.6.6.4):
                 // 0. Explicit GID glyph names in /Differences (e.g. `/g5167`, `/gid123`).
@@ -410,7 +419,7 @@ impl LoadedFont {
                         face,
                         ttf_parser::PlatformId::Macintosh,
                         0,
-                        code as u32,
+                        code,
                     )) {
                         return Some(g);
                     }
@@ -421,7 +430,7 @@ impl LoadedFont {
                     face,
                     ttf_parser::PlatformId::Windows,
                     0,
-                    0xF000 | (code as u32 & 0xFF),
+                    0xF000 | (code & 0xFF),
                 )) {
                     return Some(g);
                 }
@@ -429,7 +438,7 @@ impl LoadedFont {
                     face,
                     ttf_parser::PlatformId::Windows,
                     0,
-                    code as u32,
+                    code,
                 )) {
                     return Some(g);
                 }
@@ -438,23 +447,23 @@ impl LoadedFont {
                 if has_cmap {
                     return Some(ttf_parser::GlyphId(0));
                 }
-                return (code < num_glyphs).then_some(ttf_parser::GlyphId(code));
+                return u16::try_from(code).ok().filter(|&gid| gid < num_glyphs).map(ttf_parser::GlyphId);
             }
         }
 
         // System substitute font.
         face.glyph_index(ch)
-            .or_else(|| (code < num_glyphs).then_some(ttf_parser::GlyphId(code)))
+            .or_else(|| (code < u32::from(num_glyphs)).then_some(ttf_parser::GlyphId(code as u16)))
     }
 
     /// Return glyph advance width in PDF text-space units (1/1000 em).
-    pub fn advance_width_with_len(&self, code: u16, blen: usize, ch: char) -> f64 {
+    pub fn advance_width_with_len(&self, code: u32, blen: usize, ch: char) -> f64 {
         let width_key = if self.is_cid {
             let mapped = self.map_cid_with_len(code, blen);
-            if self.is_adobe_uni_cmap && mapped == code && (0x0020..=0x007E).contains(&code) {
+            if self.is_adobe_uni_cmap && u32::from(mapped) == code && (0x0020..=0x007E).contains(&code) {
                 // Standard Adobe Unicode CMaps (UniJIS/UniKS/UniGB/UniCNS) map ASCII
                 // U+0020..U+007E to CID 1..95 in Adobe-Japan1/Korea1/GB1/CNS1.
-                let ascii_cid = code - 0x0020 + 1;
+                let ascii_cid = code as u16 - 0x0020 + 1;
                 if self.widths.contains_key(&ascii_cid) {
                     ascii_cid
                 } else {
@@ -464,7 +473,7 @@ impl LoadedFont {
                 mapped
             }
         } else {
-            code
+            code as u16
         };
         if let Some(&w) = self.widths.get(&width_key) {
             return w;
@@ -487,7 +496,7 @@ impl LoadedFont {
                         .map(String::as_str)
                 })
                 .flatten();
-            if let Some(w) = cff.width(name, code) {
+            if let Some(w) = cff.width(name, code as u16) {
                 return w;
             }
         }
@@ -511,7 +520,7 @@ impl LoadedFont {
     /// memoized per `(code, blen)` so repeated characters skip `Face::parse` and Bézier flattening.
     pub fn glyph_outline_with_len(
         &self,
-        code: u16,
+        code: u32,
         blen: usize,
         ch: char,
         limits: &Limits,
@@ -533,7 +542,7 @@ impl LoadedFont {
 
     fn build_glyph_outline_with_len(
         &self,
-        code: u16,
+        code: u32,
         blen: usize,
         ch: char,
         limits: &Limits,
@@ -554,10 +563,10 @@ impl LoadedFont {
                         .map(String::as_str)
                 })
                 .flatten();
-            if let Some(p) = cff.outline(name, code, limits) {
+            if let Some(p) = cff.outline(name, code as u16, limits) {
                 return p;
             }
-            if let Some(p) = cff.outline(None, code, limits) {
+            if let Some(p) = cff.outline(None, code as u16, limits) {
                 return p;
             }
             return Path::new();
@@ -607,44 +616,66 @@ impl LoadedFont {
     }
 
     /// Decode next character code from `bytes[pos..]` honoring embedded codespace ranges.
-    pub fn next_code(&self, bytes: &[u8], pos: usize) -> (u16, usize) {
+    pub fn next_code(&self, bytes: &[u8], pos: usize) -> (u32, usize) {
         if !self.code_byte_lens.is_empty() {
             for &(lo, hi, blen) in &self.code_byte_lens {
-                if pos + blen <= bytes.len() {
+                if let Some(code) = bytes.get(pos..pos + blen) {
+                    // Each byte must be in bounds. A numeric comparison alone
+                    // would let a two-byte GBK2K code consume the next glyph.
+                    let lo = lo.to_be_bytes();
+                    let hi = hi.to_be_bytes();
                     let mut val = 0u32;
-                    for k in 0..blen {
-                        val = (val << 8) | bytes[pos + k] as u32;
-                    }
-                    if val >= lo && val <= hi {
-                        return ((val & 0xFFFF) as u16, blen);
+                    if code.iter().zip(4 - blen..4).all(|(&b, i)| {
+                        val = (val << 8) | u32::from(b);
+                        (lo[i]..=hi[i]).contains(&b)
+                    }) {
+                        return (val, blen);
                     }
                 }
             }
         }
         if self.is_cid && pos + 1 < bytes.len() {
-            (u16::from_be_bytes([bytes[pos], bytes[pos + 1]]), 2)
+            (u32::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]])), 2)
         } else {
-            (bytes[pos] as u16, 1)
+            (u32::from(bytes[pos]), 1)
         }
     }
 
     /// Map a raw character code through an embedded CMap's cidrange table if present,
-    /// matching the consumed byte length first (for mixed 1-byte/2-byte CMaps).
-    pub fn map_cid_with_len(&self, code: u16, blen: usize) -> u16 {
+    /// matching both the value and consumed byte length.
+    pub fn map_cid_with_len(&self, code: u32, blen: usize) -> u16 {
         for &(r_blen, lo, hi, start_cid) in &self.cid_cmap {
             if r_blen == blen && code >= lo && code <= hi {
-                return start_cid.saturating_add(code - lo);
+                return start_cid.saturating_add(u16::try_from(code - lo).unwrap_or(u16::MAX));
             }
+        }
+        if self.has_embedded_cmap {
+            return self.cid_notdef.iter()
+                .find(|&&(len, lo, hi, _)| len == blen && (lo..=hi).contains(&code))
+                .map_or(0, |&(_, _, _, cid)| cid);
         }
         for &(_, lo, hi, start_cid) in &self.cid_cmap {
             if code >= lo && code <= hi {
-                return start_cid.saturating_add(code - lo);
+                return start_cid.saturating_add(u16::try_from(code - lo).unwrap_or(u16::MAX));
             }
         }
-        code
+        u16::try_from(code).unwrap_or(0)
     }
 
-    pub fn decode_code_with_len(&self, code: u16, blen: usize) -> char {
+    /// Vertical displacement and origin [w1y, vx, vy], in 1000-unit glyph space.
+    pub fn vertical_metrics(&self, code: u32, len: usize, horizontal_width: f64) -> [f64; 3] {
+        if !self.vertical_widths.is_empty() {
+            let cid = self.map_cid_with_len(code, len);
+            if let Some((_, _, metrics)) = self.vertical_widths.iter().rev()
+                .find(|&&(lo, hi, _)| (lo..=hi).contains(&cid))
+            {
+                return *metrics;
+            }
+        }
+        [self.dw2[1], horizontal_width / 2.0, self.dw2[0]]
+    }
+
+    pub fn decode_code_with_len(&self, code: u32, blen: usize) -> char {
         // ISO 32000 §9.10.2: /ToUnicode is for text extraction, not glyph selection in
         // simple fonts (both embedded and non-embedded). Use /Encoding mapping first.
         if !self.is_cid && code < 256 {
@@ -654,21 +685,26 @@ impl LoadedFont {
             if !self.is_embedded {
                 return win_ansi_decode(code as u8);
             }
-            if let Some(&ch) = self.to_unicode.get(&code) {
+            if let Some(&ch) = self.to_unicode.get(&(code, blen)) {
                 return ch;
             }
             return win_ansi_decode(code as u8);
         }
-        if let Some(&ch) = self.to_unicode.get(&code) {
+        if let Some(&ch) = self.to_unicode.get(&(code, blen)) {
             return ch;
         }
-        if self.is_gbk_euc {
-            if let Some(ch) = gbk_to_char(code) {
+        if self.is_adobe_uni_cmap {
+            if let Some(ch) = utf16_code_to_char(code) {
                 return ch;
             }
         }
-        if self.is_euc_jp {
-            if let Some(sjis) = euc_jp_to_sjis(code) {
+        if self.is_gbk_euc && code <= u16::MAX.into() {
+            if let Some(ch) = gbk_to_char(code as u16) {
+                return ch;
+            }
+        }
+        if self.is_euc_jp && code <= u16::MAX.into() {
+            if let Some(sjis) = euc_jp_to_sjis(code as u16) {
                 if let Some(cid) = sjis_to_japan1_cid(sjis) {
                     if let Some(ch) = adobe_japan1_cid_to_char(cid) {
                         return ch;
@@ -679,8 +715,8 @@ impl LoadedFont {
                 }
             }
         }
-        if self.is_shift_jis {
-            if let Some(ch) = shift_jis_to_char(code) {
+        if self.is_shift_jis && code <= u16::MAX.into() {
+            if let Some(ch) = shift_jis_to_char(code as u16) {
                 return ch;
             }
         }
@@ -690,7 +726,7 @@ impl LoadedFont {
                 return ch;
             }
         }
-        if mapped != code {
+        if u32::from(mapped) != code {
             return char::from_u32(mapped as u32).unwrap_or(' ');
         }
         if code < 256 {
@@ -699,8 +735,45 @@ impl LoadedFont {
             }
             return win_ansi_decode(code as u8);
         }
-        char::from_u32(code as u32).unwrap_or(' ')
+        char::from_u32(code).unwrap_or(' ')
     }
+}
+
+pub fn parse_vertical_widths(doc: &Document, entry: &PdfObject) -> Vec<(u16, u16, [f64; 3])> {
+    fn metrics(doc: &Document, values: &[PdfObject]) -> Option<[f64; 3]> {
+        let number = |value| doc.resolve(value).ok()?.as_f64().filter(|n| n.is_finite());
+        Some([number(&values[0])?, number(&values[1])?, number(&values[2])?])
+    }
+    let Ok(PdfObject::Array(values)) = doc.resolve(entry) else {
+        return Vec::new();
+    };
+    let cid = |value| u16::try_from(doc.resolve(value).ok()?.as_int()?).ok();
+    let mut result = Vec::new();
+    let mut values = values.as_slice();
+    while let [first, second, rest @ ..] = values {
+        let first = cid(first);
+        if let Ok(PdfObject::Array(list)) = doc.resolve(second) {
+            if let Some(first) = first {
+                for (i, triplet) in list.chunks_exact(3).take(65_536 - usize::from(first)).enumerate() {
+                    let code = first + i as u16;
+                    if let Some(m) = metrics(doc, triplet) {
+                        result.push((code, code, m));
+                    }
+                }
+            }
+            values = rest;
+        } else if let Some((triplet, tail)) = rest.split_at_checked(3) {
+            if let (Some(first), Some(last), Some(m)) = (first, cid(second), metrics(doc, triplet)) {
+                if first <= last {
+                    result.push((first, last, m));
+                }
+            }
+            values = tail;
+        } else {
+            break;
+        }
+    }
+    result
 }
 
 struct TtfPathBuilder<'a> {
@@ -830,6 +903,19 @@ pub fn adobe_japan1_cid_to_char(cid: u16) -> Option<char> {
         .copied()
         .filter(|&u| u != 0)
         .and_then(|u| char::from_u32(u as u32))
+        .or_else(|| {
+            // Proportional Roman forms omitted from the bundled table; Adobe-Japan1-UCS2.
+            let unicode = match cid {
+                0xE8..=0x122 => 0x21 + (cid - 0xE8),
+                0x123 => 0xA5,
+                0x124..=0x142 => 0x5D + (cid - 0x124),
+                0x143 => 0xFFE8,
+                0x144 => 0x7D,
+                0x145 => 0x203E,
+                _ => return None,
+            };
+            char::from_u32(u32::from(unicode))
+        })
 }
 
 /// Map a 1- or 2-byte GBK character code (`GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`)
@@ -904,8 +990,8 @@ fn sjis_to_japan1_cid(sjis: u16) -> Option<u16> {
     let cm = RKSJ.get_or_init(|| predefined_cjk_cmap("90ms-RKSJ-H")).as_ref()?;
     let blen = if sjis > 0xFF { 2 } else { 1 };
     for &(r_blen, lo, hi, start_cid) in &cm.cid_ranges {
-        if r_blen == blen && sjis >= lo && sjis <= hi {
-            return Some(start_cid.saturating_add(sjis - lo));
+        if r_blen == blen && (lo..=hi).contains(&u32::from(sjis)) {
+            return Some(start_cid.saturating_add((u32::from(sjis) - lo) as u16));
         }
     }
     None
@@ -1334,6 +1420,15 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
             }
         }
     }
+    if let Some(number) = name.strip_prefix("afii").and_then(|n| n.parse::<u32>().ok()) {
+        match number {
+            10023 => return Some('\u{0401}'),
+            10071 => return Some('\u{0451}'),
+            10017..=10049 => return char::from_u32(0x0410 + number - 10017 - u32::from(number > 10023)),
+            10065..=10097 => return char::from_u32(0x0430 + number - 10065 - u32::from(number > 10071)),
+            _ => {}
+        }
+    }
     let ch = match name {
         "space" | "nbspace" => ' ',
         "exclam" => '!', "quotedbl" => '"', "numbersign" => '#', "dollar" => '$',
@@ -1384,9 +1479,18 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
         "lslash" => 'ł', "dotlessi" => 'ı',
         "grave" => '`', "circumflex" => 'ˆ', "tilde" => '˜',
         "alpha" => 'α', "beta" => 'β', "gamma" => 'γ', "delta" => 'δ',
-        "epsilon" => 'ε', "pi" => 'π', "sigma" => 'σ', "omega" => 'ω',
+        "epsilon" => 'ε', "zeta" => 'ζ', "eta" => 'η', "theta" => 'θ',
+        "iota" => 'ι', "kappa" => 'κ', "lambda" => 'λ', "nu" => 'ν',
+        "xi" => 'ξ', "omicron" => 'ο', "pi" => 'π', "rho" => 'ρ',
+        "sigma1" => 'ς', "sigma" => 'σ', "tau" => 'τ', "upsilon" => 'υ',
+        "phi" => 'φ', "chi" => 'χ', "psi" => 'ψ', "omega" => 'ω',
         "Alpha" => 'Α', "Beta" => 'Β', "Gamma" => 'Γ', "Delta" => 'Δ',
-        "Sigma" => 'Σ', "Omega" => 'Ω', "infinity" => '∞', "lessequal" => '≤',
+        "Epsilon" => 'Ε', "Zeta" => 'Ζ', "Eta" => 'Η', "Theta" => 'Θ',
+        "Iota" => 'Ι', "Kappa" => 'Κ', "Lambda" => 'Λ', "Mu" => 'Μ',
+        "Nu" => 'Ν', "Xi" => 'Ξ', "Omicron" => 'Ο', "Pi" => 'Π',
+        "Rho" => 'Ρ', "Sigma" => 'Σ', "Tau" => 'Τ', "Upsilon" => 'Υ',
+        "Phi" => 'Φ', "Chi" => 'Χ', "Psi" => 'Ψ', "Omega" => 'Ω',
+        "infinity" => '∞', "lessequal" => '≤',
         "greaterequal" => '≥', "notequal" => '≠', "approxequal" => '≈',
         "summation" => '∑', "integral" => '∫', "product" => '∏', "radical" => '√',
         "partialdiff" => '∂', "arrowright" => '→', "arrowleft" => '←',
@@ -1397,109 +1501,100 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
 }
 
 /// Parsed embedded CMap tables (`codespacerange`, `cidrange`, `cidchar`).
+type CidRange = (usize, u32, u32, u16);
+
 #[derive(Default, Clone)]
 pub struct EmbeddedCMap {
     pub code_byte_lens: Vec<(u32, u32, usize)>,
-    pub cid_ranges: Vec<(usize, u16, u16, u16)>,
+    pub cid_ranges: Vec<CidRange>,
+    pub notdef_ranges: Vec<CidRange>,
+    pub vertical: Option<bool>,
+    base_name: Option<String>,
 }
 
-/// Look up a predefined CJK CMap (`GBK-EUC-H/V`, `ETen-B5-H/V`, `KSC-EUC-H/V`, `90ms-RKSJ-H/V`)
-/// packed from Adobe `cmap-resources` (BSD-3-Clause).
+impl EmbeddedCMap {
+    fn inherit(&mut self, base: Self) {
+        if self.code_byte_lens.is_empty() {
+            self.code_byte_lens = base.code_byte_lens;
+        }
+        self.cid_ranges.extend(base.cid_ranges);
+        self.notdef_ranges.extend(base.notdef_ranges);
+        self.vertical = self.vertical.or(base.vertical);
+    }
+}
+
+pub fn load_cid_cmap(doc: &Document, encoding: &PdfObject) -> Option<EmbeddedCMap> {
+    fn named(name: &str) -> Option<EmbeddedCMap> {
+        let vertical = Some(name.ends_with("-V"));
+        if matches!(name, "Identity-H" | "Identity-V") {
+            return Some(EmbeddedCMap {
+                code_byte_lens: vec![(0, 0xFFFF, 2)],
+                cid_ranges: vec![(2, 0, 0xFFFF, 0)],
+                vertical,
+                ..Default::default()
+            });
+        }
+        predefined_cjk_cmap(name)
+    }
+
+    fn load(doc: &Document, obj: &PdfObject, seen: &mut Vec<ObjRef>) -> Option<EmbeddedCMap> {
+        if let Some(r) = obj.as_ref() {
+            if seen.len() >= doc.limits.max_recursion_depth.min(16) || seen.contains(&r) {
+                return None;
+            }
+            seen.push(r);
+        }
+        match doc.resolve(obj).ok()? {
+            PdfObject::Name(name) => named(&name),
+            PdfObject::Stream(stream) => {
+                let mut cmap = parse_cid_cmap(&doc.decode_stream(&stream, obj.as_ref()).ok()?);
+                if let Some(mode @ (0 | 1)) = stream.dict.get("WMode")
+                    .and_then(|value| doc.resolve(value).ok())
+                    .and_then(|value| value.as_int())
+                {
+                    cmap.vertical = Some(mode == 1);
+                }
+                let base = stream.dict.get("UseCMap")
+                    .and_then(|base| load(doc, base, seen))
+                    .or_else(|| cmap.base_name.as_deref().and_then(named));
+                if let Some(base) = base {
+                    cmap.inherit(base);
+                }
+                Some(cmap)
+            }
+            _ => None,
+        }
+    }
+    load(doc, encoding, &mut Vec::new())
+}
+
+/// Look up a bundled Adobe CJK CMap. Base maps are packed before their children.
 pub fn predefined_cjk_cmap(name: &str) -> Option<EmbeddedCMap> {
     static TABLE: OnceLock<HashMap<String, EmbeddedCMap>> = OnceLock::new();
     let map = TABLE.get_or_init(|| {
         use std::io::Read;
-        const COMPRESSED: &[u8] = include_bytes!("data/predefined_cjk_cmaps.zlib");
-        let mut dec = flate2::read::ZlibDecoder::new(COMPRESSED);
-        let mut raw = Vec::with_capacity(36_000);
-        if dec.read_to_end(&mut raw).is_err() || raw.is_empty() {
-            return HashMap::new();
-        }
-        let num_cmaps = raw[0] as usize;
-        let mut pos = 1usize;
-        let mut entries: Vec<(String, u8, EmbeddedCMap)> = Vec::with_capacity(num_cmaps);
-        for _ in 0..num_cmaps {
-            if pos + 2 > raw.len() {
-                break;
+        let compressed = include_bytes!("data/predefined_cjk_cmaps.zlib");
+        let mut raw = String::new();
+        flate2::read::ZlibDecoder::new(compressed.as_slice())
+            .read_to_string(&mut raw)
+            .expect("valid bundled Adobe CMap pack");
+        let mut out: HashMap<String, EmbeddedCMap> = HashMap::new();
+        let mut records = raw.split_terminator('\0');
+        while let Some(name) = records.next() {
+            let data = records.next().expect("bundled Adobe CMap record");
+            let mut cmap = parse_cid_cmap(data.as_bytes());
+            if let Some(base) = cmap.base_name.take() {
+                cmap.inherit(out.get(&base).expect("bundled base Adobe CMap").clone());
             }
-            let nlen = raw[pos] as usize;
-            pos += 1;
-            if pos + nlen + 3 > raw.len() {
-                break;
-            }
-            let cname = String::from_utf8_lossy(&raw[pos..pos + nlen]).into_owned();
-            pos += nlen;
-            let base_idx = raw[pos];
-            pos += 1;
-            let num_cs = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-            pos += 2;
-            let mut cs = Vec::with_capacity(num_cs);
-            for _ in 0..num_cs {
-                if pos + 9 > raw.len() {
-                    break;
-                }
-                let lo = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-                let hi = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]);
-                let blen = raw[pos + 8] as usize;
-                pos += 9;
-                cs.push((lo, hi, blen));
-            }
-            if pos + 2 > raw.len() {
-                break;
-            }
-            let num_r = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-            pos += 2;
-            let mut ranges = Vec::with_capacity(num_r);
-            for _ in 0..num_r {
-                if pos + 7 > raw.len() {
-                    break;
-                }
-                let blen = raw[pos] as usize;
-                let lo = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
-                let hi = u16::from_le_bytes([raw[pos + 3], raw[pos + 4]]);
-                let cid0 = u16::from_le_bytes([raw[pos + 5], raw[pos + 6]]);
-                pos += 7;
-                ranges.push((blen, lo, hi, cid0));
-            }
-            entries.push((
-                cname,
-                base_idx,
-                EmbeddedCMap {
-                    code_byte_lens: cs,
-                    cid_ranges: ranges,
-                },
-            ));
-        }
-        let mut out = HashMap::with_capacity(entries.len());
-        for (idx, (cname, base_idx, cm)) in entries.iter().enumerate() {
-            let mut resolved = cm.clone();
-            if let Some(base) = entries.get(*base_idx as usize).filter(|_| (*base_idx as usize) < idx) {
-                if resolved.code_byte_lens.is_empty() {
-                    resolved.code_byte_lens = base.2.code_byte_lens.clone();
-                }
-                // Vertical overrides must precede base horizontal ranges because
-                // `map_cid_with_len` returns the first match.
-                resolved.cid_ranges.extend_from_slice(&base.2.cid_ranges);
-            }
-            out.insert(cname.clone(), resolved);
+            out.insert(name.to_owned(), cmap);
         }
         out
     });
     let canonical = match name {
-        "GBKp-EUC-H" | "GB-EUC-H" | "GBpc-EUC-H" => "GBK-EUC-H",
-        "GBKp-EUC-V" | "GB-EUC-V" | "GBpc-EUC-V" => "GBK-EUC-V",
-        "90msp-RKSJ-H" | "83pv-RKSJ-H" | "Add-RKSJ-H" | "Ext-RKSJ-H" | "RKSJ-H" => "90ms-RKSJ-H",
-        "90msp-RKSJ-V" | "Add-RKSJ-V" | "Ext-RKSJ-V" | "RKSJ-V" => "90ms-RKSJ-V",
-        "EUC-H" | "EUC-V" => {
-            return Some(EmbeddedCMap {
-                code_byte_lens: vec![
-                    (0x00, 0x7F, 1),
-                    (0x8E00, 0x8EFF, 2),
-                    (0xA1A1, 0xFEFE, 2),
-                ],
-                cid_ranges: Vec::new(),
-            });
-        }
+        "GBKp-EUC-H" => "GBK-EUC-H",
+        "GBKp-EUC-V" => "GBK-EUC-V",
+        "Add-RKSJ-H" | "RKSJ-H" => "90ms-RKSJ-H",
+        "Add-RKSJ-V" | "RKSJ-V" => "90ms-RKSJ-V",
         other => other,
     };
     map.get(canonical).cloned()
@@ -1511,7 +1606,19 @@ pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
     let tokens = tokenize_cmap(&text);
     let mut i = 0usize;
     while i < tokens.len() {
-        match tokens[i].as_str() {
+        match tokens[i] {
+            "usecmap" if i > 0 => {
+                out.base_name = tokens[i - 1].strip_prefix('/').map(str::to_owned);
+                i += 1;
+            }
+            "/WMode" => {
+                out.vertical = match tokens.get(i + 1).copied() {
+                    Some("0") => Some(false),
+                    Some("1") => Some(true),
+                    _ => out.vertical,
+                };
+                i += 1;
+            }
             "begincodespacerange" => {
                 i += 1;
                 while i < tokens.len() && tokens[i] != "endcodespacerange" {
@@ -1522,12 +1629,12 @@ pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
                         let lo_s = tokens[i].trim_matches(|c| c == '<' || c == '>').trim();
                         let hi_s = tokens[i + 1].trim_matches(|c| c == '<' || c == '>').trim();
                         if out.code_byte_lens.len() < 1024 {
-                            let blen = (lo_s.len() / 2).max(1);
-                            if let (Ok(lo), Ok(hi)) = (
-                                u32::from_str_radix(lo_s, 16),
-                                u32::from_str_radix(hi_s, 16),
-                            ) {
-                                out.code_byte_lens.push((lo, hi, blen));
+                            if let (Some((lo, len)), Some((hi, hi_len))) =
+                                (parse_cmap_code(lo_s), parse_cmap_code(hi_s))
+                            {
+                                if len == hi_len && lo <= hi {
+                                    out.code_byte_lens.push((lo, hi, len));
+                                }
                             }
                         }
                         i += 2;
@@ -1539,23 +1646,29 @@ pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
                     i += 1;
                 }
             }
-            "begincidrange" => {
+            "begincidrange" | "beginnotdefrange" => {
+                let (ranges, end) = if tokens[i] == "begincidrange" {
+                    (&mut out.cid_ranges, "endcidrange")
+                } else {
+                    (&mut out.notdef_ranges, "endnotdefrange")
+                };
                 i += 1;
-                while i < tokens.len() && tokens[i] != "endcidrange" {
+                while i < tokens.len() && tokens[i] != end {
                     if i + 2 < tokens.len()
                         && tokens[i].starts_with('<')
                         && tokens[i + 1].starts_with('<')
                     {
                         let lo_s = tokens[i].trim_matches(|c| c == '<' || c == '>').trim();
                         let hi_s = tokens[i + 1].trim_matches(|c| c == '<' || c == '>').trim();
-                        if out.cid_ranges.len() < 65_536 {
-                            let blen = (lo_s.len() / 2).max(1);
-                            if let (Some(lo), Some(hi), Ok(cid0)) = (
-                                parse_u16_hex(lo_s),
-                                parse_u16_hex(hi_s),
+                        if ranges.len() < 65_536 {
+                            if let (Some((lo, len)), Some((hi, hi_len)), Ok(cid0)) = (
+                                parse_cmap_code(lo_s),
+                                parse_cmap_code(hi_s),
                                 tokens[i + 2].parse::<u16>(),
                             ) {
-                                out.cid_ranges.push((blen, lo, hi, cid0));
+                                if len == hi_len && lo <= hi {
+                                    ranges.push((len, lo, hi, cid0));
+                                }
                             }
                         }
                         i += 3;
@@ -1567,17 +1680,21 @@ pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
                     i += 1;
                 }
             }
-            "begincidchar" => {
+            "begincidchar" | "beginnotdefchar" => {
+                let (ranges, end) = if tokens[i] == "begincidchar" {
+                    (&mut out.cid_ranges, "endcidchar")
+                } else {
+                    (&mut out.notdef_ranges, "endnotdefchar")
+                };
                 i += 1;
-                while i < tokens.len() && tokens[i] != "endcidchar" {
+                while i < tokens.len() && tokens[i] != end {
                     if i + 1 < tokens.len() && tokens[i].starts_with('<') {
                         let code_s = tokens[i].trim_matches(|c| c == '<' || c == '>').trim();
-                        if out.cid_ranges.len() < 65_536 {
-                            let blen = (code_s.len() / 2).max(1);
-                            if let (Some(code), Ok(cid)) =
-                                (parse_u16_hex(code_s), tokens[i + 1].parse::<u16>())
+                        if ranges.len() < 65_536 {
+                            if let (Some((code, len)), Ok(cid)) =
+                                (parse_cmap_code(code_s), tokens[i + 1].parse::<u16>())
                             {
-                                out.cid_ranges.push((blen, code, code, cid));
+                                ranges.push((len, code, code, cid));
                             }
                         }
                         i += 2;
@@ -1595,7 +1712,7 @@ pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
     out
 }
 
-fn tokenize_cmap(text: &str) -> Vec<String> {
+fn tokenize_cmap(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1620,13 +1737,13 @@ fn tokenize_cmap(text: &str) -> Vec<String> {
             if i < bytes.len() {
                 i += 1;
             }
-            out.push(text[start..i].to_string());
+            out.push(&text[start..i]);
         } else {
             let start = i;
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'<' && bytes[i] != b'%' {
                 i += 1;
             }
-            out.push(text[start..i].to_string());
+            out.push(&text[start..i]);
         }
     }
     out
@@ -1646,7 +1763,8 @@ fn parse_gid_glyph_name(name: &str, num_glyphs: u16) -> Option<u16> {
 }
 
 /// Parse a minimal `/ToUnicode` CMap stream (`beginbfchar` and `beginbfrange`).
-pub fn parse_tounicode_cmap(data: &[u8]) -> HashMap<u16, char> {
+pub fn parse_tounicode_cmap(data: &[u8]) -> HashMap<(u32, usize), char> {
+    let mut remaining_range_entries = 65_536;
     let mut map = HashMap::new();
     let text = String::from_utf8_lossy(data);
     let mut lines = text.lines();
@@ -1660,7 +1778,7 @@ pub fn parse_tounicode_cmap(data: &[u8]) -> HashMap<u16, char> {
                 }
                 let tokens = extract_hex_tokens(lt);
                 if tokens.len() >= 2 {
-                    if let (Some(src), Some(dst)) = (parse_u16_hex(&tokens[0]), parse_char_hex(&tokens[1])) {
+                    if let (Some(src), Some(dst)) = (parse_cmap_code(tokens[0]), parse_char_hex(tokens[1])) {
                         map.insert(src, dst);
                     }
                 }
@@ -1673,14 +1791,25 @@ pub fn parse_tounicode_cmap(data: &[u8]) -> HashMap<u16, char> {
                 }
                 let tokens = extract_hex_tokens(lt);
                 if tokens.len() >= 3 {
-                    if let (Some(lo), Some(hi), Some(dst0)) = (
-                        parse_u16_hex(&tokens[0]),
-                        parse_u16_hex(&tokens[1]),
-                        parse_u16_hex(&tokens[2]),
-                    ) {
-                        for (i, code) in (lo..=hi).enumerate() {
-                            if let Some(ch) = char::from_u32(dst0 as u32 + i as u32) {
-                                map.insert(code, ch);
+                    if let (Some((lo, len)), Some((hi, hi_len))) =
+                        (parse_cmap_code(tokens[0]), parse_cmap_code(tokens[1]))
+                    {
+                        if len != hi_len {
+                            continue;
+                        }
+                        let array = lt.contains('[');
+                        let start = u32::from_str_radix(tokens[2].trim(), 16).ok();
+                        for (i, code) in (lo..=hi).take(remaining_range_entries).enumerate() {
+                            let ch = if array {
+                                let Some(token) = tokens.get(i + 2) else { break };
+                                parse_char_hex(token)
+                            } else {
+                                start.and_then(|v| v.checked_add(i as u32))
+                                    .and_then(utf16_code_to_char)
+                            };
+                            remaining_range_entries -= 1;
+                            if let Some(ch) = ch {
+                                map.insert((code, len), ch);
                             }
                         }
                     }
@@ -1706,22 +1835,41 @@ fn extract_hex_tokens(line: &str) -> Vec<&str> {
     out
 }
 
-fn parse_u16_hex(s: &str) -> Option<u16> {
-    u16::from_str_radix(s.trim(), 16).ok()
+fn parse_cmap_code(s: &str) -> Option<(u32, usize)> {
+    let code = s.trim();
+    if !matches!(code.len(), 2 | 4 | 6 | 8) {
+        return None;
+    }
+    Some((u32::from_str_radix(code, 16).ok()?, code.len() / 2))
 }
 
 fn parse_char_hex(s: &str) -> Option<char> {
-    let v = u32::from_str_radix(s.trim(), 16).ok()?;
-    char::from_u32(v)
+    utf16_code_to_char(u32::from_str_radix(s.trim(), 16).ok()?)
+}
+
+fn utf16_code_to_char(value: u32) -> Option<char> {
+    if value <= u16::MAX.into() {
+        return char::from_u32(value);
+    }
+    let high = value >> 16;
+    let low = value & 0xFFFF;
+    if (0xD800..=0xDBFF).contains(&high) && (0xDC00..=0xDFFF).contains(&low) {
+        char::from_u32(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00)
+    } else {
+        None
+    }
 }
 
 fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
     static SANS: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static ARIAL_BLACK: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SANS_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static SANS_BOLD_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SANS_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SANS_NARROW: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SERIF: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SERIF_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    static SERIF_BOLD_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static SERIF_ITALIC: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static MONO: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
     static MONO_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
@@ -1971,6 +2119,8 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
             })
             .clone();
     }
+    let bold = lower_name.contains("bold");
+    let italic = lower_name.contains("italic") || lower_name.contains("oblique");
     if lower_name.contains("times")
         || lower_name.contains("serif")
         || lower_name.contains("garamond")
@@ -1986,7 +2136,23 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
         || lower_name.contains("sabon")
         || lower_name.contains("goudy")
     {
-        if lower_name.contains("bold") {
+        if bold && italic {
+            if let Some(f) = SERIF_BOLD_ITALIC
+                .get_or_init(|| {
+                    find_first_font(&[
+                        "C:/Windows/Fonts/timesbi.ttf",
+                        "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                        "/usr/share/fonts/truetype/liberation2/LiberationSerif-BoldItalic.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+                    ])
+                })
+                .clone()
+            {
+                return Some(f);
+            }
+        }
+        if bold {
             if let Some(f) = SERIF_BOLD
                 .get_or_init(|| {
                     find_first_font(&[
@@ -2001,7 +2167,7 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
                 return Some(f);
             }
         }
-        if lower_name.contains("italic") || lower_name.contains("oblique") {
+        if italic {
             if let Some(f) = SERIF_ITALIC
                 .get_or_init(|| {
                     find_first_font(&[
@@ -2029,7 +2195,37 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
             })
             .clone();
     }
-    if lower_name.contains("bold") {
+    let arial_black = matches!(lower_name, "arial-black" | "arial black" | "arialblack" | "arialblackmt");
+    if arial_black {
+        if let Some(f) = ARIAL_BLACK
+            .get_or_init(|| {
+                find_first_font(&[
+                    "C:/Windows/Fonts/ariblk.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+                ])
+            })
+            .clone()
+        {
+            return Some(f);
+        }
+    }
+    if bold && italic {
+        if let Some(f) = SANS_BOLD_ITALIC
+            .get_or_init(|| {
+                find_first_font(&[
+                    "C:/Windows/Fonts/arialbi.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                ])
+            })
+            .clone()
+        {
+            return Some(f);
+        }
+    }
+    if bold || arial_black {
         if let Some(f) = SANS_BOLD
             .get_or_init(|| {
                 find_first_font(&[
@@ -2045,7 +2241,7 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
             return Some(f);
         }
     }
-    if lower_name.contains("italic") || lower_name.contains("oblique") {
+    if italic {
         if let Some(f) = SANS_ITALIC
             .get_or_init(|| {
                 find_first_font(&[
@@ -2282,6 +2478,115 @@ pub fn sanitize_ttf(mut data: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resolves_legacy_cyrillic_and_greek_glyph_names() {
+        for (name, ch) in [
+            ("afii10023", 'Ё'), ("afii10024", 'Ж'), ("afii10049", 'Я'),
+            ("afii10071", 'ё'), ("afii10072", 'ж'), ("afii10097", 'я'),
+            ("Upsilon", 'Υ'), ("psi", 'ψ'), ("sigma1", 'ς'),
+        ] {
+            assert_eq!(glyph_name_to_char(name), Some(ch), "{name}");
+        }
+    }
+
+    #[test]
+    fn vertical_metrics_support_both_w2_forms_and_use_the_mapped_cid() {
+        let doc = Document::from_bytes(Arc::new(crate::build_simple_pdf(50.0, 50.0, b""))).unwrap();
+        let int = PdfObject::Int;
+        let w2 = PdfObject::Array(vec![
+            int(20), PdfObject::Array(vec![int(-900), int(400), int(800), int(-950), int(450), int(850)]),
+            int(30), int(32), int(-1200), int(600), int(920),
+        ]);
+        let font = LoadedFont {
+            cid_cmap: vec![(1, 0x41, 0x42, 20), (1, 0x43, 0x45, 30)],
+            vertical_widths: parse_vertical_widths(&doc, &w2),
+            dw2: [880.0, -1100.0],
+            ..Default::default()
+        };
+        assert_eq!(font.vertical_metrics(0x42, 1, 1000.0), [-950.0, 450.0, 850.0]);
+        assert_eq!(font.vertical_metrics(0x45, 1, 1000.0), [-1200.0, 600.0, 920.0]);
+        assert_eq!(font.vertical_metrics(0x46, 1, 720.0), [-1100.0, 360.0, 880.0]);
+    }
+
+    #[test]
+    fn predefined_cmaps_map_four_byte_codes_to_cids() {
+        for (name, bytes, cid) in [
+            ("UniJIS-UTF16-H", [0xD8, 0x40, 0xDC, 0x0B], 13839),
+            ("CNS-EUC-H", [0x8E, 0xA2, 0xA1, 0xA2], 5997),
+        ] {
+            let cmap = predefined_cjk_cmap(name).unwrap();
+            let font = LoadedFont {
+                has_embedded_cmap: true,
+                code_byte_lens: cmap.code_byte_lens,
+                cid_cmap: cmap.cid_ranges,
+                ..Default::default()
+            };
+            let (code, len) = font.next_code(&bytes, 0);
+            assert_eq!(len, 4, "{name}");
+            assert_eq!(font.map_cid_with_len(code, len), cid, "{name}");
+        }
+    }
+
+    #[test]
+    fn gbk2k_does_not_consume_the_next_character_as_part_of_a_two_byte_code() {
+        let cmap = predefined_cjk_cmap("GBK2K-H").unwrap();
+        let font = LoadedFont {
+            is_cid: true,
+            code_byte_lens: cmap.code_byte_lens,
+            ..Default::default()
+        };
+        assert_eq!(font.next_code(b"\x81\x40\x82\x40", 0), (0x8140, 2));
+        assert_eq!(font.next_code(b"\x82\x30\x81\x30", 0), (0x82308130, 4));
+    }
+
+    #[test]
+    fn embedded_cmap_resolves_mixed_widths_and_inherited_mappings() {
+        let base = parse_cid_cmap(b"
+            /WMode 1 def
+            3 begincodespacerange <00> <7F> <810000> <81FFFF> <D800DC00> <DBFFDFFF> endcodespacerange
+            2 begincidchar <41> 7 <D840DC00> 9 endcidchar
+            1 begincidrange <810041> <810043> 20 endcidrange
+            1 beginnotdefrange <42> <43> 12 endnotdefrange");
+        let mut child = parse_cid_cmap(b"1 begincidchar <41> 8 endcidchar");
+        child.inherit(base);
+        assert_eq!(child.vertical, Some(true));
+        let font = LoadedFont {
+            is_cid: true,
+            has_embedded_cmap: true,
+            code_byte_lens: child.code_byte_lens,
+            cid_cmap: child.cid_ranges,
+            cid_notdef: child.notdef_ranges,
+            ..Default::default()
+        };
+        let bytes = b"\x41\x81\x00\x42\xD8\x40\xDC\x00";
+        assert_eq!(font.next_code(bytes, 0), (0x41, 1));
+        assert_eq!(font.next_code(bytes, 1), (0x810042, 3));
+        assert_eq!(font.next_code(bytes, 4), (0xD840DC00, 4));
+        assert_eq!(font.map_cid_with_len(0x41, 1), 8);
+        assert_eq!(font.map_cid_with_len(0x41, 2), 0);
+        assert_eq!(font.map_cid_with_len(0x810042, 3), 21);
+        assert_eq!(font.map_cid_with_len(0xD840DC00, 4), 9);
+        assert_eq!(font.map_cid_with_len(0x42, 1), 12);
+        assert_eq!(font.map_cid_with_len(0x43, 1), 12);
+    }
+
+    #[test]
+    fn tounicode_preserves_source_width_and_utf16_surrogate_pairs() {
+        let map = parse_tounicode_cmap(b"
+            3 beginbfchar
+            <41> <0041>
+            <0041> <0042>
+            <810041> <D840DC00>
+            endbfchar
+            1 beginbfrange
+            <D840DC00> <D840DC01> <D840DC00>
+            endbfrange");
+        assert_eq!(map.get(&(0x41, 1)), Some(&'A'));
+        assert_eq!(map.get(&(0x41, 2)), Some(&'B'));
+        assert_eq!(map.get(&(0x810041, 3)), Some(&'\u{20000}'));
+        assert_eq!(map.get(&(0xD840DC01, 4)), Some(&'\u{20001}'));
+    }
+
     fn build_minimal_mac_roman_fmt6_ttf() -> Vec<u8> {
         // Minimal TTF with `cmap` (1,0) format 6 only, `head`, and `maxp`.
         let mut cmap = Vec::new();
@@ -2377,6 +2682,23 @@ mod tests {
         assert_eq!(font.resolve_ttf_glyph_id(&face, 83, 1, 'S'), Some(ttf_parser::GlyphId(5)));
         assert_eq!(font.resolve_ttf_glyph_id(&face, 1, 1, 'ó'), Some(ttf_parser::GlyphId(1)));
         assert_eq!(font.resolve_ttf_glyph_id(&face, 32, 1, ' '), Some(ttf_parser::GlyphId(2)));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn preserves_weight_and_slant_in_installed_font_substitutions() {
+        for (name, filename, weight, italic) in [
+            ("Arial-Black", "Arial Black.ttf", 900, false),
+            ("TimesNewRomanPS-BoldItalicMT", "Times New Roman Bold Italic.ttf", 700, true),
+        ] {
+            if !std::path::Path::new("/System/Library/Fonts/Supplemental").join(filename).is_file() {
+                continue;
+            }
+            let font = LoadedFont::from_standard_name(name);
+            let face = ttf_parser::Face::parse(font.font_data.as_deref().unwrap(), font.face_index).unwrap();
+            assert_eq!(face.weight().to_number(), weight, "{name}");
+            assert_eq!(face.is_italic(), italic, "{name}");
+        }
     }
 
     #[test]

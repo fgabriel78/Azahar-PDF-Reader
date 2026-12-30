@@ -1,5 +1,14 @@
 use std::sync::Arc;
 
+#[derive(Clone)]
+pub struct IccRgbLut(Arc<moxcms::TransformF32Executor>);
+
+impl std::fmt::Debug for IccRgbLut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IccRgbLut")
+    }
+}
+
 /// Transfer curve parsed from an ICC `curv` or `para` tag.
 #[derive(Debug, Clone)]
 pub enum IccTrc {
@@ -128,6 +137,7 @@ pub enum ColorSpace {
         matrix: [f64; 9],
         trc: Box<[IccTrc; 3]>,
     },
+    IccRgbLut(IccRgbLut),
 }
 
 impl ColorSpace {
@@ -141,6 +151,7 @@ impl ColorSpace {
             ColorSpace::DeviceRGB
             | ColorSpace::CalRGB { .. }
             | ColorSpace::IccRgb { .. }
+            | ColorSpace::IccRgbLut(_)
             | ColorSpace::Lab { .. } => 3,
             ColorSpace::DeviceCMYK => 4,
             ColorSpace::DeviceN { n_components, .. } => *n_components,
@@ -310,6 +321,20 @@ impl ColorSpace {
                     linear_to_srgb(bl) as f32,
                 ]
             }
+            ColorSpace::IccRgbLut(lut) => {
+                let input: [f32; 3] = std::array::from_fn(|i| {
+                    let v = components.get(i).copied().unwrap_or(0.0);
+                    if v.is_finite() {
+                        v.clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                });
+                let mut rgb = [0.0; 3];
+                // Both buffers contain exactly one RGB sample, as required by the executor.
+                lut.0.transform(&input, &mut rgb).expect("matching RGB sample layouts");
+                rgb.map(|v| v.clamp(0.0, 1.0))
+            }
         }
     }
 }
@@ -395,9 +420,8 @@ fn parse_icc_trc(data: &[u8]) -> Option<IccTrc> {
     }
 }
 
-/// Parse an ICC v2/v4 Matrix-Shaper RGB or Gray profile into a `ColorSpace`.
-/// Returns `None` for non-matrix-shaper profiles (e.g. CMYK CLUT profiles), letting the caller
-/// fall back to `DeviceGray`/`DeviceRGB`/`DeviceCMYK`.
+/// Parse an ICC v2/v4 Gray matrix-shaper or RGB matrix-shaper/LUT profile.
+/// Returns `None` for unsupported profiles, allowing the caller to use its device fallback.
 pub fn parse_icc_profile(icc: &[u8], expected_n: i64) -> Option<ColorSpace> {
     if icc.len() < 132 {
         return None;
@@ -421,6 +445,34 @@ pub fn parse_icc_profile(icc: &[u8], expected_n: i64) -> Option<ColorSpace> {
         }
         None
     };
+
+    if expected_n == 3
+        && cs_sig == b"RGB "
+        && [b"A2B0", b"A2B1", b"A2B2"].iter().any(|sig| find_tag(sig).is_some())
+    {
+        use moxcms::{ColorProfile, Layout, RenderingIntent, TransformOptions};
+        if let Ok(profile) = ColorProfile::new_from_slice(icc) {
+            let intent = if profile.lut_a_to_b_colorimetric.is_some() {
+                RenderingIntent::RelativeColorimetric
+            } else if profile.lut_a_to_b_perceptual.is_some() {
+                RenderingIntent::Perceptual
+            } else {
+                RenderingIntent::Saturation
+            };
+            let options = TransformOptions {
+                rendering_intent: intent,
+                ..Default::default()
+            };
+            if let Ok(transform) = profile.create_transform_f32(
+                Layout::Rgb,
+                &ColorProfile::new_srgb(),
+                Layout::Rgb,
+                options,
+            ) {
+                return Some(ColorSpace::IccRgbLut(IccRgbLut(transform)));
+            }
+        }
+    }
 
     if expected_n == 1 && cs_sig == b"GRAY" && pcs_sig == b"XYZ " {
         let ktrc = parse_icc_trc(find_tag(b"kTRC")?)?;
@@ -489,6 +541,38 @@ pub fn parse_icc_profile(icc: &[u8], expected_n: i64) -> Option<ColorSpace> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_icc_profile;
+
+    #[test]
+    fn converts_rgb_through_an_icc_lab_lookup_table() {
+        use moxcms::{ColorProfile, DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse, Matrix3d};
+
+        let mut profile = ColorProfile::new_srgb();
+        profile.pcs = DataColorSpace::Lab;
+        profile.lut_a_to_b_perceptual = Some(LutWarehouse::Lut(LutDataType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            num_clut_grid_points: 2,
+            matrix: Matrix3d::IDENTITY,
+            num_input_table_entries: 2,
+            num_output_table_entries: 2,
+            input_table: LutStore::Store16([0, u16::MAX].repeat(3)),
+            // Map every input to neutral mid-lightness Lab.
+            clut_table: LutStore::Store16([32768, 32768, 32768].repeat(8)),
+            output_table: LutStore::Store16([0, u16::MAX].repeat(3)),
+            lut_type: LutType::Lut16,
+        }));
+        let cs = parse_icc_profile(&profile.encode().unwrap(), 3).unwrap();
+        for sample in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+            for channel in cs.to_rgb(&sample) {
+                assert!((channel - 0.466).abs() < 0.03, "channel: {channel}");
+            }
+        }
+    }
 }
 
 pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {

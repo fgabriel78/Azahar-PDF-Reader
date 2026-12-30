@@ -8,12 +8,22 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Written in pure, 100% memory-safe Rust (no `unsafe` code and no C/C++ dependencies like MuPDF or PDFium).
   - Checked arithmetic and defensive limits against malformed/hostile PDFs (cyclic `/Pages` trees, cyclic `/Prev` chains, decompression bombs, deep nesting).
   - Parser for classic `xref` tables, hybrid (`/XRefStm`), cross-reference streams (PDF 1.5+), and `ObjStm`.
+  - Recovers compressed objects from the final cross-reference stream when a damaged `startxref` points to a missing section.
+  - Lazy lookup for large page trees, with a bounded index that retains page-tree metadata independently of decoded object streams.
+  - Large Flate images drawn at small sizes can be downsampled while decoding and reused across repeated placements within the existing image cache budget.
+  - RGB ICC color spaces support matrix-based profiles and embedded color lookup tables, including scanner profiles with a Lab connection space.
   - Stream filters: `FlateDecode` (via `flate2`/`zlib-rs`, with TIFF and PNG predictors), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (custom G3 1-D and G4 2-D), `JBIG2Decode` (via `hayro-jbig2`), `JPXDecode` (via `hayro-jpeg2000`), and `DCTDecode` (JPEG).
   - Standard RC4-40/128 and AES-128-CBC decryption (V1–V4 / R2–R4).
   - `f64` geometry, adaptive Bézier subdivision, zero-length round-cap strokes (`helipuerto`), subpixel dash ink-duty proportion (`guiones`), chained clip masks in parallel batches (`ClipMask`), isolated and non-isolated transparency groups (including nested knockout), and PDF blend modes.
   - Analytical rasterizer with 4× vertical supersampling and parallel band rendering via `rayon`.
+  - Dashed strokes preserve the configured line join when a dash crosses a path vertex.
   - Type 1–7 shadings (Function-based, Axial, Radial, Free-Form, Lattice, Coons, and Tensor-Product) and a bounded PostScript Type 4 compiler/VM.
   - Embedded TrueType/OpenType/CFF/Type 1/Type 3 fonts (`ttf-parser`), 14 standard fonts (`pdf-standard-fonts`, derived from PDFium), system font fallback, and annotation appearance painting (`/AP /N`, including visible signature stamps).
+  - Embedded font support includes legacy Cyrillic and Greek glyph names, CID-keyed OpenType CFF fonts, and subtraction, division, and negation in Type 2 charstrings.
+  - Uses the standard Symbol encoding, prefers matching Arial Black and bold italic serif and sans-serif system fonts when available, and composites uniformly filled translucent text as a unit when text knockout (`/TK`) is enabled.
+  - Uses StandardEncoding for non-symbolic, unembedded TrueType fonts when no base encoding is specified.
+  - Type 0 fonts support inherited embedded and bundled Adobe CJK CMaps, mixed one- to four-byte character codes, supplementary Unicode in `/ToUnicode` maps, and per-CID vertical metrics (`/W2`).
+  - Adobe-Japan1 font substitution maps proportional Roman character IDs to Unicode even without an embedded font or `/ToUnicode`.
 
 - **PDF-Arena adapter (`azahar-arena`)**
   - Implements the exact `medir/adaptadores/comun.h` protocol (`motor`, `abrir`, `pagina`, `P6` PPM output outside the timer).

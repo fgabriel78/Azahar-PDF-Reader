@@ -816,6 +816,7 @@ fn apply_dashes(
         };
 
         let mut hit_limit = false;
+        let mut continuing_dash = false;
         for i in 0..seg_count {
             if hit_limit {
                 break;
@@ -831,6 +832,7 @@ fn apply_dashes(
             let (start_len, end_len) = if let Some(bb) = user_clip {
                 match clip_segment_aabb(p0, p1, bb) {
                     None => {
+                        continuing_dash = false;
                         advance_dash(seg_len, &pattern, period, &mut pat_idx, &mut pat_rem, &mut is_on);
                         continue;
                     }
@@ -840,6 +842,7 @@ fn apply_dashes(
                 (0.0, seg_len)
             };
             if start_len > 0.0 {
+                continuing_dash = false;
                 advance_dash(start_len, &pattern, period, &mut pat_idx, &mut pat_rem, &mut is_on);
             }
             let ux = dx / seg_len;
@@ -854,20 +857,22 @@ fn apply_dashes(
                 let s0 = (p0.0 + ux * walked, p0.1 + uy * walked);
                 let s1 = (p0.0 + ux * (walked + step), p0.1 + uy * (walked + step));
                 if is_on {
-                    if step > 1e-9 {
+                    if !continuing_dash {
                         out.move_to(s0.0, s0.1);
+                    }
+                    if step > 1e-9 {
                         out.line_to(s1.0, s1.1, limits)?;
-                        total_emitted += 1;
+                        continuing_dash = true;
                     } else {
                         // Zero-length dash (`[0 gap] d` with round cap paints dots — `puntos`).
-                        out.move_to(s0.0, s0.1);
                         out.line_to(s0.0, s0.1, limits)?;
-                        total_emitted += 1;
                     }
+                    total_emitted += 1;
                 }
                 walked += step;
                 pat_rem -= step;
                 if pat_rem <= 1e-9 {
+                    continuing_dash = false;
                     pat_idx = (pat_idx + 1) % pattern.len();
                     pat_rem = pattern[pat_idx];
                     is_on = pat_idx % 2 == 0;
@@ -878,6 +883,7 @@ fn apply_dashes(
                 }
             }
             if !hit_limit && end_len < seg_len {
+                continuing_dash = false;
                 advance_dash(
                     seg_len - end_len,
                     &pattern,

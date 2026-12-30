@@ -403,7 +403,7 @@ fn parse_xref_stream_file(
 /// Parse classic xref tables, hybrid `/XRefStm`, and PDF 1.5+ xref streams following `/Prev`.
 pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
     let Some(start) = find_startxref(data) else {
-        return scan_objects_fallback(data, limits);
+        return recover_xref(data, limits);
     };
 
     let mut entries = XrefEntries::new();
@@ -423,7 +423,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
         let off_usize = off as usize;
         if off_usize >= data.len() {
             if is_first {
-                return scan_objects_fallback(data, limits);
+                return recover_xref(data, limits);
             }
             break;
         }
@@ -449,7 +449,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
                 }
                 Err(_) => {
                     if is_first {
-                        return scan_objects_fallback(data, limits);
+                        return recover_xref(data, limits);
                     }
                     None
                 }
@@ -472,7 +472,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
                 }
                 Err(_) => {
                     if is_first {
-                        return scan_objects_fallback(data, limits);
+                        return recover_xref(data, limits);
                     }
                     None
                 }
@@ -483,7 +483,7 @@ pub fn load_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
     }
 
     let Some(final_trailer) = trailer else {
-        return scan_objects_fallback(data, limits);
+        return recover_xref(data, limits);
     };
 
     Ok(XrefTable {
@@ -743,8 +743,17 @@ fn parse_xref_stream(
 
 /// Fallback linear scan for PDFs with missing or slightly broken `startxref`.
 pub fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> {
+    scan_objects(data, limits, false)
+}
+
+fn recover_xref(data: &[u8], limits: &Limits) -> Result<XrefTable> {
+    scan_objects(data, limits, true)
+}
+
+fn scan_objects(data: &[u8], limits: &Limits, recover_stream: bool) -> Result<XrefTable> {
     let mut entries = XrefEntries::new();
     let mut trailer = Dict::new();
+    let mut last_object = None;
     let mut i = 0usize;
     while i < data.len() {
         if data[i].is_ascii_digit() {
@@ -765,6 +774,7 @@ pub fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> 
                         (std::str::from_utf8(num_slice), std::str::from_utf8(&data[g_start..k]))
                     {
                         if let (Ok(num), Ok(gen)) = (num_s.parse::<u32>(), gen_s.parse::<u16>()) {
+                            last_object = Some((start, k + 4));
                             entries.insert(
                                 num,
                                 XrefEntry::InUse {
@@ -800,6 +810,40 @@ pub fn scan_objects_fallback(data: &[u8], limits: &Limits) -> Result<XrefTable> 
     }
     if entries.is_empty() {
         return Err(PdfError::MissingXref);
+    }
+    // A damaged startxref can point at a removed linearization section while
+    // the final xref stream still has the only index of compressed objects.
+    if let Some((offset, body)) = last_object.filter(|_| recover_stream) {
+        let mut lex = Lexer::new(data, body, limits);
+        if let Ok(PdfObject::Dict(dict)) = lex.parse_object(0) {
+            if dict.get("Type").and_then(|o| o.as_name()) == Some("XRef") {
+                let mut recovered = XrefEntries::new();
+                if let Ok(mut stream_trailer) = parse_xref_stream(data, offset, &mut recovered, limits) {
+                    // The main xref of a linearized PDF may omit objects from
+                    // its first-page section. Keep the scanned offsets for those.
+                    for (num, entry) in entries.dense.into_iter().enumerate() {
+                        if let Some(entry) = entry {
+                            recovered.insert_if_absent(num as u32, entry);
+                        }
+                    }
+                    for (num, entry) in entries.sparse {
+                        recovered.insert_if_absent(num, entry);
+                    }
+                    if recovered.len() > limits.max_objects {
+                        return Err(PdfError::LimitExceeded("recovered xref objects"));
+                    }
+                    for (key, value) in trailer {
+                        stream_trailer.entry(key).or_insert(value);
+                    }
+                    return Ok(XrefTable {
+                        entries: recovered,
+                        trailer: stream_trailer,
+                        last_startxref: offset as u64,
+                        used_xref_stream: true,
+                    });
+                }
+            }
+        }
     }
     Ok(XrefTable {
         entries,

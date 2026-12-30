@@ -536,6 +536,7 @@ dependencies = [
  "hayro-jpeg2000",
  "jpeg-decoder",
  "md-5",
+ "moxcms",
  "pdf-standard-fonts",
  "rayon",
  "sha2 0.10.9",

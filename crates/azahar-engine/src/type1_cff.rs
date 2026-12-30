@@ -182,8 +182,11 @@ impl CffOrType1Font {
     }
 
     pub fn outline_cid(&self, cid: u16) -> Option<Path> {
-        if let Some(p) = self.glyphs_by_cid.get(&cid) {
-            return Some(p.clone());
+        if let Some(path) = self.glyphs_by_cid.get(&cid) {
+            return Some(path.clone());
+        }
+        if self.is_cid {
+            return self.glyphs_by_cid.get(&0).cloned();
         }
         self.glyphs_by_gid.get(cid as usize).cloned()
     }
@@ -354,7 +357,10 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
             local_subrs: lsubrs,
             global_subrs: &gsubrs,
         };
-        let _ = runner.exec_type2(cs, 0);
+        if runner.exec_type2(cs, 0).is_none() {
+            font.glyphs_by_gid.push(Path::new());
+            continue;
+        }
         if let Some(req) = runner.seac {
             seac_fixups.push((gid, req));
         }
@@ -927,9 +933,9 @@ impl<'a> CharStringRunner<'a> {
                 10 => {
                     if let Some(idx) = self.stack.pop() {
                         let bias = subr_bias(self.local_subrs.len());
-                        let real = idx as isize + bias;
-                        if real >= 0 && (real as usize) < self.local_subrs.len() {
-                            self.exec_type2(self.local_subrs[real as usize], depth + 1);
+                        let real = (idx as isize).checked_add(bias)?;
+                        if let Some(subr) = self.local_subrs.get(real as usize) {
+                            self.exec_type2(subr, depth + 1)?;
                         }
                     }
                     i += 1;
@@ -939,6 +945,18 @@ impl<'a> CharStringRunner<'a> {
                     let sub = cs.get(i + 1).copied().unwrap_or(0);
                     i += 2;
                     match sub {
+                        11 | 12 => {
+                            let rhs = self.stack.pop()?;
+                            let lhs = self.stack.last_mut()?;
+                            *lhs = if sub == 11 { *lhs - rhs } else { *lhs / rhs };
+                            if !lhs.is_finite() {
+                                return None;
+                            }
+                        }
+                        14 => {
+                            let operand = self.stack.last_mut()?;
+                            *operand = -*operand;
+                        }
                         34 if self.stack.len() >= 7 => {
                             // hflex
                             let s = std::mem::take(&mut self.stack);
@@ -1087,9 +1105,9 @@ impl<'a> CharStringRunner<'a> {
                 29 => {
                     if let Some(idx) = self.stack.pop() {
                         let bias = subr_bias(self.global_subrs.len());
-                        let real = idx as isize + bias;
-                        if real >= 0 && (real as usize) < self.global_subrs.len() {
-                            self.exec_type2(self.global_subrs[real as usize], depth + 1);
+                        let real = (idx as isize).checked_add(bias)?;
+                        if let Some(subr) = self.global_subrs.get(real as usize) {
+                            self.exec_type2(subr, depth + 1)?;
                         }
                     }
                     i += 1;
@@ -1790,4 +1808,57 @@ fn parse_name_rd(s: &[u8]) -> Option<(usize, usize)> {
         i += 1;
     }
     Some((n_bytes, i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cid_keyed_cff_does_not_treat_an_unmapped_cid_as_a_gid() {
+        let mut glyph = Path::new();
+        glyph.move_to(0.0, 0.0);
+        let _ = glyph.line_to(1.0, 1.0, &Limits::default());
+        let font = CffOrType1Font {
+            is_cid: true,
+            glyphs_by_cid: HashMap::from([(0, Path::new()), (300, glyph.clone())]),
+            glyphs_by_gid: vec![Path::new(), glyph],
+            ..Default::default()
+        };
+        assert!(!font.outline_cid(300).unwrap().is_empty());
+        assert!(font.outline_cid(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn type2_arithmetic_preserves_earlier_path_operands() {
+        let limits = Limits::default();
+        let mut runner = CharStringRunner {
+            path: Path::new(),
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            stack: Vec::new(),
+            ps_stack: Vec::new(),
+            flex_pts: Vec::new(),
+            in_flex: false,
+            n_stems: 0,
+            has_width: false,
+            glyph_width: None,
+            ops: 0,
+            seac: None,
+            limits: &limits,
+            local_subrs: &[],
+            global_subrs: &[],
+        };
+        let cs = [
+            139, 139, 21, // 0 0 rmoveto
+            153, 143, 12, 11, 160, 142, 12, 12, 5, // (14 - 4) (21 / 3) rlineto
+            142, 12, 14, 141, 5, // -3 2 rlineto
+            14,
+        ];
+        assert_eq!(runner.exec_type2(&cs, 0), Some(()));
+        assert_eq!((runner.x, runner.y), (7.0, 9.0));
+        assert!(runner.path.total_points() >= 3);
+        assert!(runner.exec_type2(&[140, 139, 12, 12], 0).is_none());
+    }
 }

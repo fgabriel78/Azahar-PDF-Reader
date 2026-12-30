@@ -250,10 +250,43 @@ struct CachedObjStm {
     offsets: Vec<usize>,
 }
 
+impl CachedObjStm {
+    fn object_bytes(&self, index: usize) -> Option<&[u8]> {
+        let start = self.first.checked_add(*self.offsets.get(index)?)?;
+        let end = self
+            .offsets
+            .get(index + 1)
+            .map_or(self.raw.len(), |&off| self.first.saturating_add(off));
+        self.raw.get(start..end)
+    }
+}
+
+type PlainPages = (Option<ObjRef>, usize);
+type ObjStmPageIndex = Box<[(usize, PlainPages)]>;
+
+// Reserve part of the existing cache budget for compact page-tree lookups.
+const OBJSTM_PAGE_INDEX_BYTES: usize = 40 * 1024 * 1024;
+const OBJSTM_RAW_CACHE_BYTES: usize = 128 * 1024 * 1024 - OBJSTM_PAGE_INDEX_BYTES;
+
 #[derive(Default)]
 struct ObjStmCache {
     map: HashMap<u32, Arc<CachedObjStm>>,
     total_bytes: usize,
+    page_indexes: HashMap<u32, ObjStmPageIndex>,
+    page_index_bytes: usize,
+}
+
+impl ObjStmCache {
+    fn index_pages(&mut self, stream: u32, entries: ObjStmPageIndex) {
+        let bytes = std::mem::size_of_val(entries.as_ref())
+            + std::mem::size_of::<(u32, ObjStmPageIndex)>();
+        if self.page_index_bytes + bytes <= OBJSTM_PAGE_INDEX_BYTES {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.page_indexes.entry(stream) {
+                slot.insert(entries);
+                self.page_index_bytes += bytes;
+            }
+        }
+    }
 }
 
 /// Loaded PDF document backed by an immutable byte buffer or lazy random-access file.
@@ -397,8 +430,7 @@ impl Document {
                     doc.lazy_pages = None;
                     {
                         let mut c = doc.objstm_cache.lock().unwrap();
-                        c.map.clear();
-                        c.total_bytes = 0;
+                        *c = ObjStmCache::default();
                     }
                     if doc.init_pages().is_err() || doc.page_count() == 0 {
                         if let Some(root) = scanned.trailer.get("Root").cloned() {
@@ -683,7 +715,10 @@ impl Document {
         let raw_len = raw.len();
         let entry = Arc::new(CachedObjStm { raw, first, offsets });
         let mut cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.total_bytes.saturating_add(raw_len) > 128 * 1024 * 1024 {
+        if let Some(existing) = cache.map.get(&stm_num) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        if cache.total_bytes.saturating_add(raw_len) > OBJSTM_RAW_CACHE_BYTES {
             cache.map.clear();
             cache.total_bytes = 0;
         }
@@ -1162,35 +1197,27 @@ impl Document {
     /// `/Type /Pages` node with NO inherited attribute overrides (`/MediaBox`, `/CropBox`,
     /// `/Rotate`, `/Resources`) and return `(obj_ref, count)`.
     fn fast_peek_plain_pages_child(&self, r: ObjRef) -> Option<(ObjRef, usize)> {
-        let (_, cnt, _) = self.fast_scan_plain_pages_dict(r)?;
+        let (_, cnt) = self.fast_scan_plain_pages_dict(r)?;
         Some((r, cnt))
     }
 
     /// Given a plain `/Pages` node `r` with `/Kids [k0 k1]` and no inherited attribute overrides,
     /// peek `k1` and return `(k1, k1_count)` if `k1` is also a plain `/Pages` node.
     fn fast_advance_plain_pages(&self, r: ObjRef) -> Option<(ObjRef, usize)> {
-        let (k1_opt, _, _) = self.fast_scan_plain_pages_dict(r)?;
+        let (k1_opt, _) = self.fast_scan_plain_pages_dict(r)?;
         let k1 = k1_opt?;
-        let (_, k1_cnt, _) = self.fast_scan_plain_pages_dict(k1)?;
+        let (_, k1_cnt) = self.fast_scan_plain_pages_dict(k1)?;
         Some((k1, k1_cnt))
     }
 
     /// Scan a raw `/Pages` dictionary slice without allocating a `HashMap`.
-    /// Returns `Some((second_kid_ref, count, has_two_kids))` ONLY when the object is a direct
+    /// Returns `Some((second_kid_ref, count))` ONLY when the object is a direct
     /// `/Type /Pages` dictionary containing NO `/MediaBox`, `/CropBox`, `/Rotate`, or `/Resources`.
-    fn fast_scan_plain_pages_dict(&self, r: ObjRef) -> Option<(Option<ObjRef>, usize, bool)> {
+    fn fast_scan_plain_pages_dict(&self, r: ObjRef) -> Option<PlainPages> {
         let entry = *self.xref.entries.get(&r.num)?;
         match entry {
             XrefEntry::Compressed { obj_stm, index } => {
-                let stm = self.get_cached_objstm(obj_stm).ok()??;
-                let &off = stm.offsets.get(index)?;
-                let start = stm.first.saturating_add(off).min(stm.raw.len());
-                let end = stm
-                    .offsets
-                    .get(index + 1)
-                    .map(|&no| stm.first.saturating_add(no).min(stm.raw.len()))
-                    .unwrap_or(stm.raw.len());
-                parse_plain_pages_slice(&stm.raw[start..end])
+                self.fast_scan_objstm_pages(obj_stm, index)
             }
             XrefEntry::InUse { offset, .. } => {
                 let start = offset as usize;
@@ -1210,6 +1237,33 @@ impl Document {
             }
             XrefEntry::Free => None,
         }
+    }
+
+    fn fast_scan_objstm_pages(&self, stream: u32, index: usize) -> Option<PlainPages> {
+        let remaining = {
+            let cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = cache.page_indexes.get(&stream) {
+                let pos = entries.binary_search_by_key(&index, |&(i, _)| i).ok()?;
+                return Some(entries[pos].1);
+            }
+            (OBJSTM_PAGE_INDEX_BYTES - cache.page_index_bytes)
+                .checked_sub(std::mem::size_of::<(u32, ObjStmPageIndex)>())
+        };
+        let stm = self.get_cached_objstm(stream).ok()??;
+        let result = parse_plain_pages_slice(stm.object_bytes(index)?);
+        if remaining.is_some_and(|bytes| {
+            stm.offsets.len() <= bytes / std::mem::size_of::<(usize, PlainPages)>()
+        }) && stm.offsets.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            // Deep page trees can jump between object streams. Keep the page metadata
+            // after the much larger decoded streams have been evicted.
+            let entries = (0..stm.offsets.len())
+                .filter_map(|i| Some((i, parse_plain_pages_slice(stm.object_bytes(i)?)?)))
+                .collect();
+            let mut cache = self.objstm_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.index_pages(stream, entries);
+        }
+        result
     }
 
     /// Iterative traversal of the `/Pages` tree (safe against cycles and extreme depth).
@@ -1624,11 +1678,11 @@ fn merge_resources(base: &mut Dict, child: &Dict) {
 }
 
 /// Zero-alloc scanner for a plain `/Type /Pages` dictionary byte slice.
-/// Returns `Some((second_kid_ref_if_two_kids, count, has_two_kids))` ONLY when the dictionary
+/// Returns `Some((second_kid_ref_if_two_kids, count))` ONLY when the dictionary
 /// has `/Type /Pages`, an integer `/Count`, direct `/Kids [r0 r1]`, and NO inherited attribute
 /// keys (`/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`). Returns `None` on anything unusual
 /// so callers fall back to full `Lexer::parse_object`.
-fn parse_plain_pages_slice(bytes: &[u8]) -> Option<(Option<ObjRef>, usize, bool)> {
+fn parse_plain_pages_slice(bytes: &[u8]) -> Option<PlainPages> {
     let mut p = 0usize;
     let len = bytes.len();
     while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
@@ -1642,7 +1696,6 @@ fn parse_plain_pages_slice(bytes: &[u8]) -> Option<(Option<ObjRef>, usize, bool)
     let mut is_pages = false;
     let mut count: Option<usize> = None;
     let mut second_kid: Option<ObjRef> = None;
-    let mut two_kids = false;
 
     let skip_ws = |b: &[u8], i: &mut usize| {
         while *i < b.len() {
@@ -1770,7 +1823,6 @@ fn parse_plain_pages_slice(bytes: &[u8]) -> Option<(Option<ObjRef>, usize, bool)
                 }
                 if n_refs == 2 {
                     second_kid = refs[1];
-                    two_kids = true;
                 }
             }
             b"Parent" => {
@@ -1791,8 +1843,38 @@ fn parse_plain_pages_slice(bytes: &[u8]) -> Option<(Option<ObjRef>, usize, bool)
     }
 
     if is_pages {
-        Some((second_kid, count?, two_kids))
+        Some((second_kid, count?))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_page_index_survives_decoded_stream_eviction() {
+        let doc = Document::from_bytes(Arc::new(crate::build_simple_pdf(100.0, 100.0, b"")))
+            .unwrap();
+        let first = b"<< /Type /Pages /Kids [11 0 R 12 0 R] /Count 3 >>";
+        let second = b"<< /Type /Pages /Kids [13 0 R] /Count 1 >>";
+        let inherited = b"<< /Type /Pages /Kids [14 0 R] /Count 1 /Rotate 90 >>";
+        let raw = [first.as_slice(), second.as_slice(), inherited.as_slice()].concat();
+        let stm = Arc::new(CachedObjStm {
+            raw,
+            first: 0,
+            offsets: vec![0, first.len(), first.len() + second.len()],
+        });
+        let stream = 100;
+        doc.objstm_cache.lock().unwrap().map.insert(stream, stm);
+
+        assert_eq!(
+            doc.fast_scan_objstm_pages(stream, 0),
+            Some((Some(ObjRef::new(12, 0)), 3))
+        );
+        doc.objstm_cache.lock().unwrap().map.clear();
+        assert_eq!(doc.fast_scan_objstm_pages(stream, 1), Some((None, 1)));
+        assert_eq!(doc.fast_scan_objstm_pages(stream, 2), None);
     }
 }

@@ -5,7 +5,7 @@ use crate::color::{lum, BlendMode, ColorSpace};
 use crate::document::{Document, PageEntry};
 use crate::filter::{decode_jpeg_with_options, decode_jpx, extract_filters};
 use crate::font::{
-    glyph_name_to_char, mac_roman_decode, parse_cid_cmap, parse_tounicode_cmap,
+    glyph_name_to_char, load_cid_cmap, mac_roman_decode, parse_tounicode_cmap, parse_vertical_widths,
     standard_encoding_name, win_ansi_decode, win_ansi_name, zapf_dingbats_decode,
     zapf_dingbats_name, LoadedFont,
 };
@@ -46,8 +46,10 @@ struct CachedImage {
     smask: Option<Arc<DecodedSMask>>,
 }
 
-type GlyphMaskKey = (u64, u16, u8, [u32; 4], u8, u8);
-type GlyphStrokePathKey = (u64, u16, u8, [u32; 4], u64);
+type ImageCacheKey = (ObjRef, u64, Option<(u32, u32)>);
+
+type GlyphMaskKey = (u64, u32, u8, [u32; 4], u8, u8);
+type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
 
 #[derive(Default)]
 pub(crate) struct RenderCache {
@@ -60,7 +62,7 @@ pub(crate) struct RenderCache {
     glyph_masks: HashMap<GlyphMaskKey, CachedGlyphMask>,
     glyph_masks_bytes: usize,
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
-    images: HashMap<(ObjRef, u64), Arc<CachedImage>>,
+    images: HashMap<ImageCacheKey, Arc<CachedImage>>,
     images_bytes: usize,
     oc_cache: HashMap<(u64, String), bool>,
     default_cs_scope: Option<u64>,
@@ -196,6 +198,7 @@ struct GraphicsState {
     horiz_scale: f64,
     leading: f64,
     text_render_mode: i64,
+    text_knockout: bool,
     text_rise: f64,
 }
 
@@ -222,6 +225,7 @@ impl Default for GraphicsState {
             horiz_scale: 100.0,
             leading: 0.0,
             text_render_mode: 0,
+            text_knockout: true,
             text_rise: 0.0,
         }
     }
@@ -293,6 +297,7 @@ pub(crate) fn render_page_internal(
             in_pattern_mean: false,
             in_compat: false,
             text_clip_path: Path::new(),
+            text_fill_path: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -379,6 +384,7 @@ pub(crate) fn extract_page_text_internal(
             in_pattern_mean: false,
             in_compat: false,
             text_clip_path: Path::new(),
+            text_fill_path: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -629,6 +635,7 @@ fn render_annotations(
             in_pattern_mean: false,
                         in_compat: false,
                         text_clip_path: Path::new(),
+                        text_fill_path: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
@@ -695,6 +702,7 @@ fn render_annotations(
             in_pattern_mean: false,
             in_compat: false,
             text_clip_path: Path::new(),
+            text_fill_path: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -762,6 +770,7 @@ struct Interpreter<'a> {
     in_pattern_mean: bool,
     in_compat: bool,
     text_clip_path: Path,
+    text_fill_path: Option<Path>,
     oc_stack: Vec<bool>,
     type3_d0_mode: bool,
     type3_saw_d0: bool,
@@ -1207,6 +1216,7 @@ impl<'a> Interpreter<'a> {
                 self.drain_stream_buffer(&mut buf, &mut operands, resources, true)?;
             }
             self.flush_pending_clip_fill();
+            self.flush_text_fill();
             return Ok(());
         }
 
@@ -1256,6 +1266,7 @@ impl<'a> Interpreter<'a> {
         }
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
         self.exec_stream_slice(data, &mut operands, resources, true)?;
+        self.flush_text_fill();
         self.flush_pending_clip_fill();
         Ok(())
     }
@@ -1350,7 +1361,9 @@ impl<'a> Interpreter<'a> {
                             continue;
                         }
                     }
-                } else if b.is_ascii_alphabetic() {
+                } else if b.is_ascii_alphabetic()
+                    && self.text_fill_path.as_ref().is_none_or(Path::is_empty)
+                {
                     let b1 = if pos + 1 < len { data[pos + 1] } else { b' ' };
                     if is_ws_or_delim(b1) {
                         let handled = match b {
@@ -1611,6 +1624,7 @@ impl<'a> Interpreter<'a> {
                         return Err(PdfError::LimitExceeded("content stream operator count"));
                     }
                     if op_bytes == b"BI" {
+                        self.flush_text_fill();
                         self.flush_pending_clip_fill();
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
@@ -1756,6 +1770,9 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
+        if !matches!(op, "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'" | "\"") {
+            self.flush_text_fill();
+        }
         match op {
             // Marked content / Optional Content Layers (OCG / OCMD)
             "BMC" => {
@@ -2127,8 +2144,10 @@ impl<'a> Interpreter<'a> {
                 self.text_matrix = IDENTITY_MAT;
                 self.text_line_matrix = IDENTITY_MAT;
                 self.text_clip_path.clear();
+                self.text_fill_path = Some(Path::new());
             }
             "ET" => {
+                self.text_fill_path = None;
                 if !self.text_clip_path.is_empty() {
                     let cp = std::mem::take(&mut self.text_clip_path);
                     self.apply_clip_path(&cp, FillRule::NonZero);
@@ -3227,6 +3246,9 @@ impl<'a> Interpreter<'a> {
         if let Some(ca) = d.get("CA").and_then(|o| o.as_f64()) {
             self.gstate.stroke_alpha = ca.clamp(0.0, 1.0) as f32;
         }
+        if let Some(tk) = d.get("TK").and_then(|o| o.as_bool()) {
+            self.gstate.text_knockout = tk;
+        }
         if let Some(bm) = d.get("BM") {
             match bm {
                 PdfObject::Name(n) => {
@@ -3540,6 +3562,7 @@ impl<'a> Interpreter<'a> {
             in_pattern_mean: self.in_pattern_mean,
             in_compat: false,
             text_clip_path: Path::new(),
+            text_fill_path: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -3876,6 +3899,7 @@ impl<'a> Interpreter<'a> {
                                                 in_pattern_mean: false,
                                                 in_compat: false,
                                                 text_clip_path: Path::new(),
+                                                text_fill_path: None,
                                                 oc_stack: Vec::new(),
                                                 type3_d0_mode: paint_type == 2,
                                                 type3_saw_d0: false,
@@ -4075,6 +4099,7 @@ form_pixels: self.form_pixels,
                                         in_pattern_mean: self.in_pattern_mean,
                                         in_compat: false,
                                         text_clip_path: Path::new(),
+                                        text_fill_path: None,
                                         oc_stack: Vec::new(),
                                         type3_d0_mode: paint_type == 2,
                                         type3_saw_d0: false,
@@ -4338,6 +4363,7 @@ form_pixels: self.form_pixels,
                                     in_pattern_mean: self.in_pattern_mean,
                                     in_compat: false,
                                     text_clip_path: Path::new(),
+                                    text_fill_path: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: paint_type == 2,
                                     type3_saw_d0: false,
@@ -4584,6 +4610,7 @@ form_pixels: self.form_pixels,
                                             in_pattern_mean: self.in_pattern_mean,
                                             in_compat: false,
                                             text_clip_path: Path::new(),
+                                            text_fill_path: None,
                                             oc_stack: Vec::new(),
                                             type3_d0_mode: paint_type == 2,
                                             type3_saw_d0: false,
@@ -5102,6 +5129,8 @@ form_pixels: self.form_pixels,
         font.has_explicit_encoding = fdict.get("Encoding").is_some();
         let lower_base = base_font.to_ascii_lowercase();
         let is_dingbats = lower_base.contains("zapfdingbat") || lower_base.contains("dingbat");
+        let symbol = (!font.is_embedded && lower_base == "symbol")
+            .then_some(pdf_standard_fonts::StandardFont::Symbol);
 
         // Determine base encoding name from /Encoding (or /BaseEncoding in an Encoding dict).
         let enc_resolved = fdict.get("Encoding").and_then(|o| self.doc.resolve(o).ok());
@@ -5109,7 +5138,13 @@ form_pixels: self.form_pixels,
             Some(PdfObject::Name(n)) => Some(n.as_str()),
             Some(PdfObject::Dict(d)) => d.get("BaseEncoding").and_then(|o| o.as_name()),
             _ => None,
-        };
+        }
+        .or_else(|| {
+            (!font.is_embedded
+                && !is_symbolic
+                && fdict.get("Subtype").and_then(|o| o.as_name()) == Some("TrueType"))
+            .then_some("StandardEncoding")
+        });
 
         // 1. Seed base encoding names & Unicode chars.
         if is_dingbats {
@@ -5157,7 +5192,14 @@ form_pixels: self.form_pixels,
                     }
                 }
                 _ => {
-                    if let Some(ref cff) = font.cff_or_t1 {
+                    if let Some(face) = symbol {
+                        if let Some(table) = face.encoding_table() {
+                            for &(b, name) in table {
+                                font.code_names.insert(b, name.to_owned());
+                                font.code_to_char[b as usize] = face.glyph_name_to_char(name);
+                            }
+                        }
+                    } else if let Some(ref cff) = font.cff_or_t1 {
                         for (&b, name) in &cff.builtin_encoding {
                             font.code_names.insert(b, name.clone());
                             if let Some(ch) = glyph_name_to_char(name) {
@@ -5183,7 +5225,9 @@ form_pixels: self.form_pixels,
                             PdfObject::Name(n) => {
                                 if cur < 256 {
                                     font.code_names.insert(cur as u8, n.clone());
-                                    font.code_to_char[cur as usize] = glyph_name_to_char(n);
+                                    font.code_to_char[cur as usize] = symbol
+                                        .and_then(|face| face.glyph_name_to_char(n))
+                                        .or_else(|| glyph_name_to_char(n));
                                     cur += 1;
                                 }
                             }
@@ -5234,19 +5278,25 @@ form_pixels: self.form_pixels,
         font.is_cid = true;
 
         let mut is_vert = false;
+        let mut vertical_widths = Vec::new();
         let mut is_shift_jis = false;
         let mut is_euc_jp = false;
         let mut is_gbk_euc = false;
         let mut is_adobe_uni_cmap = false;
-        let mut is_identity_cmap = false;
+        let mut has_named_cmap = false;
         let mut is_japan1_ordering = false;
         let mut cjk_ordering: Option<Vec<u8>> = None;
         let mut embedded_cmap = None;
-        let mut predefined_cmap_name: Option<String> = None;
+        let mut predefined_cmap = None;
         if let Some(enc_obj) = fdict.get("Encoding") {
             match self.doc.resolve(enc_obj) {
                 Ok(PdfObject::Name(n)) => {
-                    is_vert = n.ends_with("-V");
+                    has_named_cmap = true;
+                    if !matches!(n.as_str(), "Identity-H" | "Identity-V") {
+                        predefined_cmap = crate::font::predefined_cjk_cmap(&n);
+                    }
+                    is_vert = predefined_cmap.as_ref().and_then(|cmap| cmap.vertical)
+                        .unwrap_or_else(|| n.ends_with("-V"));
                     if n.contains("RKSJ") {
                         is_shift_jis = true;
                     }
@@ -5260,9 +5310,6 @@ form_pixels: self.form_pixels,
                     {
                         is_gbk_euc = true;
                     }
-                    if n == "Identity-H" || n == "Identity-V" {
-                        is_identity_cmap = true;
-                    }
                     if n.starts_with("UniJIS-")
                         || n.starts_with("UniKS-")
                         || n.starts_with("UniGB-")
@@ -5270,15 +5317,10 @@ form_pixels: self.form_pixels,
                     {
                         is_adobe_uni_cmap = true;
                     }
-                    predefined_cmap_name = Some(n);
                 }
-                Ok(PdfObject::Stream(ref stm)) => {
-                    if let Ok(cmap_bytes) = self.doc.decode_stream(stm, enc_obj.as_ref()) {
-                        embedded_cmap = Some(parse_cid_cmap(&cmap_bytes));
-                    }
-                    if stm.dict.get("WMode").and_then(|o| o.as_int()) == Some(1) {
-                        is_vert = true;
-                    }
+                Ok(PdfObject::Stream(_)) => {
+                    embedded_cmap = load_cid_cmap(self.doc, enc_obj);
+                    is_vert = embedded_cmap.as_ref().and_then(|cm| cm.vertical).unwrap_or(false);
                 }
                 _ => {}
             }
@@ -5318,6 +5360,11 @@ form_pixels: self.form_pixels,
                                 .unwrap_or([880.0, -1000.0]);
                             font.default_width = dw;
                             font.dw2 = dw2;
+                            if is_vert {
+                                if let Some(w2) = sdict.get("W2") {
+                                    vertical_widths = parse_vertical_widths(self.doc, w2);
+                                }
+                            }
                             let mut cid_widths = HashMap::new();
                             if let Some(w_obj) = sdict.get("W") {
                                 if let Ok(PdfObject::Array(w_arr)) = self.doc.resolve(w_obj) {
@@ -5427,12 +5474,16 @@ form_pixels: self.form_pixels,
                                                         64 * 1024 * 1024,
                                                     )
                                                 {
-                                                    if let Some(cff) =
-                                                        crate::type1_cff::parse_cff(
-                                                            &data,
-                                                            self.limits,
-                                                        )
-                                                    {
+                                                    let cff = if data.starts_with(b"OTTO") {
+                                                        ttf_parser::RawFace::parse(&data, 0)
+                                                            .ok()
+                                                            .and_then(|face| face.table(ttf_parser::Tag::from_bytes(b"CFF ")))
+                                                            .and_then(|table| crate::type1_cff::parse_cff(table, self.limits))
+                                                            .filter(|font| font.is_cid)
+                                                    } else {
+                                                        crate::type1_cff::parse_cff(&data, self.limits)
+                                                    };
+                                                    if let Some(cff) = cff {
                                                         let mut emb = LoadedFont::default();
                                                         emb.cff_or_t1 = Some(Arc::new(cff));
                                                         emb.is_embedded = true;
@@ -5520,6 +5571,7 @@ form_pixels: self.form_pixels,
             }
         }
         font.is_vertical = is_vert;
+        font.vertical_widths = vertical_widths;
         font.is_shift_jis = is_shift_jis;
         font.is_euc_jp = is_euc_jp;
         font.is_gbk_euc = is_gbk_euc;
@@ -5527,18 +5579,12 @@ form_pixels: self.form_pixels,
         font.is_adobe_japan1_cid = !font.is_embedded
             && is_japan1_ordering
             && !is_adobe_uni_cmap
-            && (is_identity_cmap
-                || embedded_cmap.is_some()
-                || predefined_cmap_name.is_some());
-        if let Some(cm) = embedded_cmap {
+            && (has_named_cmap || embedded_cmap.is_some());
+        if let Some(cm) = embedded_cmap.or(predefined_cmap) {
+            font.has_embedded_cmap = true;
             font.code_byte_lens = cm.code_byte_lens;
             font.cid_cmap = cm.cid_ranges;
-        } else if let Some(cm) = predefined_cmap_name
-            .as_deref()
-            .and_then(crate::font::predefined_cjk_cmap)
-        {
-            font.code_byte_lens = cm.code_byte_lens;
-            font.cid_cmap = cm.cid_ranges;
+            font.cid_notdef = cm.notdef_ranges;
         } else if is_shift_jis {
             // Predefined Adobe-Japan1 Shift-JIS codespace ranges (90ms-RKSJ-H/V).
             font.code_byte_lens = vec![
@@ -5549,6 +5595,26 @@ form_pixels: self.form_pixels,
             ];
         }
         font
+    }
+
+    fn flush_text_fill(&mut self) {
+        let Some(path) = self.text_fill_path.as_mut().filter(|path| !path.is_empty()) else {
+            return;
+        };
+        let path = std::mem::take(path);
+        let clip = self.effective_clip();
+        self.pixmap.fill_path_ex(
+            &path,
+            FillRule::NonZero,
+            self.gstate.fill_cs.to_rgb(&self.gstate.fill_color),
+            self.gstate.fill_alpha,
+            self.gstate.blend_mode,
+            clip.as_deref(),
+            self.knockout,
+            self.group_backdrop.as_deref(),
+            self.group_alpha.as_deref_mut(),
+            self.group_shape.as_deref_mut(),
+        );
     }
 
     fn draw_text_bytes(&mut self, bytes: &[u8], resources: &Dict) -> Result<()> {
@@ -5562,6 +5628,7 @@ form_pixels: self.form_pixels,
                 dict,
                 resources: font_res,
             } => {
+                self.flush_text_fill();
                 // Type 3 fonts can have arbitrary /FontMatrix scales (e.g. [1 0 0 1 0 0] with
                 // 0.12 Tf), so never apply LoadedFont subpixel culling before dispatching them.
                 return self.draw_type3_text(&dict, bytes, &font_res);
@@ -5599,11 +5666,13 @@ form_pixels: self.form_pixels,
                 let (code, adv_bytes) = font.next_code(bytes, i);
                 i += adv_bytes;
                 let ch = font.decode_code_with_len(code, adv_bytes);
-                let w0 = font.advance_width_with_len(code, adv_bytes, ch) / 1000.0;
+                let width = font.advance_width_with_len(code, adv_bytes, ch);
+                let w0 = width / 1000.0;
+                let vertical = is_vert.then(|| font.vertical_metrics(code, adv_bytes, width));
                 let mut t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
-                if is_vert {
-                    t_state[4] = -0.5 * w0 * tfs * th;
-                    t_state[5] = tr - (font.dw2[0] / 1000.0) * tfs;
+                if let Some([_, vx, vy]) = vertical {
+                    t_state[4] = -(vx / 1000.0) * tfs * th;
+                    t_state[5] = tr - (vy / 1000.0) * tfs;
                 }
                 let trm = mat_mul(mat_mul(t_state, self.text_matrix), self.gstate.ctm);
                 if !hidden {
@@ -5628,8 +5697,8 @@ form_pixels: self.form_pixels,
                 } else {
                     0.0
                 };
-                let advance = if is_vert {
-                    let ty = (font.dw2[1] / 1000.0) * tfs + self.gstate.char_space + space_adj;
+                let advance = if let Some([w1y, _, _]) = vertical {
+                    let ty = (w1y / 1000.0) * tfs + self.gstate.char_space + space_adj;
                     [1.0, 0.0, 0.0, 1.0, 0.0, ty]
                 } else {
                     let tx = (w0 * tfs + self.gstate.char_space + space_adj) * th;
@@ -5655,7 +5724,12 @@ form_pixels: self.form_pixels,
         let simple_fill_text = trm_mode == 0
             && self.gstate.fill_pattern.is_none()
             && !self.gstate.fill_cs.is_none();
+        let batch_fill = simple_fill_text
+            && self.gstate.text_knockout
+            && self.text_fill_path.is_some()
+            && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
         let can_glyph_cache = simple_fill_text
+            && !batch_fill
             && !self.knockout
             && self.gstate.blend_mode == BlendMode::Normal
             && self.group_alpha.is_none()
@@ -5720,12 +5794,13 @@ form_pixels: self.form_pixels,
             let (code, adv_bytes) = font.next_code(bytes, i);
             i += adv_bytes;
             let ch = font.decode_code_with_len(code, adv_bytes);
-            let w0 = font.advance_width_with_len(code, adv_bytes, ch) / 1000.0;
+            let width = font.advance_width_with_len(code, adv_bytes, ch);
+            let w0 = width / 1000.0;
+            let vertical = is_vert.then(|| font.vertical_metrics(code, adv_bytes, width));
             let mut t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
-            if is_vert {
-                // ISO 32000 §9.4.4: vertical glyph origin is offset by (-w0/2, -dw2[0]/1000).
-                t_state[4] = -0.5 * w0 * tfs * th;
-                t_state[5] = tr - (font.dw2[0] / 1000.0) * tfs;
+            if let Some([_, vx, vy]) = vertical {
+                t_state[4] = -(vx / 1000.0) * tfs * th;
+                t_state[5] = tr - (vy / 1000.0) * tfs;
             }
             let trm = mat_mul(mat_mul(t_state, self.text_matrix), self.gstate.ctm);
             let on_screen = trm[4] >= -pad && trm[4] <= pw + pad && trm[5] >= -pad && trm[5] <= ph + pad;
@@ -5944,7 +6019,14 @@ form_pixels: self.form_pixels,
                     if !giant_skip {
                         let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
                         if !outline.is_empty() {
-                        if simple_fill_text {
+                        if batch_fill {
+                            if let Some(path) = &mut self.text_fill_path {
+                                if path.total_points().saturating_add(outline.total_points()) > self.limits.max_path_points {
+                                    return Err(PdfError::LimitExceeded("text fill path points"));
+                                }
+                                path.append(&outline.transform(trm));
+                            }
+                        } else if simple_fill_text {
                             self.pixmap.fill_path_transformed(
                                 &outline,
                                 trm,
@@ -6057,8 +6139,8 @@ form_pixels: self.form_pixels,
             } else {
                 0.0
             };
-            let advance = if is_vert {
-                let ty = (font.dw2[1] / 1000.0) * tfs + self.gstate.char_space + space_adj;
+            let advance = if let Some([w1y, _, _]) = vertical {
+                let ty = (w1y / 1000.0) * tfs + self.gstate.char_space + space_adj;
                 [1.0, 0.0, 0.0, 1.0, 0.0, ty]
             } else {
                 let tx = (w0 * tfs + self.gstate.char_space + space_adj) * th;
@@ -6245,6 +6327,7 @@ form_pixels: self.form_pixels,
             in_pattern_mean: self.in_pattern_mean,
                                     in_compat: false,
                                     text_clip_path: Path::new(),
+                                    text_fill_path: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: false,
                                     type3_saw_d0: false,
@@ -6961,6 +7044,7 @@ form_pixels: self.form_pixels,
                                 in_pattern_mean: self.in_pattern_mean,
                                 in_compat: false,
                                 text_clip_path: Path::new(),
+                                text_fill_path: None,
                                 oc_stack: Vec::new(),
                                 type3_d0_mode: false,
                                 type3_saw_d0: false,
@@ -7231,6 +7315,7 @@ form_pixels: self.form_pixels,
                         in_pattern_mean: self.in_pattern_mean,
                         in_compat: false,
                         text_clip_path: Path::new(),
+                        text_fill_path: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
@@ -7397,11 +7482,59 @@ form_pixels: self.form_pixels,
         let is_plain_flate =
             filters.len() == 1 && (filters[0] == "FlateDecode" || filters[0] == "Fl");
         let px_count = (w as u64) * (h as u64);
+        let streaming_candidate = is_plain_flate
+            && !is_mask
+            && bpc == 8
+            && px_count > 16_777_216
+            && w <= 100_000
+            && h <= 100_000;
+        // Keep the existing compressed-size guard for images beyond the normal pixel limit.
+        let oversized_streaming = streaming_candidate
+            && (stm.data_len as u64) >= 512_000
+            && px_count <= (stm.data_len as u64).saturating_mul(64);
+        let ctm = self.gstate.ctm;
+        let (canvas_w, canvas_h) = (self.pixmap.width, self.pixmap.height);
+        let projected_size = || {
+            let projected_axis = |a: f64, b: f64, canvas: u32, source: u32| {
+                ((a.hypot(b) - 1e-6).ceil().clamp(1.0, canvas.clamp(1, 2048) as f64) as u32)
+                    .min(source)
+            };
+            (
+                projected_axis(ctm[0], ctm[1], canvas_w, w),
+                projected_axis(ctm[2], ctm[3], canvas_h, h),
+            )
+        };
+        let bounded_streaming = if streaming_candidate
+            && !oversized_streaming
+            && px_count <= self.limits.max_image_pixels
+            && obj_ref.is_some()
+            && ["Decode", "Mask", "SMask", "DecodeParms"]
+                .iter()
+                .all(|&name| !stm.dict.contains_key(name))
+        {
+            let cs = stm.dict.get("ColorSpace")
+                .map(|o| self.resolve_image_colorspace(o, resources))
+                .unwrap_or_else(|| self.device_cs(1, resources));
+            let (tw, th) = projected_size();
+            if matches!(cs, ColorSpace::DeviceGray | ColorSpace::DeviceRGB)
+                && px_count.saturating_mul(cs.n_components() as u64) <= self.limits.max_stream_decode_bytes as u64
+                && u64::from(tw) * u64::from(th) <= px_count / 4
+            {
+                Some(((tw, th), cs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cache_key = obj_ref.map(|r| (r, self.res_scope, bounded_streaming.as_ref().map(|(size, _)| *size)));
+        let streaming_size = bounded_streaming.as_ref().map(|(size, _)| *size)
+            .or_else(|| oversized_streaming.then(projected_size));
 
         // Reuse decoded Image XObject across repeated `Do` invocations (`fotos`, icons, stamps).
         if !is_mask {
-            if let Some(r) = obj_ref {
-                if let Some(cached) = self.form_cache.images.get(&(r, self.res_scope)).cloned() {
+            if let Some(key) = cache_key {
+                if let Some(cached) = self.form_cache.images.get(&key).cloned() {
                     // ISO 32000-1 Table 89: an image's /SMask overrides the graphics state /SMask.
                     let eff_clip = if cached.smask.is_some() || stm.dict.get("SMask").is_some() {
                         self.clip_only()
@@ -7461,19 +7594,7 @@ form_pixels: self.form_pixels,
             }
         }
 
-        // Streaming box-downsampled FlateDecode path for oversized images (e.g. `gigapixel`
-        // 46,341×46,341 RGB = 6 GB uncompressed): decodes row-by-row in O(width) RAM directly
-        // into the projected output resolution, rejecting hostile small-payload bombs by ratio.
-        let use_streaming_downsample = is_plain_flate
-            && !is_mask
-            && bpc == 8
-            && px_count > 16_777_216
-            && w <= 100_000
-            && h <= 100_000
-            && (stm.data_len as u64) >= 512_000
-            && px_count <= (stm.data_len as u64).saturating_mul(64);
-
-        if !use_streaming_downsample {
+        if !oversized_streaming {
             if px_count > self.limits.max_image_pixels {
                 return Err(PdfError::LimitExceeded("image XObject pixel count"));
             }
@@ -7548,23 +7669,14 @@ form_pixels: self.form_pixels,
         let is_jbig2 = filters.iter().any(|&f| f == "JBIG2Decode");
 
         let (mut w, mut h) = (w, h);
-        let rgba = if use_streaming_downsample {
-            let cs = stm
-                .dict
-                .get("ColorSpace")
-                .map(|o| self.resolve_image_colorspace(o, resources))
-                .unwrap_or_else(|| self.device_cs(1, resources));
+        let rgba = if let Some((tw, th)) = streaming_size {
+            let bounded = bounded_streaming.is_some();
+            let cs = bounded_streaming.map(|(_, cs)| cs).unwrap_or_else(|| {
+                stm.dict.get("ColorSpace")
+                    .map(|o| self.resolve_image_colorspace(o, resources))
+                    .unwrap_or_else(|| self.device_cs(1, resources))
+            });
             let nc = cs.n_components();
-            let dst_w = (self.gstate.ctm[0].hypot(self.gstate.ctm[1]) - 1e-6)
-                .ceil()
-                .clamp(1.0, self.pixmap.width.max(1).min(2048) as f64)
-                as u32;
-            let dst_h = (self.gstate.ctm[2].hypot(self.gstate.ctm[3]) - 1e-6)
-                .ceil()
-                .clamp(1.0, self.pixmap.height.max(1).min(2048) as f64)
-                as u32;
-            let tw = dst_w.min(w).max(1);
-            let th = dst_h.min(h).max(1);
             let owned_raw;
             let raw_slice: &[u8] = if let Some(s) = self.doc.raw_stream_slice(stm) {
                 s
@@ -7572,7 +7684,7 @@ form_pixels: self.form_pixels,
                 owned_raw = self.doc.raw_stream_bytes(stm, obj_ref);
                 &owned_raw
             };
-            let Ok(pixels) = crate::filter::decode_flate_image_downsampled(
+            let pixels = match crate::filter::decode_flate_image_downsampled(
                 raw_slice,
                 parms.first().copied().flatten(),
                 w,
@@ -7580,8 +7692,10 @@ form_pixels: self.form_pixels,
                 nc,
                 tw,
                 th,
-            ) else {
-                return Ok(());
+            ) {
+                Ok(pixels) => pixels,
+                Err(err) if bounded => return Err(err),
+                Err(_) => return Ok(()),
             };
             w = tw;
             h = th;
@@ -7890,8 +8004,8 @@ form_pixels: self.form_pixels,
         }
 
         // Populate Image XObject cache (up to 64 MiB total, 16 entries) for repeated `Do` calls.
-        if !is_mask && !use_streaming_downsample {
-            if let Some(r) = obj_ref {
+        if !is_mask && !oversized_streaming {
+            if let Some(key) = cache_key {
                 let entry_bytes = rgba.len()
                     + hi_mask.as_ref().map(|(_, _, b)| b.len()).unwrap_or(0);
                 if entry_bytes <= 48 * 1024 * 1024
@@ -7901,7 +8015,7 @@ form_pixels: self.form_pixels,
                 {
                     self.form_cache.images_bytes += entry_bytes;
                     self.form_cache.images.insert(
-                        (r, self.res_scope),
+                        key,
                         Arc::new(CachedImage {
                             w,
                             h,

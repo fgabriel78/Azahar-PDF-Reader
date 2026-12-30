@@ -45,6 +45,16 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Helper to build a minimal valid PDF byte buffer for tests and demos.
 pub fn build_simple_pdf(width: f64, height: f64, content_stream: &[u8]) -> Vec<u8> {
+    build_simple_pdf_with_font(width, height, content_stream, "/Subtype /Type1 /BaseFont /Helvetica", "")
+}
+
+fn build_simple_pdf_with_font(
+    width: f64,
+    height: f64,
+    content_stream: &[u8],
+    font_entries: &str,
+    extra_resources: &str,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
     let mut offsets = vec![0usize; 6];
@@ -57,7 +67,7 @@ pub fn build_simple_pdf(width: f64, height: f64, content_stream: &[u8]) -> Vec<u
 
     offsets[3] = out.len();
     let p = format!(
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /Font << /F1 5 0 R >> {extra_resources} >> /Contents 4 0 R >>\nendobj\n"
     );
     out.extend_from_slice(p.as_bytes());
 
@@ -69,7 +79,7 @@ pub fn build_simple_pdf(width: f64, height: f64, content_stream: &[u8]) -> Vec<u
 
     offsets[5] = out.len();
     out.extend_from_slice(
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        format!("5 0 obj\n<< /Type /Font {font_entries} >>\nendobj\n").as_bytes(),
     );
 
     let xref_off = out.len();
@@ -87,6 +97,141 @@ pub fn build_simple_pdf(width: f64, height: f64, content_stream: &[u8]) -> Vec<u
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn recovers_compressed_page_tree_when_startxref_is_stale() {
+        use std::io::Write;
+
+        let mut pdf = b"%PDF-1.6\n                            \n".to_vec();
+        pdf.extend_from_slice(b"4 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf.extend_from_slice(b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] >>\nendobj\n");
+        let pages = b"2 0 << /Type /Pages /Count 1 /Kids [5 0 R] >>";
+        let objstm_offset = u16::try_from(pdf.len()).unwrap();
+        writeln!(pdf, "1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream", pages.len()).unwrap();
+        pdf.extend_from_slice(pages);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_offset = pdf.len();
+        let [hi, lo] = objstm_offset.to_be_bytes();
+        let entries = [1, hi, lo, 0, 2, 0, 1, 0];
+        writeln!(pdf, "3 0 obj\n<< /Type /XRef /Size 4 /Index [1 2] /Root 4 0 R /W [1 2 1] /Length {} >>\nstream", entries.len()).unwrap();
+        pdf.extend_from_slice(&entries);
+        pdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n10\n%%EOF\n");
+
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        assert_eq!(doc.xref.last_startxref, xref_offset as u64);
+        assert_eq!(doc.page_count(), 1);
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        assert_eq!((pix.width, pix.height), (50, 100));
+    }
+
+    #[test]
+    fn repeated_downscaled_flate_image_fits_one_decode_budget() {
+        use std::io::Write;
+
+        let (w, h) = (4097, 4096);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let row = vec![64; w];
+        for _ in 0..h {
+            encoder.write_all(&row).unwrap();
+        }
+        let image = encoder.finish().unwrap();
+        let content = "q 20 0 0 20 5 5 cm /I Do Q q 20 0 0 20 35 5 cm /I Do Q";
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 30] /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream", image.len()),
+        ].into_iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{object}", index + 1).unwrap();
+            if index == 4 {
+                pdf.extend_from_slice(&image);
+                pdf.extend_from_slice(b"\nendstream\n");
+            }
+            pdf.extend_from_slice(b"endobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for offset in offsets {
+            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+        }
+        write!(pdf, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").unwrap();
+        let limits = Limits { max_image_pixels: (w * h) as u64, ..Limits::default() };
+        let doc = Document::from_bytes_with_options(Arc::new(pdf), b"", limits).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 60).unwrap();
+        assert_eq!(pix.get_pixel(15, 15), [64, 64, 64, 255]);
+        assert_eq!(pix.get_pixel(45, 15), [64, 64, 64, 255]);
+        assert_eq!(pix.get_pixel(30, 15)[3], 0);
+    }
+
+    #[test]
+    fn extracts_standard_symbol_codes_as_greek() {
+        let pdf = build_simple_pdf_with_font(
+            100.0, 100.0, b"BT /F1 24 Tf 10 25 Td (ABG) Tj ET", "/Subtype /Type1 /BaseFont /Symbol", "",
+        );
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        assert_eq!(doc.extract_page_text(0).unwrap().text.trim(), "ΑΒΓ");
+    }
+
+    #[test]
+    fn unembedded_truetype_uses_standard_encoding_unless_explicitly_overridden() {
+        for (encoding, expected) in [("", "æø"), ("/Encoding /WinAnsiEncoding", "ñù")] {
+            let font = format!("/Subtype /TrueType /BaseFont /ArialMT {encoding}");
+            let pdf = build_simple_pdf_with_font(
+                100.0, 100.0, b"BT /F1 24 Tf 10 25 Td <F1F9> Tj ET", &font, "",
+            );
+            let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+            assert_eq!(doc.extract_page_text(0).unwrap().text.trim(), expected);
+        }
+    }
+
+    #[test]
+    fn extracts_proportional_roman_from_unembedded_japan1_identity_font() {
+        let pdf = build_simple_pdf_with_font(
+            200.0,
+            100.0,
+            b"BT /F1 24 Tf 10 25 Td <034B002200F700F800F901080128> Tj ET",
+            "/Subtype /Type0 /BaseFont /MS-PGothic /Encoding /Identity-H \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /MS-PGothic \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>]",
+            "",
+        );
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        assert_eq!(doc.extract_page_text(0).unwrap().text.trim(), "あA012Aa");
+    }
+
+    #[test]
+    fn text_knockout_applies_opacity_once_across_text_show_operations() {
+        for (tk, expected_alpha) in [("", 128), ("/TK true", 128), ("/TK false", 192)] {
+            let resources = format!("/ExtGState << /Translucent << /ca 0.5 {tk} >> >>");
+            let pdf = build_simple_pdf_with_font(
+                100.0, 100.0,
+                b"/Translucent gs BT /F1 45 Tf 1 0 0 1 20 30 Tm (H) Tj 1 0 0 1 20 30 Tm [(H)] TJ ET",
+                "/Subtype /Type1 /BaseFont /Helvetica", &resources,
+            );
+            let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+            let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+            let alpha = pix.data.chunks_exact(4).map(|pixel| pixel[3]).max().unwrap();
+            assert!(alpha.abs_diff(expected_alpha) <= 1, "{tk}: got alpha {alpha}");
+        }
+    }
+
+    #[test]
+    fn draws_miter_join_when_a_dash_spans_a_corner() {
+        let pdf = build_simple_pdf(
+            100.0,
+            100.0,
+            b"20 w 0 J 0 j [50 20] 0 d 10 50 m 50 50 l 50 90 l S",
+        );
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        assert_eq!(pix.get_pixel(57, 57)[3], 255, "outer corner of miter");
+        assert_eq!(pix.get_pixel(50, 34)[3], 0, "gap after the joined dash");
+    }
 
     #[test]
     fn renders_solid_red_rectangle() {
