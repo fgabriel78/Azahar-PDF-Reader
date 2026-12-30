@@ -238,6 +238,21 @@ mod tests {
     }
 
     #[test]
+    fn massive_path_covers_repeated_sub_pixel_slivers_by_their_union() {
+        // 1100 copies of a 0.3 px wide sliver in one non-zero path (2200 sloped edges) cover 30 % of each pixel.
+        let mut content = b"0 g ".to_vec();
+        for _ in 0..1100 {
+            content.extend_from_slice(b"10 10 m 10.3 10 l 10.31 90 l 10.01 90 l h ");
+        }
+        content.extend_from_slice(b"f");
+        let doc = Document::from_bytes(Arc::new(build_simple_pdf(100.0, 100.0, &content))).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        let alpha = pix.get_pixel(10, 50)[3] as f64;
+        assert!((alpha - 0.3 * 255.0).abs() <= 2.0, "alpha {alpha}");
+        assert_eq!(pix.get_pixel(11, 50)[3], 0);
+    }
+
+    #[test]
     fn draws_miter_join_when_a_dash_spans_a_corner() {
         let pdf = build_simple_pdf(
             100.0,

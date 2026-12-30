@@ -1841,6 +1841,121 @@ impl Pixmap {
         );
     }
 
+
+    /// Rasterizes massive paths by counting the exact winding number at 4 sample rows × 256 sample columns per
+    /// pixel. Only the sample slots hit by a crossing are visited, so cost grows with crossings, not samples.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_edges_fine(
+        &mut self,
+        edges: &[Edge],
+        x_min: usize,
+        x_max: usize,
+        y_min: usize,
+        y_max: usize,
+        rule: FillRule,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        blend_mode: BlendMode,
+        clip_slice: ClipRef<'_>,
+        knockout: bool,
+        backdrop: Option<&Pixmap>,
+    ) {
+        const STRIP_H: usize = 8;
+        const SUB_Y: usize = 4;
+        const SUB_X: usize = 256;
+        let (sub_y, sub_x) = (SUB_Y, SUB_X);
+        let w = self.width as usize;
+        let row_count = y_max - y_min;
+        let sw = x_max - x_min;
+        let n_strips = (row_count + STRIP_H - 1) / STRIP_H;
+        let mut strip_edges: Vec<Vec<u32>> = vec![Vec::new(); n_strips];
+        for (ei, e) in edges.iter().enumerate() {
+            let s0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / STRIP_H;
+            let s1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / STRIP_H).min(n_strips - 1);
+            for slot in &mut strip_edges[s0.min(n_strips - 1)..=s1] {
+                slot.push(ei as u32);
+            }
+        }
+        let x_min_f = x_min as f64;
+        let sx_f = sub_x as f64;
+        let max_rel = (sw * sub_x) as f64;
+        let norm = 1.0 / (sub_x * sub_y) as f32;
+        let even_odd = rule == FillRule::EvenOdd;
+        let slice = &mut self.data[y_min * w * 4..y_max * w * 4];
+        slice.par_chunks_mut(w * 4 * STRIP_H).enumerate().for_each(|(si, strip_data)| {
+            let idxs = &strip_edges[si];
+            if idxs.is_empty() {
+                return;
+            }
+            let sy0 = y_min + si * STRIP_H;
+            let sh = strip_data.len() / (w * 4);
+            let words = sub_x.div_ceil(64);
+            let mut deltas = vec![0i32; sw * sub_x];
+            let mut mask = vec![0u64; sw * words];
+            let mut touched = vec![false; sw];
+            let mut cov = vec![0.0f32; sw];
+            let on = |acc: i32| if even_odd { acc & 1 != 0 } else { acc != 0 };
+            for dy in 0..sh {
+                cov.fill(0.0);
+                for k in 0..sub_y {
+                    let y = (sy0 + dy) as f64 + (k as f64 + 0.5) / sub_y as f64;
+                    for &ei in idxs {
+                        let e = &edges[ei as usize];
+                        if y < e.y0 || y >= e.y1 {
+                            continue;
+                        }
+                        let rel = (e.x0 + (y - e.y0) * e.inv_slope - x_min_f) * sx_f + 0.5;
+                        if rel < max_rel {
+                            let slot = if rel <= 0.0 { 0 } else { rel as usize };
+                            deltas[slot] += if even_odd { 1 } else { e.dir };
+                            let px = slot / sub_x;
+                            let local = slot - px * sub_x;
+                            mask[px * words + local / 64] |= 1u64 << (local % 64);
+                            touched[px] = true;
+                        }
+                    }
+                    let mut acc = 0i32;
+                    for px in 0..sw {
+                        if !touched[px] {
+                            if on(acc) {
+                                cov[px] += sub_x as f32;
+                            }
+                            continue;
+                        }
+                        touched[px] = false;
+                        let base = px * sub_x;
+                        let mut pos = 0usize;
+                        let mut hits = 0usize;
+                        for wi in 0..words {
+                            let mut bits = std::mem::take(&mut mask[px * words + wi]);
+                            while bits != 0 {
+                                let local = wi * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if on(acc) {
+                                    hits += local - pos;
+                                }
+                                acc += std::mem::take(&mut deltas[base + local]);
+                                pos = local;
+                            }
+                        }
+                        if on(acc) {
+                            hits += sub_x - pos;
+                        }
+                        cov[px] += hits as f32;
+                    }
+                }
+                for c in cov.iter_mut() {
+                    *c *= norm;
+                }
+                let row_data = &mut strip_data[dy * w * 4..(dy + 1) * w * 4];
+                composite_row_cov(
+                    sy0 + dy, w, x_min, &cov, row_data, clip_slice, color_rgb, alpha, blend_mode, knockout,
+                    backdrop, None, None,
+                );
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_edges_ex(
         &mut self,
@@ -1864,184 +1979,13 @@ impl Pixmap {
         let row_count = y_max - y_min;
         let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
 
-        // Fast O(E + W) strip-bucketed 4x4 subpixel prefix-sum rasterizer for massive paths
-        // (e.g. `abismo`, `ovillo` with millions of edges): buckets edges once in O(E) so each
-        // 8-row parallel strip only touches edges that actually overlap it.
+        // Massive paths (e.g. millions of sub-pixel slivers): bucket edges into strips once and count the exact
+        // winding at many samples per pixel, so overlapping or repeated subpaths still follow the fill rule.
         if !track_group && edges.len() >= 2048 && row_count >= 8 {
-            const STRIP_H: usize = 8;
-            const SUB_X: usize = 4;
-            const SUB_Y: usize = 4;
-            let sw = x_max - x_min;
-            let stride = sw * SUB_X + 1;
-            let n_strips = (row_count + STRIP_H - 1) / STRIP_H;
-            let mut strip_edges: Vec<Vec<u32>> = vec![Vec::new(); n_strips];
-            for (ei, e) in edges.iter().enumerate() {
-                let s0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / STRIP_H;
-                let s1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / STRIP_H)
-                    .min(n_strips - 1);
-                for slot in &mut strip_edges[s0.min(n_strips - 1)..=s1] {
-                    slot.push(ei as u32);
-                }
-            }
-
-            let start_byte = y_min * w * 4;
-            let end_byte = y_max * w * 4;
-            let slice = &mut self.data[start_byte..end_byte];
-            let x_min_f = x_min as f64;
-            let max_sx_f = (sw * SUB_X) as f64;
-
-            slice
-                .par_chunks_mut(w * 4 * STRIP_H)
-                .enumerate()
-                .for_each(|(si, strip_data)| {
-                    let idxs = &strip_edges[si];
-                    if idxs.is_empty() {
-                        return;
-                    }
-                    let sy0 = y_min + si * STRIP_H;
-                    let sh = strip_data.len() / (w * 4);
-                    let sy1 = sy0 + sh;
-                    let sy0_f = sy0 as f64;
-                    let sy1_f = sy1 as f64;
-                    let total_sub_y = sh * SUB_Y;
-                    let mut cov = vec![0.0f32; sw];
-
-                    match rule {
-                        FillRule::EvenOdd => {
-                            let mut parity = vec![0u8; total_sub_y * stride];
-                            for &ei in idxs {
-                                let e = &edges[ei as usize];
-                                if e.y1 <= sy0_f || e.y0 >= sy1_f {
-                                    continue;
-                                }
-                                let e_sy0 = ((e.y0 - sy0_f) * 4.0 - 0.5).ceil().max(0.0) as usize;
-                                let e_sy1 = ((e.y1 - sy0_f) * 4.0 - 0.5)
-                                    .ceil()
-                                    .clamp(0.0, total_sub_y as f64)
-                                    as usize;
-                                if e_sy0 >= e_sy1 {
-                                    continue;
-                                }
-                                let fy0 = sy0_f + (e_sy0 as f64 + 0.5) * 0.25;
-                                let mut x = e.x0 + (fy0 - e.y0) * e.inv_slope;
-                                let dx = e.inv_slope * 0.25;
-                                for s in e_sy0..e_sy1 {
-                                    let rel = (x - x_min_f) * 4.0 + 0.5;
-                                    if rel < max_sx_f {
-                                        let sx = if rel <= 0.0 { 0 } else { rel as usize };
-                                        parity[s * stride + sx] ^= 1;
-                                    }
-                                    x += dx;
-                                }
-                            }
-                            for dy in 0..sh {
-                                cov.fill(0.0);
-                                for sub_y in 0..SUB_Y {
-                                    let srow = &parity[(dy * SUB_Y + sub_y) * stride
-                                        ..(dy * SUB_Y + sub_y + 1) * stride];
-                                    let mut p = 0u8;
-                                    for px in 0..sw {
-                                        let base = px * SUB_X;
-                                        p ^= srow[base];
-                                        let mut hits = p as u32;
-                                        p ^= srow[base + 1];
-                                        hits += p as u32;
-                                        p ^= srow[base + 2];
-                                        hits += p as u32;
-                                        p ^= srow[base + 3];
-                                        hits += p as u32;
-                                        if hits > 0 {
-                                            cov[px] += hits as f32 * (1.0 / 16.0);
-                                        }
-                                    }
-                                }
-                                let row_data = &mut strip_data[dy * w * 4..(dy + 1) * w * 4];
-                                composite_row_cov(
-                                    sy0 + dy,
-                                    w,
-                                    x_min,
-                                    &cov,
-                                    row_data,
-                                    clip_slice,
-                                    color_rgb,
-                                    alpha,
-                                    blend_mode,
-                                    knockout,
-                                    backdrop,
-                                    None,
-                                    None,
-                                );
-                            }
-                        }
-                        FillRule::NonZero => {
-                            let mut wind = vec![0i32; total_sub_y * stride];
-                            for &ei in idxs {
-                                let e = &edges[ei as usize];
-                                if e.y1 <= sy0_f || e.y0 >= sy1_f {
-                                    continue;
-                                }
-                                let e_sy0 = ((e.y0 - sy0_f) * 4.0 - 0.5).ceil().max(0.0) as usize;
-                                let e_sy1 = ((e.y1 - sy0_f) * 4.0 - 0.5)
-                                    .ceil()
-                                    .clamp(0.0, total_sub_y as f64)
-                                    as usize;
-                                if e_sy0 >= e_sy1 {
-                                    continue;
-                                }
-                                let fy0 = sy0_f + (e_sy0 as f64 + 0.5) * 0.25;
-                                let mut x = e.x0 + (fy0 - e.y0) * e.inv_slope;
-                                let dx = e.inv_slope * 0.25;
-                                let dir = e.dir;
-                                for s in e_sy0..e_sy1 {
-                                    let rel = (x - x_min_f) * 4.0 + 0.5;
-                                    if rel < max_sx_f {
-                                        let sx = if rel <= 0.0 { 0 } else { rel as usize };
-                                        wind[s * stride + sx] += dir;
-                                    }
-                                    x += dx;
-                                }
-                            }
-                            for dy in 0..sh {
-                                cov.fill(0.0);
-                                for sub_y in 0..SUB_Y {
-                                    let srow = &wind[(dy * SUB_Y + sub_y) * stride
-                                        ..(dy * SUB_Y + sub_y + 1) * stride];
-                                    let mut w_acc = 0i32;
-                                    for px in 0..sw {
-                                        let base = px * SUB_X;
-                                        w_acc += srow[base];
-                                        let mut hits = (w_acc != 0) as u32;
-                                        w_acc += srow[base + 1];
-                                        hits += (w_acc != 0) as u32;
-                                        w_acc += srow[base + 2];
-                                        hits += (w_acc != 0) as u32;
-                                        w_acc += srow[base + 3];
-                                        hits += (w_acc != 0) as u32;
-                                        if hits > 0 {
-                                            cov[px] += hits as f32 * (1.0 / 16.0);
-                                        }
-                                    }
-                                }
-                                let row_data = &mut strip_data[dy * w * 4..(dy + 1) * w * 4];
-                                composite_row_cov(
-                                    sy0 + dy,
-                                    w,
-                                    x_min,
-                                    &cov,
-                                    row_data,
-                                    clip_slice,
-                                    color_rgb,
-                                    alpha,
-                                    blend_mode,
-                                    knockout,
-                                    backdrop,
-                                    None,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                });
+            self.fill_edges_fine(
+                edges, x_min, x_max, y_min, y_max, rule, color_rgb, alpha, blend_mode, clip_slice, knockout,
+                backdrop,
+            );
             return;
         }
 
