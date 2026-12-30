@@ -208,7 +208,9 @@ pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
     decode_jpeg_with_options(data, None, limits)
 }
 
-fn run_jpeg_decoder(bytes: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
+/// `min_size`, as a fraction of the full JPEG size per axis, lets the decoder use a reduced
+/// IDCT (1/2, 1/4, or 1/8 scale) whose output still covers at least that fraction.
+fn run_jpeg_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>) -> Result<DecodedJpeg> {
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
     decoder
         .read_info()
@@ -220,6 +222,29 @@ fn run_jpeg_decoder(bytes: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
     if pixels > limits.max_image_pixels {
         return Err(PdfError::LimitExceeded("JPEG image pixel count"));
     }
+    let (mut width, mut height) = (info.width, info.height);
+    if let Some((fx, fy)) = min_size {
+        // `Decoder::scale` accepts a scale when *either* axis reaches the request, so pick the
+        // smallest scale (in eighths) that satisfies both axes and request exactly its size.
+        let need = |full: u16, f: f64| (full as f64 * f).ceil() as u32;
+        let scaled = |full: u16, s: u32| (full as u32 * s).div_ceil(8);
+        let (nw, nh) = (need(info.width, fx), need(info.height, fy));
+        let s = [1u32, 2, 4]
+            .into_iter()
+            .find(|&s| scaled(info.width, s) >= nw && scaled(info.height, s) >= nh)
+            .unwrap_or(8);
+        if s < 8 {
+            let req = (scaled(info.width, s) as u16, scaled(info.height, s) as u16);
+            match decoder.scale(req.0, req.1) {
+                Ok((sw, sh)) if (sw as u32) >= nw && (sh as u32) >= nh => (width, height) = (sw, sh),
+                _ => {
+                    decoder
+                        .scale(info.width, info.height)
+                        .map_err(|e| PdfError::FilterError(format!("JPEG scale: {e}")))?;
+                }
+            }
+        }
+    }
     let decoded = decoder
         .decode()
         .map_err(|e| PdfError::FilterError(format!("JPEG decode: {e}")))?;
@@ -230,16 +255,16 @@ fn run_jpeg_decoder(bytes: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
         jpeg_decoder::PixelFormat::L16 => {
             let out: Vec<u8> = decoded.chunks_exact(2).map(|c| c[0]).collect();
             return Ok(DecodedJpeg {
-                width: info.width as u32,
-                height: info.height as u32,
+                width: width as u32,
+                height: height as u32,
                 channels: 1,
                 data: out,
             });
         }
     };
     Ok(DecodedJpeg {
-        width: info.width as u32,
-        height: info.height as u32,
+        width: width as u32,
+        height: height as u32,
         channels,
         data: decoded,
     })
@@ -249,6 +274,17 @@ fn run_jpeg_decoder(bytes: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
 pub fn decode_jpeg_with_options(
     data: &[u8],
     color_transform: Option<i64>,
+    limits: &Limits,
+) -> Result<DecodedJpeg> {
+    decode_jpeg_scaled(data, color_transform, None, limits)
+}
+
+/// Like [`decode_jpeg_with_options`], optionally decoding at a reduced DCT scale that keeps at
+/// least `min_size` (fractions of the full width and height).
+pub fn decode_jpeg_scaled(
+    data: &[u8],
+    color_transform: Option<i64>,
+    min_size: Option<(f64, f64)>,
     limits: &Limits,
 ) -> Result<DecodedJpeg> {
     let trimmed = if data.starts_with(&[0xFF, 0xD8]) {
@@ -281,13 +317,13 @@ pub fn decode_jpeg_with_options(
     };
 
     let first_bytes = patched.as_deref().unwrap_or(trimmed);
-    let mut last_err = match run_jpeg_decoder(first_bytes, limits) {
+    let mut last_err = match run_jpeg_decoder(first_bytes, limits, min_size) {
         Ok(img) => return Ok(img),
         Err(e) => e,
     };
 
     if patched.is_some() {
-        match run_jpeg_decoder(trimmed, limits) {
+        match run_jpeg_decoder(trimmed, limits, min_size) {
             Ok(img) => return Ok(img),
             Err(e) => last_err = e,
         }
@@ -297,7 +333,7 @@ pub fn decode_jpeg_with_options(
         let mut with_eoi = Vec::with_capacity(first_bytes.len() + 2);
         with_eoi.extend_from_slice(first_bytes);
         with_eoi.extend_from_slice(&[0xFF, 0xD9]);
-        if let Ok(img) = run_jpeg_decoder(&with_eoi, limits) {
+        if let Ok(img) = run_jpeg_decoder(&with_eoi, limits, min_size) {
             return Ok(img);
         }
     }

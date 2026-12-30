@@ -221,6 +221,23 @@ mod tests {
     }
 
     #[test]
+    fn fast_text_operators_match_general_parser_including_limits() {
+        // Escaped strings and `#` names always take the general parser path.
+        let render = |content: &[u8], limits: Limits| {
+            let pdf = build_simple_pdf_with_font(
+                100.0, 100.0, content, "/Subtype /Type1 /BaseFont /Helvetica", "",
+            );
+            let doc = Document::from_bytes_with_options(Arc::new(pdf), b"", limits).unwrap();
+            doc.render_page_fit(0, 100).map(|(pix, _)| pix.data).map_err(|e| e.to_string())
+        };
+        let fast = b"BT /F1 30 Tf 10 40 Td (HH) Tj 10 0 Td [(H) -250.5 (H)] TJ ET";
+        let slow = b"BT /F#31 30 Tf 10 40 Td (H\\110) Tj 10 0 Td [(\\110) -250.5 (H)] TJ ET";
+        assert_eq!(render(fast, Limits::default()), render(slow, Limits::default()));
+        let tiny = || Limits { max_string_len: 1, ..Limits::default() };
+        assert_eq!(render(fast, tiny()), render(slow, tiny()));
+    }
+
+    #[test]
     fn draws_miter_join_when_a_dash_spans_a_corner() {
         let pdf = build_simple_pdf(
             100.0,

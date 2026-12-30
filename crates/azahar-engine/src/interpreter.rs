@@ -1246,6 +1246,136 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Allocation-free fast path for `(str) Tj`, `[(str) num ...] TJ` and `/Name size Tf` with
+    /// no operands pending. Returns the position after the operator, or `None` (nothing done)
+    /// for anything else (escapes, nested parentheses, `#` in names, incomplete data, ...),
+    /// which the general parser then handles.
+    fn try_fast_text_op(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        resources: &Dict,
+    ) -> Result<Option<usize>> {
+        let max_string = self.limits.max_string_len;
+        let simple_string = |data: &[u8], pos: usize| -> Option<(usize, usize)> {
+            let body = pos + 1;
+            let end = body + data.get(body..)?.iter().position(|&c| matches!(c, b')' | b'(' | b'\\' | b'\r'))?;
+            (data[end] == b')' && end - body <= max_string).then_some((body, end))
+        };
+        fn skip_ws(data: &[u8], mut p: usize) -> usize {
+            while p < data.len() && is_whitespace(data[p]) {
+                p += 1;
+            }
+            p
+        }
+        fn keyword(data: &[u8], p: usize, kw: &[u8]) -> Option<usize> {
+            let end = p + kw.len();
+            (data.get(p..end)? == kw && data.get(end).is_some_and(|&c| is_ws_or_delim(c)))
+                .then_some(end)
+        }
+        fn number(data: &[u8], p: usize) -> Option<(f64, usize)> {
+            let len = data.get(p..)?.iter().position(|&c| is_ws_or_delim(c))?;
+            let bytes = &data[p..p + len];
+            if bytes.is_empty()
+                || !bytes.iter().all(|&c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
+            {
+                return None;
+            }
+            let v: f64 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+            v.is_finite().then_some((v, p + len))
+        }
+        match data[pos] {
+            b'(' => {
+                let Some((body, end)) = simple_string(data, pos) else {
+                    return Ok(None);
+                };
+                let Some(next) = keyword(data, skip_ws(data, end + 1), b"Tj") else {
+                    return Ok(None);
+                };
+                self.draw_text_bytes(&data[body..end], resources)?;
+                Ok(Some(next))
+            }
+            b'[' => {
+                enum Item {
+                    Str(usize, usize),
+                    Num(f64),
+                }
+                let mut items: [Option<Item>; 8] = Default::default();
+                let mut n = 0usize;
+                let mut p = skip_ws(data, pos + 1);
+                loop {
+                    match data.get(p) {
+                        Some(b']') => break,
+                        Some(b'(') if n < items.len() => {
+                            let Some((body, end)) = simple_string(data, p) else {
+                                return Ok(None);
+                            };
+                            items[n] = Some(Item::Str(body, end));
+                            p = end + 1;
+                        }
+                        Some(_) if n < items.len() => {
+                            let Some((v, next)) = number(data, p) else {
+                                return Ok(None);
+                            };
+                            items[n] = Some(Item::Num(v));
+                            p = next;
+                        }
+                        _ => return Ok(None),
+                    }
+                    n += 1;
+                    p = skip_ws(data, p);
+                }
+                let Some(next) = keyword(data, skip_ws(data, p + 1), b"TJ") else {
+                    return Ok(None);
+                };
+                let is_vert = matches!(
+                    self.gstate.active_font.as_ref(),
+                    Some(ActiveFont::Loaded(f)) if f.is_vertical
+                );
+                for item in items.iter().take(n).flatten() {
+                    match *item {
+                        Item::Str(body, end) => self.draw_text_bytes(&data[body..end], resources)?,
+                        Item::Num(v) => {
+                            let shift = -v / 1000.0 * self.gstate.font_size;
+                            let t = if is_vert {
+                                [1.0, 0.0, 0.0, 1.0, 0.0, shift]
+                            } else {
+                                [1.0, 0.0, 0.0, 1.0, shift * (self.gstate.horiz_scale / 100.0), 0.0]
+                            };
+                            self.text_matrix = mat_mul(t, self.text_matrix);
+                        }
+                    }
+                }
+                Ok(Some(next))
+            }
+            _ => {
+                let start = pos + 1;
+                let Some(len) = data.get(start..).and_then(|d| d.iter().position(|&c| is_ws_or_delim(c)))
+                else {
+                    return Ok(None);
+                };
+                let name = &data[start..start + len];
+                if name.is_empty() || name.len() > self.limits.max_name_len || name.contains(&b'#') {
+                    return Ok(None);
+                }
+                let Ok(name) = std::str::from_utf8(name) else {
+                    return Ok(None);
+                };
+                let p = skip_ws(data, start + len);
+                let Some((size, p)) = number(data, p) else {
+                    return Ok(None);
+                };
+                let Some(next) = keyword(data, skip_ws(data, p), b"Tf") else {
+                    return Ok(None);
+                };
+                let af = self.resolve_named_font(name, resources);
+                self.gstate.active_font = Some(af);
+                self.gstate.font_size = size;
+                Ok(Some(next))
+            }
+        }
+    }
+
     fn drain_stream_buffer(
         &mut self,
         buf: &mut Vec<u8>,
@@ -1312,39 +1442,49 @@ impl<'a> Interpreter<'a> {
                             }
                             false
                         };
+                        // At most 15 significant digits: the mantissa stays below 10^14
+                        // before each further digit is appended.
+                        const MAX_BEFORE_DIGIT: u64 = 100_000_000_000_000;
                         let mut mantissa: u64 = 0;
-                        let mut sig_digits: u32 = 0;
-                        let mut frac_digits: usize = 0;
-                        let mut has_dot = false;
-                        let mut has_digit = false;
                         let mut ok = true;
+                        let int_start = p;
                         while p < len {
-                            let c = data[p];
-                            let d = c.wrapping_sub(b'0');
-                            if d < 10 {
-                                has_digit = true;
-                                if sig_digits < 15 {
-                                    mantissa = mantissa * 10 + d as u64;
-                                    if mantissa != 0 {
-                                        sig_digits += 1;
-                                    }
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                                if has_dot {
-                                    frac_digits += 1;
-                                }
-                            } else if c == b'.' && !has_dot {
-                                has_dot = true;
-                            } else if is_ws_or_delim(c) {
+                            let d = data[p].wrapping_sub(b'0');
+                            if d >= 10 {
                                 break;
-                            } else {
+                            }
+                            if mantissa >= MAX_BEFORE_DIGIT {
                                 ok = false;
                                 break;
                             }
+                            mantissa = mantissa * 10 + d as u64;
                             p += 1;
                         }
+                        let mut digits = p - int_start;
+                        let mut frac_digits: usize = 0;
+                        let has_dot = ok && p < len && data[p] == b'.';
+                        if has_dot {
+                            p += 1;
+                            let frac_start = p;
+                            while p < len {
+                                let d = data[p].wrapping_sub(b'0');
+                                if d >= 10 {
+                                    break;
+                                }
+                                if mantissa >= MAX_BEFORE_DIGIT {
+                                    ok = false;
+                                    break;
+                                }
+                                mantissa = mantissa * 10 + d as u64;
+                                p += 1;
+                            }
+                            frac_digits = p - frac_start;
+                            digits += frac_digits;
+                        }
+                        if ok && p < len && !is_ws_or_delim(data[p]) {
+                            ok = false;
+                        }
+                        let has_digit = digits > 0;
                         if ok && has_digit && frac_digits < POW10.len() {
                             let f = if !has_dot {
                                 fast_int_mask |= 1u8 << fast_len;
@@ -1360,6 +1500,20 @@ impl<'a> Interpreter<'a> {
                             last_safe_pos = pos;
                             continue;
                         }
+                    }
+                } else if fast_len == 0 && matches!(b, b'(' | b'[' | b'/') {
+                    if let Some(next) = self.try_fast_text_op(data, pos, resources)? {
+                        self.op_count += 1;
+                        if self.depth > 0 {
+                            self.form_op_count += 1;
+                        }
+                        if self.op_count > op_limit {
+                            self.flush_pending_clip_fill();
+                            return Err(PdfError::LimitExceeded("content stream operator count"));
+                        }
+                        pos = next;
+                        last_safe_pos = pos;
+                        continue;
                     }
                 } else if b.is_ascii_alphabetic()
                     && self.text_fill_path.as_ref().is_none_or(Path::is_empty)
@@ -1385,6 +1539,41 @@ impl<'a> Interpreter<'a> {
                             }
                             b'h' => {
                                 self.current_path.close();
+                                true
+                            }
+                            b'v' => {
+                                if fast_len >= 4 {
+                                    if let Some((cx, cy)) = self.current_path.current_point() {
+                                        let tol = self.curve_tolerance();
+                                        self.current_path.cubic_to(
+                                            cx,
+                                            cy,
+                                            fast_nums[0],
+                                            fast_nums[1],
+                                            fast_nums[2],
+                                            fast_nums[3],
+                                            tol,
+                                            self.limits,
+                                        )?;
+                                    }
+                                }
+                                true
+                            }
+                            b'y' => {
+                                if fast_len >= 4 {
+                                    let tol = self.curve_tolerance();
+                                    let (x3, y3) = (fast_nums[2], fast_nums[3]);
+                                    self.current_path.cubic_to(
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        x3,
+                                        y3,
+                                        x3,
+                                        y3,
+                                        tol,
+                                        self.limits,
+                                    )?;
+                                }
                                 true
                             }
                             b'c' => {
@@ -1561,6 +1750,45 @@ impl<'a> Interpreter<'a> {
                             }
                             (b'f', b'*') => {
                                 self.paint_path(true, false, FillRule::EvenOdd, resources)?;
+                                true
+                            }
+                            (b'B', b'T') | (b'E', b'T') if fast_len == 0 => {
+                                self.exec_op(if b == b'B' { "BT" } else { "ET" }, &[], resources)?;
+                                true
+                            }
+                            (b'T', b'd') => {
+                                if fast_len >= 2 {
+                                    let t = [1.0, 0.0, 0.0, 1.0, fast_nums[0], fast_nums[1]];
+                                    self.text_line_matrix = mat_mul(t, self.text_line_matrix);
+                                    self.text_matrix = self.text_line_matrix;
+                                }
+                                true
+                            }
+                            (b'T', b'm') => {
+                                if fast_len >= 6 {
+                                    let m = [
+                                        fast_nums[0],
+                                        fast_nums[1],
+                                        fast_nums[2],
+                                        fast_nums[3],
+                                        fast_nums[4],
+                                        fast_nums[5],
+                                    ];
+                                    self.text_matrix = m;
+                                    self.text_line_matrix = m;
+                                }
+                                true
+                            }
+                            (b's', b'c') => {
+                                if !self.type3_d0_mode {
+                                    if fast_len > 0 {
+                                        self.gstate.fill_color.clear();
+                                        self.gstate
+                                            .fill_color
+                                            .extend_from_slice(&fast_nums[..fast_len]);
+                                    }
+                                    self.gstate.fill_pattern = None;
+                                }
                                 true
                             }
                             (b'W', b'*') => {
@@ -7527,9 +7755,21 @@ form_pixels: self.form_pixels,
         } else {
             None
         };
-        let cache_key = obj_ref.map(|r| (r, self.res_scope, bounded_streaming.as_ref().map(|(size, _)| *size)));
         let streaming_size = bounded_streaming.as_ref().map(|(size, _)| *size)
             .or_else(|| oversized_streaming.then(projected_size));
+        // Images drawn far below their resolution are kept at twice their device size, and
+        // JPEGs are decoded at a reduced DCT scale of at least 1.25x their device size, so the
+        // final draw still area-averages. The cache key carries the size so a later zoom-in
+        // decodes them again.
+        let reducible = !is_mask && streaming_size.is_none() && !stm.dict.contains_key("Mask");
+        let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
+        let jpeg_target = (reducible && filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT")))
+            .then(|| image_target_size(w, h, ctm, 1.25))
+            .flatten()
+            .filter(|&(tw, th)| tw <= w / 2 && th <= h / 2);
+        let cache_key = obj_ref.map(|r| {
+            (r, self.res_scope, bounded_streaming.as_ref().map(|(size, _)| *size).or(jpeg_target).or(reduce_to))
+        });
 
         // Reuse decoded Image XObject across repeated `Do` invocations (`fotos`, icons, stamps).
         if !is_mask {
@@ -7725,7 +7965,10 @@ form_pixels: self.form_pixels,
                 .get("ColorSpace")
                 .map(|o| self.resolve_image_colorspace(o, resources));
             let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
-            let Ok(jpeg) = decode_jpeg_with_options(&pre_jpeg, color_transform, self.limits) else {
+            let min_size = jpeg_target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+            let Ok(jpeg) =
+                crate::filter::decode_jpeg_scaled(&pre_jpeg, color_transform, min_size, self.limits)
+            else {
                 return Ok(());
             };
             if jpeg.width > 0 && jpeg.height > 0 {
@@ -7826,6 +8069,20 @@ form_pixels: self.form_pixels,
                 color_key_mask.as_deref(),
                 smask_matte,
             )
+        };
+
+        let rgba = match reduce_to {
+            Some((tw, th))
+                if tw <= w
+                    && th <= h
+                    && (tw as u64) * (th as u64) * 2 <= (w as u64) * (h as u64)
+                    && rgba.len() >= (w as usize) * (h as usize) * 4 =>
+            {
+                let small = downsample_rgba_area(w, h, &rgba, tw, th);
+                (w, h) = (tw, th);
+                small
+            }
+            _ => rgba,
         };
 
         // High-resolution independent mask buffer (`mascara_fina`): supports both
@@ -8431,12 +8688,10 @@ fn jpx_to_rgba(
     pdf_cs: Option<&ColorSpace>,
     decode: Option<&[f64]>,
 ) -> Vec<u8> {
-    let n = (j.width as usize) * (j.height as usize);
     let stride = (j.channels as usize) + usize::from(j.has_alpha);
     if stride == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(n * 4);
     let apply_dec = |raw: u8, ch: usize| -> f64 {
         let t = raw as f64 / 255.0;
         if let Some(d) = decode {
@@ -8475,84 +8730,102 @@ fn jpx_to_rgba(
             cs.n_components() == 3 && !matches!(cs, ColorSpace::DeviceRGB)
         });
 
-    for px in j.data.chunks_exact(stride) {
-        let a = if j.has_alpha {
-            px[j.channels as usize]
+    let w = j.width as usize;
+    let data = &j.data[..];
+    par_fill_rgba(data.len() / stride, w, |px0, dst| {
+        const CACHE_BITS: u32 = 12;
+        let mut cmyk_cache = if j.channels == 4 {
+            vec![(0u64, [0u8; 3]); 1 << CACHE_BITS]
         } else {
-            255
+            Vec::new()
         };
-        if is_indexed && j.channels == 1 {
-            if let Some(cs) = pdf_cs {
-                let idx = if bpc > 0 && bpc < 8 {
-                    let max_idx = ((1u32 << bpc) - 1) as f64;
-                    (px[0] as f64 * max_idx / 255.0).round()
-                } else {
-                    px[0] as f64
-                };
-                let rgb = cs.to_rgb(&[idx]);
-                out.extend_from_slice(&[
-                    (rgb[0] * 255.0 + 0.5) as u8,
-                    (rgb[1] * 255.0 + 0.5) as u8,
-                    (rgb[2] * 255.0 + 0.5) as u8,
-                    a,
-                ]);
+        let src = data[px0 * stride..].chunks_exact(stride);
+        for (o, px) in dst.chunks_exact_mut(4).zip(src) {
+            let a = if j.has_alpha {
+                px[j.channels as usize]
+            } else {
+                255
+            };
+            if is_indexed && j.channels == 1 {
+                if let Some(cs) = pdf_cs {
+                    let idx = if bpc > 0 && bpc < 8 {
+                        let max_idx = ((1u32 << bpc) - 1) as f64;
+                        (px[0] as f64 * max_idx / 255.0).round()
+                    } else {
+                        px[0] as f64
+                    };
+                    let rgb = cs.to_rgb(&[idx]);
+                    o.copy_from_slice(&[
+                        (rgb[0] * 255.0 + 0.5) as u8,
+                        (rgb[1] * 255.0 + 0.5) as u8,
+                        (rgb[2] * 255.0 + 0.5) as u8,
+                        a,
+                    ]);
+                    continue;
+                }
+            }
+            if let Some(ref lut) = lut_1ch {
+                let rgb = lut[px[0] as usize];
+                o.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
                 continue;
             }
-        }
-        if let Some(ref lut) = lut_1ch {
-            let rgb = lut[px[0] as usize];
-            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
-            continue;
-        }
-        match j.channels {
-            1 => {
-                let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                out.extend_from_slice(&[v, v, v, a]);
-            }
-            3 => {
-                if custom_3ch {
-                    if let Some(cs) = pdf_cs {
-                        let c0 = apply_dec(px[0], 0);
-                        let c1 = apply_dec(px[1], 1);
-                        let c2 = apply_dec(px[2], 2);
-                        let rgb = cs.to_rgb(&[c0, c1, c2]);
-                        out.extend_from_slice(&[
-                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                            a,
-                        ]);
-                        continue;
-                    }
+            match j.channels {
+                1 => {
+                    let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    o.copy_from_slice(&[v, v, v, a]);
                 }
-                out.extend_from_slice(&[
-                    (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (apply_dec(px[1], 1).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (apply_dec(px[2], 2).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    a,
-                ]);
-            }
-            4 => {
-                let rgb = crate::color::cmyk_to_rgb(
-                    apply_dec(px[0], 0),
-                    apply_dec(px[1], 1),
-                    apply_dec(px[2], 2),
-                    apply_dec(px[3], 3),
-                );
-                out.extend_from_slice(&[
-                    (rgb[0] * 255.0 + 0.5) as u8,
-                    (rgb[1] * 255.0 + 0.5) as u8,
-                    (rgb[2] * 255.0 + 0.5) as u8,
-                    a,
-                ]);
-            }
-            _ => {
-                let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                out.extend_from_slice(&[v, v, v, a]);
+                3 => {
+                    if custom_3ch {
+                        if let Some(cs) = pdf_cs {
+                            let c0 = apply_dec(px[0], 0);
+                            let c1 = apply_dec(px[1], 1);
+                            let c2 = apply_dec(px[2], 2);
+                            let rgb = cs.to_rgb(&[c0, c1, c2]);
+                            o.copy_from_slice(&[
+                                (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                                (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                                (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                                a,
+                            ]);
+                            continue;
+                        }
+                    }
+                    o.copy_from_slice(&[
+                        (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        (apply_dec(px[1], 1).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        (apply_dec(px[2], 2).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        a,
+                    ]);
+                }
+                4 => {
+                    let key = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_BITS)) as usize;
+                    let rgb = if cmyk_cache[slot].0 == key as u64 + 1 {
+                        cmyk_cache[slot].1
+                    } else {
+                        let rgb = crate::color::cmyk_to_rgb(
+                            apply_dec(px[0], 0),
+                            apply_dec(px[1], 1),
+                            apply_dec(px[2], 2),
+                            apply_dec(px[3], 3),
+                        );
+                        let rgb = [
+                            (rgb[0] * 255.0 + 0.5) as u8,
+                            (rgb[1] * 255.0 + 0.5) as u8,
+                            (rgb[2] * 255.0 + 0.5) as u8,
+                        ];
+                        cmyk_cache[slot] = (key as u64 + 1, rgb);
+                        rgb
+                    };
+                    o.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+                }
+                _ => {
+                    let v = (apply_dec(px[0], 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    o.copy_from_slice(&[v, v, v, a]);
+                }
             }
         }
-    }
-    out
+    })
 }
 
 fn jpeg_to_rgba(
@@ -8564,8 +8837,6 @@ fn jpeg_to_rgba(
 ) -> Vec<u8> {
     let w = j.width as usize;
     let h = j.height as usize;
-    let n = w * h;
-    let mut out = Vec::with_capacity(n * 4);
     let apply_dec = |raw: u8, ch: usize| -> f64 {
         let t = raw as f64 / 255.0;
         if let Some(d) = decode {
@@ -8625,115 +8896,266 @@ fn jpeg_to_rgba(
             } else {
                 None
             };
-            for (idx, &g) in j.data.iter().enumerate() {
-                if let Some(mk) = color_key_mask {
-                    if mk.len() >= 2 && (g as f64) >= mk[0] && (g as f64) <= mk[1] {
-                        out.extend_from_slice(&[0, 0, 0, 0]);
+            // Without /Matte a plain gray sample maps byte-to-byte.
+            let gray_lut: Option<[u8; 256]> = (smask_matte.is_none() && custom_cs.is_none())
+                .then(|| std::array::from_fn(|v| (apply_dec(v as u8, 0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+            let data = &j.data[..];
+            par_fill_rgba(data.len(), w, |px0, dst| {
+                for (i, (o, &g)) in dst.chunks_exact_mut(4).zip(&data[px0..]).enumerate() {
+                    let idx = px0 + i;
+                    if let Some(mk) = color_key_mask {
+                        if mk.len() >= 2 && (g as f64) >= mk[0] && (g as f64) <= mk[1] {
+                            o.copy_from_slice(&[0, 0, 0, 0]);
+                            continue;
+                        }
+                    }
+                    if let Some(ref lut) = lut_1ch {
+                        let rgb = lut[g as usize];
+                        o.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                         continue;
                     }
-                }
-                if let Some(ref lut) = lut_1ch {
-                    let rgb = lut[g as usize];
-                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                    continue;
-                }
-                let ma = sample_matte_alpha(idx);
-                if let Some(cs) = custom_cs {
-                    let sample = if is_indexed && decode.is_none() {
-                        g as f64
+                    if let Some(ref lut) = gray_lut {
+                        let v = lut[g as usize];
+                        o.copy_from_slice(&[v, v, v, 255]);
+                        continue;
+                    }
+                    let ma = sample_matte_alpha(idx);
+                    if let Some(cs) = custom_cs {
+                        let sample = if is_indexed && decode.is_none() {
+                            g as f64
+                        } else {
+                            unmatte(apply_dec(g, 0), 0, ma)
+                        };
+                        let rgb = cs.to_rgb(&[sample]);
+                        o.copy_from_slice(&[
+                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            255,
+                        ]);
                     } else {
-                        unmatte(apply_dec(g, 0), 0, ma)
-                    };
-                    let rgb = cs.to_rgb(&[sample]);
-                    out.extend_from_slice(&[
-                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        255,
-                    ]);
-                } else {
-                    let v = (unmatte(apply_dec(g, 0), 0, ma) * 255.0 + 0.5) as u8;
-                    out.extend_from_slice(&[v, v, v, 255]);
+                        let v = (unmatte(apply_dec(g, 0), 0, ma) * 255.0 + 0.5) as u8;
+                        o.copy_from_slice(&[v, v, v, 255]);
+                    }
                 }
-            }
+            })
         }
         3 => {
             let custom_cs = pdf_cs.filter(|cs| {
                 cs.n_components() == 3 && !matches!(cs, ColorSpace::DeviceRGB)
             });
-            for (idx, c) in j.data.chunks_exact(3).enumerate() {
-                if let Some(mk) = color_key_mask {
-                    if mk.len() >= 6
-                        && (c[0] as f64) >= mk[0]
-                        && (c[0] as f64) <= mk[1]
-                        && (c[1] as f64) >= mk[2]
-                        && (c[1] as f64) <= mk[3]
-                        && (c[2] as f64) >= mk[4]
-                        && (c[2] as f64) <= mk[5]
-                    {
-                        out.extend_from_slice(&[0, 0, 0, 0]);
+            // Without /Matte the result depends only on the source bytes, so runs of identical
+            // pixels can reuse the previous conversion.
+            let cacheable = smask_matte.is_none() && custom_cs.is_some();
+            // Without /Matte or a custom space each channel maps byte-to-byte.
+            let plain_lut: Option<[[u8; 256]; 3]> = (smask_matte.is_none() && custom_cs.is_none())
+                .then(|| {
+                    std::array::from_fn(|ch| {
+                        std::array::from_fn(|v| (apply_dec(v as u8, ch).clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                    })
+                });
+            let data = &j.data[..];
+            par_fill_rgba(data.len() / 3, w, |px0, dst| {
+                let mut last: Option<([u8; 3], [u8; 4])> = None;
+                let src = data[px0 * 3..].chunks_exact(3);
+                for (i, (o, c)) in dst.chunks_exact_mut(4).zip(src).enumerate() {
+                    let idx = px0 + i;
+                    if let Some(mk) = color_key_mask {
+                        if mk.len() >= 6
+                            && (c[0] as f64) >= mk[0]
+                            && (c[0] as f64) <= mk[1]
+                            && (c[1] as f64) >= mk[2]
+                            && (c[1] as f64) <= mk[3]
+                            && (c[2] as f64) >= mk[4]
+                            && (c[2] as f64) <= mk[5]
+                        {
+                            o.copy_from_slice(&[0, 0, 0, 0]);
+                            continue;
+                        }
+                    }
+                    if let Some(ref lut) = plain_lut {
+                        o.copy_from_slice(&[
+                            lut[0][c[0] as usize],
+                            lut[1][c[1] as usize],
+                            lut[2][c[2] as usize],
+                            255,
+                        ]);
                         continue;
                     }
+                    let key = [c[0], c[1], c[2]];
+                    if let Some((k, px)) = last {
+                        if k == key {
+                            o.copy_from_slice(&px);
+                            continue;
+                        }
+                    }
+                    let ma = sample_matte_alpha(idx);
+                    let v0 = unmatte(apply_dec(c[0], 0), 0, ma);
+                    let v1 = unmatte(apply_dec(c[1], 1), 1, ma);
+                    let v2 = unmatte(apply_dec(c[2], 2), 2, ma);
+                    let px = if let Some(cs) = custom_cs {
+                        let rgb = cs.to_rgb(&[v0, v1, v2]);
+                        [
+                            (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                            255,
+                        ]
+                    } else {
+                        [
+                            (v0 * 255.0 + 0.5) as u8,
+                            (v1 * 255.0 + 0.5) as u8,
+                            (v2 * 255.0 + 0.5) as u8,
+                            255,
+                        ]
+                    };
+                    if cacheable {
+                        last = Some((key, px));
+                    }
+                    o.copy_from_slice(&px);
                 }
-                let ma = sample_matte_alpha(idx);
-                let v0 = unmatte(apply_dec(c[0], 0), 0, ma);
-                let v1 = unmatte(apply_dec(c[1], 1), 1, ma);
-                let v2 = unmatte(apply_dec(c[2], 2), 2, ma);
-                if let Some(cs) = custom_cs {
-                    let rgb = cs.to_rgb(&[v0, v1, v2]);
-                    out.extend_from_slice(&[
-                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        255,
-                    ]);
-                } else {
-                    out.extend_from_slice(&[
-                        (v0 * 255.0 + 0.5) as u8,
-                        (v1 * 255.0 + 0.5) as u8,
-                        (v2 * 255.0 + 0.5) as u8,
-                        255,
-                    ]);
-                }
-            }
+            })
         }
         4 => {
-            // Note: `jpeg-decoder` already returns Adobe-inverted CMYK bytes (255 - ink) for YCCK.
-            for (idx, c) in j.data.chunks_exact(4).enumerate() {
-                let raw = [255 - c[0], 255 - c[1], 255 - c[2], 255 - c[3]];
-                if let Some(mk) = color_key_mask {
-                    if mk.len() >= 8
-                        && (raw[0] as f64) >= mk[0]
-                        && (raw[0] as f64) <= mk[1]
-                        && (raw[1] as f64) >= mk[2]
-                        && (raw[1] as f64) <= mk[3]
-                        && (raw[2] as f64) >= mk[4]
-                        && (raw[2] as f64) <= mk[5]
-                        && (raw[3] as f64) >= mk[6]
-                        && (raw[3] as f64) <= mk[7]
-                    {
-                        out.extend_from_slice(&[0, 0, 0, 0]);
+            let cacheable = smask_matte.is_none();
+            let data = &j.data[..];
+            par_fill_rgba(data.len() / 4, w, |px0, dst| {
+                // Direct-mapped cache of converted colors, keyed by the raw CMYK bytes. Slot
+                // values hold `key + 1` so that zero marks an empty slot.
+                const CACHE_BITS: u32 = 12;
+                let mut cache = vec![(0u64, [0u8; 4]); 1 << CACHE_BITS];
+                let src = data[px0 * 4..].chunks_exact(4);
+                for (i, (o, c)) in dst.chunks_exact_mut(4).zip(src).enumerate() {
+                    let idx = px0 + i;
+                    // Note: `jpeg-decoder` already returns Adobe-inverted CMYK bytes (255 - ink) for YCCK.
+                    let raw = [255 - c[0], 255 - c[1], 255 - c[2], 255 - c[3]];
+                    if let Some(mk) = color_key_mask {
+                        if mk.len() >= 8
+                            && (raw[0] as f64) >= mk[0]
+                            && (raw[0] as f64) <= mk[1]
+                            && (raw[1] as f64) >= mk[2]
+                            && (raw[1] as f64) <= mk[3]
+                            && (raw[2] as f64) >= mk[4]
+                            && (raw[2] as f64) <= mk[5]
+                            && (raw[3] as f64) >= mk[6]
+                            && (raw[3] as f64) <= mk[7]
+                        {
+                            o.copy_from_slice(&[0, 0, 0, 0]);
+                            continue;
+                        }
+                    }
+                    let key = u32::from_le_bytes(raw);
+                    let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_BITS)) as usize;
+                    if cacheable && cache[slot].0 == key as u64 + 1 {
+                        o.copy_from_slice(&cache[slot].1);
                         continue;
                     }
+                    let ma = sample_matte_alpha(idx);
+                    let (c0, m0, y0, k0) = (
+                        unmatte(apply_dec(raw[0], 0), 0, ma),
+                        unmatte(apply_dec(raw[1], 1), 1, ma),
+                        unmatte(apply_dec(raw[2], 2), 2, ma),
+                        unmatte(apply_dec(raw[3], 3), 3, ma),
+                    );
+                    let rgb = crate::color::cmyk_to_rgb(c0, m0, y0, k0);
+                    let px = [
+                        (rgb[0] * 255.0 + 0.5) as u8,
+                        (rgb[1] * 255.0 + 0.5) as u8,
+                        (rgb[2] * 255.0 + 0.5) as u8,
+                        255,
+                    ];
+                    if cacheable {
+                        cache[slot] = (key as u64 + 1, px);
+                    }
+                    o.copy_from_slice(&px);
                 }
-                let ma = sample_matte_alpha(idx);
-                let (c0, m0, y0, k0) = (
-                    unmatte(apply_dec(raw[0], 0), 0, ma),
-                    unmatte(apply_dec(raw[1], 1), 1, ma),
-                    unmatte(apply_dec(raw[2], 2), 2, ma),
-                    unmatte(apply_dec(raw[3], 3), 3, ma),
-                );
-                let rgb = crate::color::cmyk_to_rgb(c0, m0, y0, k0);
-                out.extend_from_slice(&[
-                    (rgb[0] * 255.0 + 0.5) as u8,
-                    (rgb[1] * 255.0 + 0.5) as u8,
-                    (rgb[2] * 255.0 + 0.5) as u8,
-                    255,
-                ]);
+            })
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Size to keep an image at, `margin` times its device size per axis, when that at least
+/// halves its pixel count.
+fn reduced_image_size(w: u32, h: u32, ctm: [f64; 6], margin: f64) -> Option<(u32, u32)> {
+    let (tw, th) = image_target_size(w, h, ctm, margin)?;
+    ((tw as u64) * (th as u64) * 2 <= (w as u64) * (h as u64)).then_some((tw, th))
+}
+
+/// `margin` times the device size of the image on each axis, clamped to its source size.
+fn image_target_size(w: u32, h: u32, ctm: [f64; 6], margin: f64) -> Option<(u32, u32)> {
+    let axis = |a: f64, b: f64, full: u32| {
+        let px = a.hypot(b);
+        px.is_finite().then(|| ((margin * px).ceil().max(1.0) as u64).min(full as u64) as u32)
+    };
+    let tw = axis(ctm[0], ctm[1], w)?;
+    let th = axis(ctm[2], ctm[3], h)?;
+    Some((tw, th))
+}
+
+/// Area-averaging resample of straight-alpha RGBA to a smaller size, weighting color by alpha
+/// as `Pixmap::draw_image_with_mask` does when it downsamples.
+fn downsample_rgba_area(sw: u32, sh: u32, src: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    use rayon::prelude::*;
+    // Per output index: first source index and the coverage weight of each source pixel.
+    fn spans(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+        let ratio = src as f64 / dst as f64;
+        (0..dst)
+            .map(|i| {
+                let lo = i as f64 * ratio;
+                let hi = ((i + 1) as f64 * ratio).min(src as f64);
+                let s0 = (lo.floor() as usize).min(src - 1);
+                let s1 = (hi.ceil() as usize).clamp(s0 + 1, src);
+                let wts = (s0..s1)
+                    .map(|s| (((s + 1) as f64).min(hi) - (s as f64).max(lo)).max(0.0) as f32)
+                    .collect();
+                (s0, wts)
+            })
+            .collect()
+    }
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let xs = spans(sw, dw);
+    let ys = spans(sh, dh);
+    let mut out = vec![0u8; dw * dh * 4];
+    out.par_chunks_mut(dw * 4).zip(ys.par_iter()).for_each(|(row, (y0, wys))| {
+        let mut acc = vec![[0.0f32; 5]; dw];
+        for (k, &wy) in wys.iter().enumerate() {
+            let src_row = &src[(y0 + k) * sw * 4..(y0 + k + 1) * sw * 4];
+            for (a, (x0, wxs)) in acc.iter_mut().zip(&xs) {
+                for (j, &wx) in wxs.iter().enumerate() {
+                    let p = &src_row[(x0 + j) * 4..(x0 + j) * 4 + 4];
+                    let wt = wx * wy;
+                    let wa = wt * p[3] as f32;
+                    a[0] += p[0] as f32 * wa;
+                    a[1] += p[1] as f32 * wa;
+                    a[2] += p[2] as f32 * wa;
+                    a[3] += wa;
+                    a[4] += wt;
+                }
             }
         }
-        _ => {}
-    }
+        for (o, a) in row.chunks_exact_mut(4).zip(&acc) {
+            if a[3] > 0.0 && a[4] > 0.0 {
+                o[0] = (a[0] / a[3] + 0.5).min(255.0) as u8;
+                o[1] = (a[1] / a[3] + 0.5).min(255.0) as u8;
+                o[2] = (a[2] / a[3] + 0.5).min(255.0) as u8;
+                o[3] = (a[3] / a[4] + 0.5).min(255.0) as u8;
+            }
+        }
+    });
+    out
+}
+
+/// Converts `n_px` pixels into a new RGBA buffer in parallel bands of whole rows.
+/// `f(first_px, dst)` fills `dst`, whose first pixel has index `first_px`.
+fn par_fill_rgba<F: Fn(usize, &mut [u8]) + Sync>(n_px: usize, row_px: usize, f: F) -> Vec<u8> {
+    use rayon::prelude::*;
+    let row_px = row_px.max(1);
+    let band_px = (16_384 / row_px).max(1) * row_px;
+    let mut out = vec![0u8; n_px * 4];
+    out.par_chunks_mut(band_px * 4)
+        .enumerate()
+        .for_each(|(i, dst)| f(i * band_px, dst));
     out
 }
 
@@ -8839,15 +9261,22 @@ fn decode_raw_image_to_rgba(
     let nc = cs.n_components();
     let max_val = ((1u32 << bpc.min(16)) - 1).max(1) as f64;
     let is_indexed = matches!(cs, ColorSpace::Indexed { .. });
-    let mut comps = vec![0.0f64; nc];
-    let mut raw_samples = vec![0.0f64; nc];
-
-    let row_bytes = ((w as usize) * nc * bpc + 7) / 8;
-    for y in 0..h as usize {
-        let row_start = y * row_bytes;
-        for x in 0..w as usize {
+    let w_u = w as usize;
+    let row_bytes = (w_u * nc * bpc + 7) / 8;
+    // Without /Matte a pixel's output depends only on its raw samples, so runs of identical
+    // samples reuse the previous conversion.
+    let cacheable = smask_matte.is_none();
+    par_fill_rgba(n, w_u, |px0, dst| {
+        let mut comps = vec![0.0f64; nc];
+        let mut raw_samples = vec![0.0f64; nc];
+        let mut prev_raw = vec![f64::NAN; nc];
+        let mut prev_px: Option<[u8; 4]> = None;
+        for (i, o) in dst.chunks_exact_mut(4).enumerate() {
+            let x = (px0 + i) % w_u;
+            let y = (px0 + i) / w_u;
+            let row_start = y * row_bytes;
             for j in 0..nc {
-                let raw = if bpc == 8 {
+                raw_samples[j] = if bpc == 8 {
                     pixels.get(row_start + x * nc + j).copied().unwrap_or(0) as f64
                 } else if bpc == 16 {
                     let base = row_start + (x * nc + j) * 2;
@@ -8860,7 +9289,15 @@ fn decode_raw_image_to_rgba(
                     let shift = 8 - bpc - (bit_pos % 8);
                     ((byte >> shift) & ((1u8 << bpc.min(7)) - 1)) as f64
                 };
-                raw_samples[j] = raw;
+            }
+            if let Some(px) = prev_px {
+                if raw_samples == prev_raw {
+                    o.copy_from_slice(&px);
+                    continue;
+                }
+            }
+            for j in 0..nc {
+                let raw = raw_samples[j];
                 comps[j] = if let Some(d) = decode {
                     if j * 2 + 1 < d.len() {
                         let dmin = d[j * 2];
@@ -8893,14 +9330,14 @@ fn decode_raw_image_to_rgba(
                 }
             }
 
-            if masked {
-                out.extend_from_slice(&[0, 0, 0, 0]);
+            let px = if masked {
+                [0, 0, 0, 0]
             } else {
                 // ISO 32000 §11.6.5.3: un-premultiply /Matte in the parent image's color space
                 // before converting to RGB: c = m + (c' - m) / alpha.
                 if let Some((matte, sm_w, sm_h, sm_alpha)) = smask_matte {
                     if !is_indexed && sm_w > 0 && sm_h > 0 && w > 0 && h > 0 {
-                        let sx = (x * sm_w as usize) / (w as usize);
+                        let sx = (x * sm_w as usize) / w_u;
                         let sy = (y * sm_h as usize) / (h as usize);
                         let a = sm_alpha
                             .get(sy * sm_w as usize + sx)
@@ -8916,16 +9353,20 @@ fn decode_raw_image_to_rgba(
                     }
                 }
                 let rgb = cs.to_rgb(&comps);
-                out.extend_from_slice(&[
+                [
                     (rgb[0] * 255.0 + 0.5) as u8,
                     (rgb[1] * 255.0 + 0.5) as u8,
                     (rgb[2] * 255.0 + 0.5) as u8,
                     255,
-                ]);
+                ]
+            };
+            if cacheable {
+                prev_raw.copy_from_slice(&raw_samples);
+                prev_px = Some(px);
             }
+            o.copy_from_slice(&px);
         }
-    }
-    out
+    })
 }
 
 /// Detect if `path` transformed by `ctm` is a single axis-aligned device-space rectangle.
@@ -9082,5 +9523,31 @@ fn normalize_inline_names(val: PdfObject, map_fn: fn(&str) -> String) -> PdfObje
                 .collect(),
         ),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod image_reduction_tests {
+    use super::*;
+
+    #[test]
+    fn downsample_rgba_area_weights_coverage_and_alpha() {
+        // 3x1 -> 2x1: output pixels cover source [0, 1.5) and [1.5, 3).
+        let src = [
+            200, 0, 0, 255, //
+            0, 0, 0, 0, // transparent: must not darken the colour
+            0, 100, 0, 255,
+        ];
+        let out = downsample_rgba_area(3, 1, &src, 2, 1);
+        assert_eq!(&out[0..4], &[200, 0, 0, 170]);
+        assert_eq!(&out[4..8], &[0, 100, 0, 170]);
+    }
+
+    #[test]
+    fn reduced_image_size_only_when_pixel_count_halves() {
+        let ctm = |sx: f64, sy: f64| [sx, 0.0, 0.0, -sy, 0.0, 0.0];
+        assert_eq!(reduced_image_size(1000, 1000, ctm(100.0, 100.0), 2.0), Some((200, 200)));
+        assert_eq!(reduced_image_size(1000, 1000, ctm(400.0, 400.0), 2.0), None);
+        assert_eq!(reduced_image_size(1000, 500, ctm(-100.0, 400.0), 2.0), Some((200, 500)));
     }
 }

@@ -548,6 +548,51 @@ mod tests {
     use super::parse_icc_profile;
 
     #[test]
+    fn cmyk_to_rgb_matches_full_corner_interpolation_bit_for_bit() {
+        use crate::cmyk_lut::{CMYK_LUT, CMYK_LUT_N};
+        fn full(v: [f64; 4]) -> [f32; 3] {
+            let n = CMYK_LUT_N;
+            let mut idx0 = [0usize; 4];
+            let mut frac = [0.0f64; 4];
+            for (i, v) in v.into_iter().enumerate() {
+                let t = if v.is_finite() { v.clamp(0.0, 1.0) * (n - 1) as f64 } else { 0.0 };
+                idx0[i] = (t.floor() as usize).min(n - 2);
+                frac[i] = t - idx0[i] as f64;
+            }
+            let mut acc = [0.0f64; 3];
+            for corner in 0..16usize {
+                let mut w = 1.0f64;
+                let mut off = 0usize;
+                for d in 0..4 {
+                    let bit = (corner >> d) & 1;
+                    w *= if bit == 1 { frac[d] } else { 1.0 - frac[d] };
+                    off = off * n + idx0[d] + bit;
+                }
+                if w > 0.0 {
+                    for ch in 0..3 {
+                        acc[ch] += w * CMYK_LUT[off * 3 + ch] as f64;
+                    }
+                }
+            }
+            acc.map(|a| (a / 255.0).clamp(0.0, 1.0) as f32)
+        }
+        // Grid points (zero fractions), the top edge (fraction one), bytes, and invalid input.
+        let mut vals: Vec<f64> = (0..=8).map(|i| i as f64 / 8.0).collect();
+        vals.extend((0..=255).step_by(15).map(|b| b as f64 / 255.0));
+        vals.extend([-0.5, 1.5, f64::NAN, 1e-300]);
+        for &c in &vals {
+            for &m in &vals {
+                for &y in vals.iter().step_by(3) {
+                    for &k in vals.iter().step_by(4) {
+                        let got = super::cmyk_to_rgb(c, m, y, k).map(f32::to_bits);
+                        assert_eq!(got, full([c, m, y, k]).map(f32::to_bits), "{c} {m} {y} {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn converts_rgb_through_an_icc_lab_lookup_table() {
         use moxcms::{ColorProfile, DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse, Matrix3d};
 
@@ -580,29 +625,39 @@ pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
     let n = CMYK_LUT_N;
     let span = (n - 1) as f64;
     let mut idx0 = [0usize; 4];
-    let mut frac = [0.0f64; 4];
+    // Per axis: interpolation weights for the low/high grid point, and the range of corner bits
+    // whose weight can be non-zero (a zero weight contributes nothing to the sum).
+    let mut wts = [[0.0f64; 2]; 4];
+    let mut bits = [(0usize, 1usize); 4];
     for (i, v) in [c, m, y, k].into_iter().enumerate() {
         let t = if v.is_finite() { v.clamp(0.0, 1.0) * span } else { 0.0 };
         let i0 = (t.floor() as usize).min(n - 2);
         idx0[i] = i0;
-        frac[i] = t - i0 as f64;
+        let frac = t - i0 as f64;
+        wts[i] = [1.0 - frac, frac];
+        bits[i] = (usize::from(wts[i][0] <= 0.0), usize::from(frac > 0.0));
     }
+    // Corners are visited in the same order, and weights multiplied in the same order, as the
+    // full 16-corner loop, so the result is bit-identical while skipping zero-weight corners.
     let mut acc = [0.0f64; 3];
-    for corner in 0..16usize {
-        let mut w = 1.0f64;
-        let mut off = 0usize;
-        for d in 0..4 {
-            let bit = (corner >> d) & 1;
-            w *= if bit == 1 { frac[d] } else { 1.0 - frac[d] };
-            off = off * n + idx0[d] + bit;
+    for b3 in bits[3].0..=bits[3].1 {
+        for b2 in bits[2].0..=bits[2].1 {
+            for b1 in bits[1].0..=bits[1].1 {
+                for b0 in bits[0].0..=bits[0].1 {
+                    let w = 1.0 * wts[0][b0] * wts[1][b1] * wts[2][b2] * wts[3][b3];
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let off = ((((idx0[0] + b0) * n + idx0[1] + b1) * n + idx0[2] + b2) * n)
+                        + idx0[3]
+                        + b3;
+                    let base = off * 3;
+                    acc[0] += w * CMYK_LUT[base] as f64;
+                    acc[1] += w * CMYK_LUT[base + 1] as f64;
+                    acc[2] += w * CMYK_LUT[base + 2] as f64;
+                }
+            }
         }
-        if w <= 0.0 {
-            continue;
-        }
-        let base = off * 3;
-        acc[0] += w * CMYK_LUT[base] as f64;
-        acc[1] += w * CMYK_LUT[base + 1] as f64;
-        acc[2] += w * CMYK_LUT[base + 2] as f64;
     }
     [
         (acc[0] / 255.0).clamp(0.0, 1.0) as f32,

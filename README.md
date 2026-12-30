@@ -16,6 +16,9 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Standard RC4-40/128 and AES-128-CBC decryption (V1–V4 / R2–R4).
   - `f64` geometry, adaptive Bézier subdivision, zero-length round-cap strokes (`helipuerto`), subpixel dash ink-duty proportion (`guiones`), chained clip masks in parallel batches (`ClipMask`), isolated and non-isolated transparency groups (including nested knockout), and PDF blend modes.
   - Analytical rasterizer with 4× vertical supersampling and parallel band rendering via `rayon`.
+  - Image color conversion (JPEG, JPEG 2000, and raw samples) runs in parallel row bands, with byte lookup tables and caches for repeated colors.
+  - Images drawn far below their resolution are decoded at a reduced JPEG DCT scale (at least 1.25× their device size) and kept area-averaged at twice their device size; zooming in decodes them again at full detail.
+  - Content streams are parsed with allocation-free fast paths for common text (`Tj`, `TJ`, `Tf`, `Td`, `Tm`, `BT`/`ET`) and curve operators and a tight inline number lexer, falling back to the general parser for escapes, `#` names, or values over the lexer limits.
   - Dashed strokes preserve the configured line join when a dash crosses a path vertex.
   - Type 1–7 shadings (Function-based, Axial, Radial, Free-Form, Lattice, Coons, and Tensor-Product) and a bounded PostScript Type 4 compiler/VM.
   - Embedded TrueType/OpenType/CFF/Type 1/Type 3 fonts (`ttf-parser`), 14 standard fonts (`pdf-standard-fonts`, derived from PDFium), system font fallback, and annotation appearance painting (`/AP /N`, including visible signature stamps).
