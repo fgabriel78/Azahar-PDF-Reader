@@ -130,9 +130,16 @@ pub fn add_annotations(pdf_bytes: &[u8], annotations: &[PdfAnnotation]) -> Resul
     for (num, offset) in offsets {
         output.extend_from_slice(format!("{num} 1\n{offset:010} 00000 n \n").as_bytes());
     }
+    let mut trailer_extra = String::new();
+    if let Some(info) = doc.xref.trailer.get("Info") {
+        trailer_extra.push_str(&format!(" /Info {}", serialize_pdf_obj(info)));
+    }
+    if let Some(id) = doc.xref.trailer.get("ID") {
+        trailer_extra.push_str(&format!(" /ID {}", serialize_pdf_obj(id)));
+    }
     output.extend_from_slice(
         format!(
-            "trailer\n<< /Size {new_size} /Root {} {} R /Prev {} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            "trailer\n<< /Size {new_size} /Root {} {} R /Prev {}{trailer_extra} >>\nstartxref\n{xref_offset}\n%%EOF\n",
             root_ref.num, root_ref.gen, doc.xref.last_startxref
         )
         .as_bytes(),
@@ -311,11 +318,38 @@ fn text_note_annotation(rect: &[f64; 4], contents: &str) -> Result<([f64; 4], St
     }
     let width = rect[2] - rect[0];
     let height = rect[3] - rect[1];
+    let pad_x = width * 0.20;
+    let line_x1 = width * 0.80;
+    let line_x1_short = width * 0.62;
+    let fold = (width.min(height) * 0.26).clamp(3.0, 6.0);
+    let y1 = height * 0.68;
+    let y2 = height * 0.48;
+    let y3 = height * 0.28;
     let drawing = format!(
-        "1 0.88 0 rg\n0 0 {width:.3} {height:.3} re f\n0.55 0.35 0 RG\n0.8 w\n0 0 {width:.3} {height:.3} re S\n"
+        "1 0.90 0.38 rg\n\
+         0.5 0.5 {:.3} {:.3} re f\n\
+         0.93 0.78 0.20 rg\n\
+         {:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l h f\n\
+         0.62 0.44 0.08 RG\n\
+         0.9 w\n\
+         0.5 0.5 {:.3} {:.3} re S\n\
+         1 J\n\
+         {pad_x:.3} {y1:.3} m {line_x1:.3} {y1:.3} l S\n\
+         {pad_x:.3} {y2:.3} m {line_x1:.3} {y2:.3} l S\n\
+         {pad_x:.3} {y3:.3} m {line_x1_short:.3} {y3:.3} l S\n",
+        width - 1.0,
+        height - 1.0,
+        width - 0.5 - fold,
+        0.5,
+        width - 0.5,
+        0.5 + fold,
+        width - 0.5 - fold,
+        0.5 + fold,
+        width - 1.0,
+        height - 1.0,
     );
     let extra = format!(
-        "/Subtype /Text /Rect [{}] /Contents {} /Name /Comment /C [1 0.88 0] /F 4",
+        "/Subtype /Text /Rect [{}] /Contents {} /Name /Comment /C [1 0.90 0.38] /Open false /F 4",
         rect.iter()
             .map(|value| format!("{value:.3}"))
             .collect::<Vec<_>>()

@@ -56,6 +56,10 @@ pub enum Icon {
     Print,
     Lock,
     Crosshair,
+    Highlight,
+    Underline,
+    StrikeOut,
+    TextNote,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -550,6 +554,44 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             // Small center plus crosshair
             painter.line_segment([p(-2.8, 0.0), p(2.8, 0.0)], thin);
             painter.line_segment([p(0.0, -2.8), p(0.0, 2.8)], thin);
+        }
+        Icon::Highlight => {
+            // Chisel-tip marker pen + highlight stroke below
+            painter.line_segment([p(-1.5, -6.5), p(4.8, -0.2)], st);
+            painter.line_segment([p(4.8, -0.2), p(0.2, 4.4)], st);
+            painter.line_segment([p(0.2, 4.4), p(-6.1, -1.9)], st);
+            painter.line_segment([p(-6.1, -1.9), p(-1.5, -6.5)], st);
+            painter.line_segment([p(-4.5, 4.5), p(0.2, 4.4)], st);
+            painter.line_segment([p(-6.5, 6.8), p(6.5, 6.8)], st);
+        }
+        Icon::Underline => {
+            // U with underline
+            painter.line_segment([p(-4.2, -6.2), p(-4.2, 0.6)], st);
+            painter.line_segment([p(4.2, -6.2), p(4.2, 0.6)], st);
+            painter.line_segment([p(-4.2, 0.6), p(-2.4, 3.0)], st);
+            painter.line_segment([p(-2.4, 3.0), p(2.4, 3.0)], st);
+            painter.line_segment([p(2.4, 3.0), p(4.2, 0.6)], st);
+            painter.line_segment([p(-6.2, 6.4), p(6.2, 6.4)], st);
+        }
+        Icon::StrikeOut => {
+            // S-like lines with horizontal strikethrough bar
+            painter.line_segment([p(-3.5, -5.8), p(3.5, -5.8)], st);
+            painter.line_segment([p(-3.5, -5.8), p(-3.5, -1.2)], st);
+            painter.line_segment([p(-6.6, 0.0), p(6.6, 0.0)], st);
+            painter.line_segment([p(3.5, 1.2), p(3.5, 5.8)], st);
+            painter.line_segment([p(-3.5, 5.8), p(3.5, 5.8)], st);
+        }
+        Icon::TextNote => {
+            // Sticky note / comment card with folded corner and 2 lines
+            painter.line_segment([p(-6.0, -6.2), p(6.0, -6.2)], st);
+            painter.line_segment([p(-6.0, -6.2), p(-6.0, 6.2)], st);
+            painter.line_segment([p(-6.0, 6.2), p(2.4, 6.2)], st);
+            painter.line_segment([p(6.0, -6.2), p(6.0, 2.4)], st);
+            painter.line_segment([p(2.4, 6.2), p(6.0, 2.4)], st);
+            painter.line_segment([p(2.4, 6.2), p(2.4, 2.4)], thin);
+            painter.line_segment([p(2.4, 2.4), p(6.0, 2.4)], thin);
+            painter.line_segment([p(-3.4, -2.5), p(3.4, -2.5)], thin);
+            painter.line_segment([p(-3.4, 0.8), p(1.6, 0.8)], thin);
         }
     }
 }

@@ -830,7 +830,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 if ribbon_button(
                                     ui,
                                     palette,
-                                    Icon::SelectText,
+                                    Icon::Highlight,
                                     app.tr.t(TextKey::AnnotationHighlight),
                                     false,
                                     has_selection,
@@ -848,7 +848,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 if ribbon_button(
                                     ui,
                                     palette,
-                                    Icon::Info,
+                                    Icon::Underline,
                                     app.tr.t(TextKey::AnnotationUnderline),
                                     false,
                                     has_selection,
@@ -866,7 +866,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 if ribbon_button(
                                     ui,
                                     palette,
-                                    Icon::Info,
+                                    Icon::StrikeOut,
                                     app.tr.t(TextKey::AnnotationStrikeOut),
                                     false,
                                     has_selection,
@@ -904,7 +904,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 if ribbon_button(
                                     ui,
                                     palette,
-                                    Icon::Info,
+                                    Icon::TextNote,
                                     app.tr.t(TextKey::AnnotationTextNote),
                                     note_active,
                                     true,

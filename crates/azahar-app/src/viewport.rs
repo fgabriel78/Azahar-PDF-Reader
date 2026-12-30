@@ -261,6 +261,13 @@ fn render_annotation_note_dialog(
     };
     let mut add_note = false;
     let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let ctrl_enter = ctx.input(|input| {
+        (input.modifiers.ctrl || input.modifiers.mac_cmd) && input.key_pressed(egui::Key::Enter)
+    });
+    if ctrl_enter && !draft.contents.trim().is_empty() {
+        add_note = true;
+    }
+
     egui::Window::new(app.tr.t(TextKey::AnnotationNoteTitle))
         .collapsible(false)
         .resizable(false)
@@ -269,16 +276,37 @@ fn render_annotation_note_dialog(
             egui::Frame::default()
                 .fill(palette.surface)
                 .stroke(Stroke::new(1.0, palette.border))
-                .inner_margin(Margin::same(16)),
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(16))
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(52),
+                }),
         )
         .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.label(app.tr.t(TextKey::AnnotationNotePrompt));
-            ui.add(
+            ui.set_min_width(340.0);
+            ui.label(rich_regular(
+                app.tr.t(TextKey::AnnotationNotePrompt),
+                13.0,
+                palette.text,
+            ));
+            ui.add_space(6.0);
+            let edit_id = ui
+                .scope_id()
+                .with(("annotation_note_draft_input", draft.tab_id));
+            let resp = ui.add(
                 egui::TextEdit::multiline(&mut draft.contents)
-                    .desired_rows(4)
+                    .id(edit_id)
+                    .desired_width(340.0)
+                    .desired_rows(5)
                     .hint_text(app.tr.t(TextKey::AnnotationNotePlaceholder)),
             );
+            if ctx.memory(|m| m.focused().is_none()) {
+                resp.request_focus();
+            }
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
@@ -312,19 +340,17 @@ fn render_annotation_note_dialog(
     }
 }
 
-fn paint_pending_annotations(
-    tab: &mut DocTab,
+fn paint_pending_markup_and_ink(
+    tab: &DocTab,
     ui: &egui::Ui,
     page_rect: Rect,
     page_idx: usize,
     extra_rot: i32,
 ) {
-    let text_notes = tab.page_text_notes(page_idx);
-    for (annotation_index, annotation) in tab
+    for annotation in tab
         .annotations
         .iter()
-        .enumerate()
-        .filter(|(_, annotation)| annotation.page_idx == page_idx)
+        .filter(|annotation| annotation.page_idx == page_idx)
     {
         match &annotation.kind {
             PendingAnnotationKind::Highlight { rects } => {
@@ -376,42 +402,354 @@ fn paint_pending_annotations(
                     ));
                 }
             }
-            PendingAnnotationKind::TextNote { point, contents } => {
-                let p = rotate_norm_rect([point[0], point[1], point[0], point[1]], extra_rot);
-                let top_left = pos2(
-                    page_rect.left() + p[0] * page_rect.width(),
-                    page_rect.top() + p[1] * page_rect.height(),
-                );
-                let note_rect = Rect::from_min_size(top_left, vec2(20.0, 20.0));
-                ui.painter().rect_filled(
-                    note_rect,
-                    CornerRadius::same(2),
-                    Color32::from_rgb(255, 224, 90),
-                );
-                ui.painter().rect_stroke(
-                    note_rect,
-                    CornerRadius::same(2),
-                    Stroke::new(1.0, Color32::from_rgb(120, 88, 20)),
-                    StrokeKind::Middle,
-                );
-                ui.interact(
-                    note_rect,
-                    ui.scope_id()
-                        .with(("pending_note", tab.id, page_idx, annotation_index)),
-                    Sense::hover(),
-                )
-                .on_hover_text(contents);
-            }
+            PendingAnnotationKind::TextNote { .. } => {}
         }
-        for (note_index, note) in text_notes.iter().enumerate() {
-            let note_rect = norm_rect_to_screen(page_rect, note.rect, extra_rot);
-            ui.interact(
-                note_rect,
-                ui.scope_id()
-                    .with(("pdf_text_note", tab.id, page_idx, note_index)),
-                Sense::hover(),
-            )
-            .on_hover_text(&note.contents);
+    }
+}
+
+fn paint_text_note_badge(
+    painter: &egui::Painter,
+    rect: Rect,
+    hovered: bool,
+    open: bool,
+    accent: Color32,
+) {
+    let fill = if open || hovered {
+        Color32::from_rgb(255, 224, 78)
+    } else {
+        Color32::from_rgb(255, 232, 108)
+    };
+    let fold_col = Color32::from_rgb(228, 186, 42);
+    let border_col = if open {
+        accent
+    } else if hovered {
+        Color32::from_rgb(138, 92, 10)
+    } else {
+        Color32::from_rgb(160, 114, 20)
+    };
+    let line_col = Color32::from_rgb(142, 102, 18);
+
+    if open || hovered {
+        painter.rect_filled(
+            rect.translate(vec2(0.0, 1.5)),
+            CornerRadius::same(3),
+            Color32::from_black_alpha(38),
+        );
+    }
+    painter.rect_filled(rect, CornerRadius::same(2), fill);
+
+    // Subtle folded bottom-right corner
+    let fold = (rect.width().min(rect.height()) * 0.27).clamp(3.5, 7.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(rect.right() - fold, rect.bottom()),
+            pos2(rect.right(), rect.bottom() - fold),
+            pos2(rect.right() - fold, rect.bottom() - fold),
+        ],
+        fold_col,
+        Stroke::NONE,
+    ));
+
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(if open { 1.8 } else if hovered { 1.4 } else { 1.0 }, border_col),
+        StrokeKind::Inside,
+    );
+
+    // Three clean horizontal note lines
+    let w = rect.width();
+    let h = rect.height();
+    let lx0 = rect.left() + w * 0.20;
+    let lx1 = rect.left() + w * 0.80;
+    let lx1_short = rect.left() + w * 0.58;
+    let line_stroke = Stroke::new((h * 0.075).clamp(1.0, 1.8), line_col);
+    painter.line_segment(
+        [pos2(lx0, rect.top() + h * 0.30), pos2(lx1, rect.top() + h * 0.30)],
+        line_stroke,
+    );
+    painter.line_segment(
+        [pos2(lx0, rect.top() + h * 0.50), pos2(lx1, rect.top() + h * 0.50)],
+        line_stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(lx0, rect.top() + h * 0.70),
+            pos2(lx1_short, rect.top() + h * 0.70),
+        ],
+        line_stroke,
+    );
+}
+
+fn note_preview_tooltip(contents: &str) -> String {
+    let trimmed = contents.trim();
+    if trimmed.chars().count() <= 160 {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(157).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn text_note_popup_frame(palette: &AppPalette) -> egui::Frame {
+    let bg = if palette.dark {
+        Color32::from_rgb(46, 42, 32)
+    } else {
+        Color32::from_rgb(255, 252, 232)
+    };
+    let border = if palette.dark {
+        Color32::from_rgb(138, 110, 44)
+    } else {
+        Color32::from_rgb(218, 184, 72)
+    };
+    egui::Frame::default()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .shadow(egui::Shadow {
+            offset: [0, 5],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(44),
+        })
+}
+
+fn paint_interactive_text_notes(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tr: Option<&azahar_i18n::Translator>,
+    page_rect: Rect,
+    page_idx: usize,
+    extra_rot: i32,
+) {
+    let interactive = tab.annotation_tool != AnnotationTool::Ink;
+    let default_title = tr
+        .map(|t| t.t(TextKey::AnnotationNoteTitle))
+        .unwrap_or("Text note");
+    let copy_label = tr.map(|t| t.t(TextKey::CtxCopy)).unwrap_or("Copy");
+    let header_col = if palette.dark {
+        Color32::from_rgb(245, 212, 108)
+    } else {
+        Color32::from_rgb(122, 86, 12)
+    };
+    let body_col = if palette.dark {
+        Color32::from_rgb(242, 238, 224)
+    } else {
+        Color32::from_rgb(38, 32, 18)
+    };
+
+    // 1. Saved PDF `/Subtype /Text` annotations (independent of pending `tab.annotations`!).
+    let text_notes = tab.page_text_notes(page_idx);
+    for (note_index, note) in text_notes.iter().enumerate() {
+        let raw_rect = norm_rect_to_screen(page_rect, note.rect, extra_rot);
+        let badge_size = vec2(raw_rect.width().max(16.0), raw_rect.height().max(16.0));
+        let badge_rect = Rect::from_center_size(raw_rect.center(), badge_size);
+        let hit_rect = Rect::from_center_size(
+            badge_rect.center(),
+            vec2(badge_size.x.max(20.0), badge_size.y.max(20.0)),
+        );
+        let id = ui
+            .scope_id()
+            .with(("pdf_text_note", tab.id, page_idx, note_index));
+
+        if !interactive {
+            paint_text_note_badge(ui.painter(), badge_rect, false, false, palette.accent);
+            continue;
+        }
+
+        let resp = ui.interact(hit_rect, id, Sense::click());
+        let popup_id = egui::Popup::default_response_id(&resp);
+        let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        paint_text_note_badge(ui.painter(), badge_rect, hovered, is_open, palette.accent);
+
+        let title = note.author.as_deref().unwrap_or(default_title);
+        egui::Popup::from_toggle_button_response(&resp)
+            .anchor(egui::PopupAnchor::ParentRect(badge_rect))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(text_note_popup_frame(palette))
+            .width(268.0)
+            .gap(4.0)
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_r, Icon::TextNote, header_col);
+                    ui.label(rich_semibold(title, 12.5, header_col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (cr, cresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                        if cresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(cr, CornerRadius::same(4), palette.hover_fill);
+                        }
+                        paint_icon(ui.painter(), cr.shrink(4.0), Icon::Close, header_col);
+                        if cresp.clicked() {
+                            egui::Popup::close_id(ui.ctx(), popup_id);
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("pdf_note_scroll", tab.id, page_idx, note_index))
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(rich_regular(&note.contents, 13.0, body_col)).wrap(),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(rich_regular(copy_label, 11.5, palette.text))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(note.contents.clone());
+                    }
+                });
+            });
+
+        if !is_open {
+            resp.on_hover_text(note_preview_tooltip(&note.contents));
+        }
+    }
+
+    // 2. Pending (unsaved) text notes created in this session (viewable, editable, deletable).
+    let (page_w_pt, page_h_pt) = tab
+        .page_sizes_pt
+        .get(page_idx)
+        .copied()
+        .unwrap_or((612.0, 792.0));
+    let dw = (20.0 / page_w_pt.max(1.0)) as f32;
+    let dh = (20.0 / page_h_pt.max(1.0)) as f32;
+
+    let mut delete_idx: Option<usize> = None;
+    let mut edited: Option<(usize, String)> = None;
+
+    for (annotation_index, annotation) in tab
+        .annotations
+        .iter()
+        .enumerate()
+        .filter(|(_, annotation)| annotation.page_idx == page_idx)
+    {
+        let PendingAnnotationKind::TextNote { point, contents } = &annotation.kind else {
+            continue;
+        };
+        let x0 = point[0].clamp(0.0, (1.0 - dw).max(0.0));
+        let y0 = point[1].clamp(0.0, (1.0 - dh).max(0.0));
+        let norm = [x0, y0, (x0 + dw).min(1.0), (y0 + dh).min(1.0)];
+        let raw_rect = norm_rect_to_screen(page_rect, norm, extra_rot);
+        let badge_size = vec2(raw_rect.width().max(16.0), raw_rect.height().max(16.0));
+        let badge_rect = Rect::from_center_size(raw_rect.center(), badge_size);
+        let hit_rect = Rect::from_center_size(
+            badge_rect.center(),
+            vec2(badge_size.x.max(20.0), badge_size.y.max(20.0)),
+        );
+        let id = ui
+            .scope_id()
+            .with(("pending_note", tab.id, page_idx, annotation_index));
+
+        if !interactive {
+            paint_text_note_badge(ui.painter(), badge_rect, false, false, palette.accent);
+            continue;
+        }
+
+        let resp = ui.interact(hit_rect, id, Sense::click());
+        let popup_id = egui::Popup::default_response_id(&resp);
+        let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        paint_text_note_badge(ui.painter(), badge_rect, hovered, is_open, palette.accent);
+
+        let mut buf = contents.clone();
+        egui::Popup::from_toggle_button_response(&resp)
+            .anchor(egui::PopupAnchor::ParentRect(badge_rect))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(text_note_popup_frame(palette))
+            .width(276.0)
+            .gap(4.0)
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_r, Icon::TextNote, header_col);
+                    ui.label(rich_semibold(default_title, 12.5, header_col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (cr, cresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                        if cresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(cr, CornerRadius::same(4), palette.hover_fill);
+                        }
+                        paint_icon(ui.painter(), cr.shrink(4.0), Icon::Close, header_col);
+                        if cresp.clicked() {
+                            egui::Popup::close_id(ui.ctx(), popup_id);
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("pending_note_scroll", tab.id, page_idx, annotation_index))
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        let te_resp = ui.add(
+                            egui::TextEdit::multiline(&mut buf)
+                                .desired_width(256.0)
+                                .desired_rows(4)
+                                .font(font_regular(13.0))
+                                .text_color(body_col),
+                        );
+                        if te_resp.changed() {
+                            edited = Some((annotation_index, buf.clone()));
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (dr, dresp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+                    if dresp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter()
+                            .rect_filled(dr, CornerRadius::same(4), palette.status_err.linear_multiply(0.14));
+                    }
+                    paint_icon(ui.painter(), dr.shrink(4.0), Icon::Trash, palette.status_err);
+                    if dresp.clicked() {
+                        delete_idx = Some(annotation_index);
+                        egui::Popup::close_id(ui.ctx(), popup_id);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(rich_regular(copy_label, 11.5, palette.text))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(buf.clone());
+                        }
+                    });
+                });
+            });
+
+        if !is_open {
+            resp.on_hover_text(note_preview_tooltip(contents));
+        }
+    }
+
+    if let Some((idx, new_text)) = edited {
+        if let Some(PendingAnnotation {
+            kind: PendingAnnotationKind::TextNote { contents, .. },
+            ..
+        }) = tab.annotations.get_mut(idx)
+        {
+            *contents = new_text;
+            tab.annotations_saved = false;
+        }
+    }
+    if let Some(idx) = delete_idx {
+        if idx < tab.annotations.len() {
+            tab.annotations.remove(idx);
+            tab.annotations_saved = false;
         }
     }
 }
@@ -547,8 +885,8 @@ fn draw_page_card(
         }
     }
 
-    // 2. Paint interactive text selection highlights on this page
-    paint_pending_annotations(tab, ui, rect, page_idx, extra_rot);
+    // 2. Paint pending markup/ink annotations and interactive text selection highlights
+    paint_pending_markup_and_ink(tab, ui, rect, page_idx, extra_rot);
     if let Some(ref sel) = tab.selection {
         if sel.page_idx == page_idx {
             let sel_fill = Color32::from_rgba_unmultiplied(
@@ -966,6 +1304,7 @@ fn draw_page_card(
         extra_rot,
         forms_interactive,
     );
+    paint_interactive_text_notes(tab, ui, palette, tr, rect, page_idx, extra_rot);
 
     // 5. Right-click context menu on page
     if let (Some(resp), Some(tr)) = (ctx_resp, tr) {

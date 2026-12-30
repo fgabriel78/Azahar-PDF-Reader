@@ -13,7 +13,7 @@ use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureH
 
 use crate::bottom_bar::render_bottom_bar;
 use crate::document_tab::{
-    CacheKey, DocTab, NoteDraft, PendingAnnotationKind,
+    AnnotationTool, CacheKey, DocTab, NoteDraft, PendingAnnotationKind,
 };
 use crate::home::render_home;
 use crate::outline::extract_outline;
@@ -287,12 +287,12 @@ impl AzaharPdfApp {
             if tab.page_count == 0 {
                 return;
             }
-            if tab.has_form_changes() {
-                if let Ok(filled_bytes) = fill_form_fields(&tab.raw_bytes, &tab.form_fields) {
-                    if let Ok(filled_doc) = Document::from_bytes(Arc::new(filled_bytes.clone())) {
+            if tab.has_form_changes() || !tab.annotations.is_empty() {
+                if let Ok(mod_bytes) = build_modified_pdf_bytes(tab) {
+                    if let Ok(mod_doc) = Document::from_bytes(Arc::new(mod_bytes.clone())) {
                         (
-                            Arc::new(filled_doc),
-                            filled_bytes,
+                            Arc::new(mod_doc),
+                            mod_bytes,
                             tab.title.clone(),
                             tab.current_page,
                             tab.extra_rot,
@@ -568,6 +568,10 @@ impl AzaharPdfApp {
             self.save_filled_form_copy_active_tab();
             return;
         }
+        if !tab.annotations.is_empty() {
+            self.save_annotated_copy_active_tab();
+            return;
+        }
         let default_name = tab
             .path
             .as_ref()
@@ -601,61 +605,16 @@ impl AzaharPdfApp {
             return;
         }
 
-        let mut annotations = Vec::with_capacity(tab.annotations.len());
-        for annotation in &tab.annotations {
-            let Ok(page) = tab.doc.page_info(annotation.page_idx) else {
-                let msg = self.tr.t_fmt(
-                    TextKey::ErrorSave,
-                    &[("msg", "could not read the annotated page")],
-                );
+        let modified_bytes = match build_modified_pdf_bytes(tab) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
                 self.show_toast(msg, false);
                 return;
-            };
-            let quads = |rects: &[[f32; 4]]| {
-                rects
-                    .iter()
-                    .map(|&rect| {
-                        let pdf = pdf_rect_from_norm(&page, rect);
-                        [
-                            pdf[0], pdf[3], pdf[2], pdf[3], pdf[0], pdf[1], pdf[2], pdf[1],
-                        ]
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let kind = match &annotation.kind {
-                PendingAnnotationKind::Highlight { rects } => {
-                    PdfAnnotationKind::Highlight { quads: quads(rects) }
-                }
-                PendingAnnotationKind::Underline { rects } => {
-                    PdfAnnotationKind::Underline { quads: quads(rects) }
-                }
-                PendingAnnotationKind::StrikeOut { rects } => {
-                    PdfAnnotationKind::StrikeOut { quads: quads(rects) }
-                }
-                PendingAnnotationKind::Ink { points } => PdfAnnotationKind::Ink {
-                    points: points
-                        .iter()
-                        .map(|&[x, y]| {
-                            let pdf = pdf_rect_from_norm(&page, [x, y, x, y]);
-                            [pdf[0], pdf[1]]
-                        })
-                        .collect(),
-                },
-                PendingAnnotationKind::TextNote { point, contents } => {
-                    let [x, y] = *point;
-                    let x1 = (x + 0.035).min(1.0);
-                    let y1 = (y + 0.035).min(1.0);
-                    PdfAnnotationKind::TextNote {
-                        rect: pdf_rect_from_norm(&page, [x, y, x1, y1]),
-                        contents: contents.clone(),
-                    }
-                }
-            };
-            annotations.push(PdfAnnotation {
-                page_index: annotation.page_idx,
-                kind,
-            });
-        }
+            }
+        };
 
         let default_name = tab
             .path
@@ -663,7 +622,6 @@ impl AzaharPdfApp {
             .and_then(|path| path.file_stem())
             .map(|stem| format!("{}_annotated.pdf", stem.to_string_lossy()))
             .unwrap_or_else(|| "annotated.pdf".to_string());
-        let raw_bytes = tab.raw_bytes.clone();
         let source_path = tab.path.clone();
         if let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
@@ -681,11 +639,7 @@ impl AzaharPdfApp {
                 self.show_toast(msg, false);
                 return;
             }
-            match add_annotations(&raw_bytes, &annotations)
-                .and_then(|bytes| std::fs::write(&save_path, bytes).map_err(|err| {
-                    azahar_sign::SignError::InvalidPdf(format!("failed to save PDF: {err}"))
-                }))
-            {
+            match std::fs::write(&save_path, &modified_bytes) {
                 Ok(()) => {
                     if let Some(tab) = self.tabs.get_mut(idx) {
                         tab.annotations_saved = true;
@@ -712,14 +666,23 @@ impl AzaharPdfApp {
             return;
         }
 
+        let modified_bytes = match build_modified_pdf_bytes(tab) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
+                self.show_toast(msg, false);
+                return;
+            }
+        };
+
         let default_name = tab
             .path
             .as_ref()
             .and_then(|path| path.file_stem())
             .map(|stem| format!("{}_filled.pdf", stem.to_string_lossy()))
             .unwrap_or_else(|| "filled.pdf".to_string());
-        let raw_bytes = tab.raw_bytes.clone();
-        let form_fields = tab.form_fields.clone();
         let source_path = tab.path.clone();
         if let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
@@ -737,11 +700,7 @@ impl AzaharPdfApp {
                 self.show_toast(msg, false);
                 return;
             }
-            match fill_form_fields(&raw_bytes, &form_fields).and_then(|bytes| {
-                std::fs::write(&save_path, bytes).map_err(|err| {
-                    azahar_sign::SignError::InvalidPdf(format!("failed to save PDF: {err}"))
-                })
-            }) {
+            match std::fs::write(&save_path, &modified_bytes) {
                 Ok(()) => {
                     let msg = self.tr.t(TextKey::FormSaveSuccess).to_string();
                     self.show_toast(msg, true);
@@ -951,15 +910,7 @@ impl AzaharPdfApp {
             }
         }
         if ctrl_s && self.active_tab.is_some() {
-            let has_form_changes = self
-                .active_tab
-                .and_then(|idx| self.tabs.get(idx))
-                .is_some_and(DocTab::has_form_changes);
-            if has_form_changes {
-                self.save_filled_form_copy_active_tab();
-            } else {
-                self.save_copy_active_tab();
-            }
+            self.save_copy_active_tab();
         }
         if ctrl_p && self.active_tab.is_some() {
             self.print_active_tab(ctx);
@@ -1015,6 +966,8 @@ impl AzaharPdfApp {
                         if let Some(fid) = ctx.memory(|m| m.focused()) {
                             ctx.memory_mut(|m| m.surrender_focus(fid));
                         }
+                    } else if tab.annotation_tool != AnnotationTool::None {
+                        tab.annotation_tool = AnnotationTool::None;
                     } else if tab.search_open {
                         tab.close_search();
                     } else if tab.selection.is_some() {
@@ -1185,6 +1138,71 @@ impl eframe::App for AzaharPdfApp {
         }
         self.save_prefs();
     }
+}
+
+fn build_modified_pdf_bytes(tab: &DocTab) -> azahar_sign::Result<Vec<u8>> {
+    let mut bytes = tab.raw_bytes.clone();
+    if tab.has_form_changes() {
+        bytes = fill_form_fields(&bytes, &tab.form_fields)?;
+    }
+    if !tab.annotations.is_empty() {
+        let mut annotations = Vec::with_capacity(tab.annotations.len());
+        for annotation in &tab.annotations {
+            let page = tab.doc.page_info(annotation.page_idx).map_err(|_| {
+                azahar_sign::SignError::InvalidPdf("could not read the annotated page".to_string())
+            })?;
+            let quads = |rects: &[[f32; 4]]| {
+                rects
+                    .iter()
+                    .map(|&rect| {
+                        let pdf = pdf_rect_from_norm(&page, rect);
+                        [
+                            pdf[0], pdf[3], pdf[2], pdf[3], pdf[0], pdf[1], pdf[2], pdf[1],
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let kind = match &annotation.kind {
+                PendingAnnotationKind::Highlight { rects } => {
+                    PdfAnnotationKind::Highlight { quads: quads(rects) }
+                }
+                PendingAnnotationKind::Underline { rects } => {
+                    PdfAnnotationKind::Underline { quads: quads(rects) }
+                }
+                PendingAnnotationKind::StrikeOut { rects } => {
+                    PdfAnnotationKind::StrikeOut { quads: quads(rects) }
+                }
+                PendingAnnotationKind::Ink { points } => PdfAnnotationKind::Ink {
+                    points: points
+                        .iter()
+                        .map(|&[x, y]| {
+                            let pdf = pdf_rect_from_norm(&page, [x, y, x, y]);
+                            [pdf[0], pdf[1]]
+                        })
+                        .collect(),
+                },
+                PendingAnnotationKind::TextNote { point, contents } => {
+                    let (w_pt, h_pt) = page.size_pt();
+                    let dw = (20.0 / w_pt.max(1.0)) as f32;
+                    let dh = (20.0 / h_pt.max(1.0)) as f32;
+                    let x0 = point[0].clamp(0.0, (1.0 - dw).max(0.0));
+                    let y0 = point[1].clamp(0.0, (1.0 - dh).max(0.0));
+                    let x1 = (x0 + dw).min(1.0);
+                    let y1 = (y0 + dh).min(1.0);
+                    PdfAnnotationKind::TextNote {
+                        rect: pdf_rect_from_norm(&page, [x0, y0, x1, y1]),
+                        contents: contents.clone(),
+                    }
+                }
+            };
+            annotations.push(PdfAnnotation {
+                page_index: annotation.page_idx,
+                kind,
+            });
+        }
+        bytes = add_annotations(&bytes, &annotations)?;
+    }
+    Ok(bytes)
 }
 
 fn is_pdf_path(path: &Path) -> bool {
