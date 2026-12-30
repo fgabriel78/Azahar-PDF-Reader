@@ -7,8 +7,10 @@ and executes `azahar-arena` using `subprocess.run` with timeouts.
 Usage:
   python arena/bench.py conforme [--limit N] [--filter SUBSTR]
   python arena/bench.py hostil [--limit N] [--filter SUBSTR]
-  python arena/bench.py corrientes [--limit N]
+  python arena/bench.py corrientes [--limit N] [--workers N] [--no-detalle]
   python arena/bench.py monstruos [--names fractal babel ...]
+  python arena/bench.py reales [--limit N] [--filter SUBSTR] [--build-refs] [--no-detalle]
+  python arena/bench.py sorpresa [--semilla N] [--limit N] [--filter SUBSTR] [--build-refs] [--no-detalle]
 """
 import argparse
 import collections
@@ -34,6 +36,8 @@ sys.path.insert(0, os.path.join(ARENA_ROOT, "medir"))
 
 UMBRAL_CONFORME = 16.0
 UMBRAL_JBIG2 = 0.01
+# Matches medir/paginas_corrientes.py SIN_DETALLE
+CORRIENTES_SIN_DETALLE = {"bits", "trama"}
 
 WIN_CRASH_CODES = {
     0xC0000005,  # ACCESS_VIOLATION
@@ -213,64 +217,88 @@ def cmd_hostil(args):
 
 def cmd_corrientes(args):
     import corrientes
+    import fino
 
     corpus = os.path.join(ARENA_ROOT, "out", "corrientes")
-    with open(os.path.join(corpus, "indice.json")) as f:
+    with open(os.path.join(corpus, "indice.json"), encoding="utf-8") as f:
         indice = json.load(f)
     lado = indice["lado"]
-    paginas = indice["paginas"]
+    paginas = list(enumerate(indice["paginas"]))
     if args.limit:
         paginas = paginas[: args.limit]
 
-    ok = 0
-    fail_by_tipo = collections.Counter()
-    total_by_tipo = collections.Counter()
-    failures = []
+    def run_one(item):
+        idx, entry = item
+        tipos = entry.get("tipos", [])
+        umbral = entry.get("umbral", 0.025)
+        timeout = entry.get("limite", args.timeout)
 
-    with tempfile.TemporaryDirectory(prefix="azahar_corr_") as tmp:
-        for idx, entry in enumerate(paginas):
-            tipos = entry.get("tipos", [])
-            umbral = entry.get("umbral", 0.025)
-            for t in tipos:
-                total_by_tipo[t] += 1
-
-            pdf = os.path.join(corpus, f"p{idx:02d}.pdf")
-            ref_path = os.path.join(corpus, f"p{idx:02d}.ppm")
+        pdf = os.path.join(corpus, f"p{idx:02d}.pdf")
+        ref_path = os.path.join(corpus, f"p{idx:02d}.ppm")
+        with tempfile.TemporaryDirectory(prefix=f"azahar_corr_{idx}_") as tmp:
             prefix = os.path.join(tmp, f"c{idx}")
-            rc, _out, _err, _dt, timed_out = run_adapter(args.bin, pdf, lado, prefix, [1], args.timeout)
+            rc, _out, _err, _dt, timed_out = run_adapter(args.bin, pdf, lado, prefix, [1], timeout)
             ppm = prefix + "_p1.ppm"
 
             if timed_out or is_crash_returncode(rc) or not os.path.exists(ppm):
                 status = "cuelgue" if timed_out else ("cierre" if is_crash_returncode(rc) else "error")
-                for t in tipos:
-                    fail_by_tipo[t] += 1
-                failures.append((idx, status, 100.0, tipos))
-                continue
+                return idx, status, 100.0, tipos
 
             suyo = leer_ppm(ppm)
             ref = leer_ppm(ref_path)
             if suyo.shape != ref.shape:
-                for t in tipos:
-                    fail_by_tipo[t] += 1
-                failures.append((idx, f"shape({suyo.shape}!={ref.shape})", 100.0, tipos))
-                continue
+                return idx, f"shape({suyo.shape}!={ref.shape})", 100.0, tipos
 
             d = corrientes.distintos(suyo, ref)
             if d <= umbral:
-                ok += 1
-            else:
-                for t in tipos:
-                    fail_by_tipo[t] += 1
-                failures.append((idx, "mal", round(100.0 * d, 2), tipos))
+                if not args.no_detalle and not (CORRIENTES_SIN_DETALLE & set(tipos)):
+                    if not fino.se_parecen(fino.gris(suyo), fino.gris(ref)):
+                        return idx, "detalle", round(100.0 * d, 2), tipos
+                return idx, "bien", round(100.0 * d, 2), tipos
 
-    print(f"CORRIENTES: {ok}/{len(paginas)} ({100.0 * ok / max(1, len(paginas)):.1f}%)")
+            if corrientes.bloques(suyo).std((0, 1)).max() < 1:
+                return idx, "blanco", round(100.0 * d, 2), tipos
+            return idx, "mal", round(100.0 * d, 2), tipos
+
+    t0 = time.perf_counter()
+    if args.workers <= 1:
+        results = [run_one(item) for item in paginas]
+    else:
+        with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            results = list(ex.map(run_one, paginas))
+    elapsed = time.perf_counter() - t0
+
+    counts = collections.Counter()
+    fail_by_tipo = collections.Counter()
+    total_by_tipo = collections.Counter()
+    failures = []
+
+    for idx, status, pct, tipos in results:
+        for t in tipos:
+            total_by_tipo[t] += 1
+        bucket = status if status in ("bien", "detalle", "mal", "blanco", "error", "cierre", "cuelgue") else "mal"
+        counts[bucket] += 1
+        if bucket != "bien":
+            for t in tipos:
+                fail_by_tipo[t] += 1
+            failures.append((idx, status, pct, tipos))
+
+    ok = counts["bien"]
+    total = len(paginas)
+    sem = indice.get("semilla", "?")
+    print(
+        f"CORRIENTES (semilla={sem}, lado={lado}): {ok}/{total} ({100.0 * ok / max(1, total):.1f}%) "
+        f"| bien {ok}  detalle {counts['detalle']}  mal {counts['mal']}  blanco {counts['blanco']}  "
+        f"error {counts['error']}  cierre {counts['cierre']}  cuelgue {counts['cuelgue']} "
+        f"| total={elapsed:.1f}s"
+    )
     if fail_by_tipo:
         print("Fallos por tipo de elemento (peor primero):")
         for tipo, cnt in fail_by_tipo.most_common():
             tot = total_by_tipo[tipo]
             print(f"  {tipo:28s} {cnt:3d}/{tot:<3d} fallos ({100.0*cnt/tot:.0f}%)")
     if args.show_failures and failures:
-        print("\nPrimeros fallos:")
+        print(f"\nPrimeros fallos ({min(args.show_failures, len(failures))}/{len(failures)}):")
         for idx, st, pct, tipos in failures[: args.show_failures]:
             print(f"  p{idx:03d} {st:10s} {pct:6.2f}%  {', '.join(tipos)}")
 
@@ -379,72 +407,90 @@ def reales_coinciden(a, b):
     return reales_distintos(a, b) <= REALES_UMBRAL and reales_tinta(a, b) <= REALES_TINTA
 
 
-def render_judge_mupdf(pdf_path):
+def render_judge_mupdf_rgb(pdf_path, page_num=1):
     import pymupdf
 
     doc = pymupdf.open(pdf_path)
     try:
-        page = doc[0]
+        if page_num < 1 or page_num > len(doc):
+            return None
+        page = doc[page_num - 1]
         r = page.rect
         denom = max(float(r.width), float(r.height), 1e-6)
         scale = REALES_LADO / denom
         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-        return to_blocks(img)
+        return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
     finally:
         doc.close()
 
 
-def render_judge_pdfium(pdf_path):
+def render_judge_pdfium_rgb(pdf_path, page_num=1):
     import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(pdf_path)
     try:
-        page = doc[0]
+        if page_num < 1 or page_num > len(doc):
+            return None
+        page = doc[page_num - 1]
         w, h = page.get_size()
         denom = max(float(w), float(h), 1e-6)
         scale = REALES_LADO / denom
         bm = page.render(scale=scale)
         arr = bm.to_numpy()
         if arr.ndim == 3 and arr.shape[2] >= 3:
-            rgb = arr[:, :, [2, 1, 0]]  # BGR/BGRX -> RGB
-        else:
-            return None
-        return to_blocks(rgb)
+            return arr[:, :, [2, 1, 0]].copy()  # BGR/BGRX -> RGB
+        return None
     finally:
         doc.close()
 
 
-def build_reales_refs(names, pdf_dir, bloques_dir, force=False):
+def build_reales_refs(names, detalle_names, pdf_dir, bloques_dir, force=False, need_gris=True):
+    import fino
+
     os.makedirs(bloques_dir, exist_ok=True)
     judges = []
     for jname, mod_name, fn in (
-        ("mupdf", "pymupdf", render_judge_mupdf),
-        ("pdfium", "pypdfium2", render_judge_pdfium),
+        ("mupdf", "pymupdf", render_judge_mupdf_rgb),
+        ("pdfium", "pypdfium2", render_judge_pdfium_rgb),
     ):
         try:
             __import__(mod_name)
         except ImportError:
             continue
         npz_path = os.path.join(bloques_dir, f"ref_{jname}.npz")
-        if force or not os.path.exists(npz_path):
-            print(f"Building reference cache for {jname} ({len(names)} PDFs)...", flush=True)
+        gris_path = os.path.join(bloques_dir, f"ref_gris_{jname}.npz")
+        build_blk = force or not os.path.exists(npz_path)
+        build_gr = need_gris and (force or not os.path.exists(gris_path))
+        if build_blk or build_gr:
+            what = "blocks+gris" if (build_blk and build_gr) else ("blocks" if build_blk else "gris")
+            target_names = names if build_blk else [n for n in names if n in detalle_names]
+            print(f"Building {what} reference cache for {jname} ({len(target_names)} PDFs)...", flush=True)
             t0 = time.perf_counter()
-            out = {}
+            out_blk = {}
+            out_gris = {}
             errs = 0
-            for n in names:
+            for n in target_names:
                 p = os.path.join(pdf_dir, f"{n}.pdf")
                 if not os.path.exists(p):
                     continue
                 try:
-                    blk = fn(p)
-                    if blk is not None:
-                        out[n] = blk
+                    rgb = fn(p, 1)
+                    if rgb is None:
+                        continue
+                    if build_blk:
+                        blk = to_blocks(rgb)
+                        if blk is not None:
+                            out_blk[n] = blk
+                    if build_gr and n in detalle_names:
+                        out_gris[n] = fino.gris(rgb)
                 except Exception:
                     errs += 1
-            np.savez_compressed(npz_path, **out)
+            if build_blk:
+                np.savez_compressed(npz_path, **out_blk)
+            if build_gr:
+                np.savez_compressed(gris_path, **out_gris)
             print(
-                f"  Saved {len(out)} refs to {npz_path} ({errs} errs) in {time.perf_counter() - t0:.1f}s",
+                f"  Saved {jname} ({len(out_blk)} blk, {len(out_gris)} gris, {errs} errs) in {time.perf_counter() - t0:.1f}s",
                 flush=True,
             )
         judges.append(jname)
@@ -452,6 +498,8 @@ def build_reales_refs(names, pdf_dir, bloques_dir, force=False):
 
 
 def cmd_reales(args):
+    import fino
+
     corpus_json = os.path.join(ARENA_ROOT, "medir", "reales_corpus.json")
     pdf_dir = os.path.join(ARENA_ROOT, "out", "reales", "pdfjs", "test", "pdfs")
     bloques_dir = os.path.join(ARENA_ROOT, "out", "reales", "bloques")
@@ -460,17 +508,30 @@ def cmd_reales(args):
         corpus = json.load(f)["paginas"]
 
     all_names = sorted(corpus)
-    if args.build_refs or not (
+    detalle_names = {n for n, info in corpus.items() if info.get("detalle", False)}
+    need_gris = not args.no_detalle
+
+    missing_blk = not (
         os.path.exists(os.path.join(bloques_dir, "ref_mupdf.npz"))
         or os.path.exists(os.path.join(bloques_dir, "ref_pdfium.npz"))
-    ):
-        build_reales_refs(all_names, pdf_dir, bloques_dir, force=args.build_refs)
+    )
+    missing_gris = need_gris and not (
+        os.path.exists(os.path.join(bloques_dir, "ref_gris_mupdf.npz"))
+        and os.path.exists(os.path.join(bloques_dir, "ref_gris_pdfium.npz"))
+    )
+    if args.build_refs or missing_blk or missing_gris:
+        build_reales_refs(all_names, detalle_names, pdf_dir, bloques_dir, force=args.build_refs, need_gris=need_gris)
 
     judge_data = {}
+    gris_data = {}
     for jname in ("mupdf", "pdfium"):
         npz_path = os.path.join(bloques_dir, f"ref_{jname}.npz")
         if os.path.exists(npz_path):
             judge_data[jname] = dict(np.load(npz_path))
+        if need_gris:
+            gris_path = os.path.join(bloques_dir, f"ref_gris_{jname}.npz")
+            if os.path.exists(gris_path):
+                gris_data[jname] = dict(np.load(gris_path))
     if not judge_data:
         raise SystemExit("No reference caches found. Install pypdfium2 or pymupdf and run with --build-refs.")
 
@@ -526,12 +587,13 @@ def cmd_reales(args):
         best_d = 1.0
         best_t = 1.0
         best_reason = None
+        matched_judges = []
         for j in entry_judges:
             ref = judge_data[j][name]
             d = reales_distintos(blocks, ref)
             t = reales_tinta(blocks, ref)
             if d <= REALES_UMBRAL and t <= REALES_TINTA:
-                return name, "bien", render_s, "", d, t, None
+                matched_judges.append((j, d, t))
             if d < best_d or (d == best_d and t < best_t):
                 best_d, best_t = d, t
                 if abs(blocks.shape[0] - ref.shape[0]) > 1 or abs(blocks.shape[1] - ref.shape[1]) > 1:
@@ -540,6 +602,16 @@ def cmd_reales(args):
                     best_reason = "diff>1%"
                 else:
                     best_reason = "tinta>60%"
+
+        if matched_judges:
+            j0, d0, t0_val = matched_judges[0]
+            if need_gris and name in detalle_names:
+                gris_judges = [j for j, _, _ in matched_judges if j in gris_data and name in gris_data[j]]
+                if gris_judges:
+                    img_gris = fino.gris(img)
+                    if not any(fino.se_parecen(img_gris, gris_data[j][name]) for j in gris_judges):
+                        return name, "detalle", render_s, "fino", d0, t0_val, gris_judges
+            return name, "bien", render_s, "", d0, t0_val, None
 
         first_ref = judge_data[entry_judges[0]][name]
         if reales_liso(blocks) and not reales_liso(first_ref):
@@ -562,7 +634,7 @@ def cmd_reales(args):
         if status == "skip":
             continue
         counts[status] += 1
-        if status in ("bien", "mal", "blanco"):
+        if status in ("bien", "detalle", "mal", "blanco"):
             render_times.append(render_s)
         if status == "error":
             error_msgs[detail[:80]] += 1
@@ -587,7 +659,7 @@ def cmd_reales(args):
     med_s = sorted(render_times)[len(render_times) // 2] if render_times else 0.0
     print(
         f"REALES (pdf.js): {bien}/{judged} ({100.0 * bien / max(1, judged):.1f}%) "
-        f"| bien {bien}  mal {counts['mal']}  blanco {counts['blanco']}  "
+        f"| bien {bien}  detalle {counts['detalle']}  mal {counts['mal']}  blanco {counts['blanco']}  "
         f"error {counts['error']}  cierre {counts['cierre']}  cuelgue {counts['cuelgue']} "
         f"| mediana={med_s:.3f}s | total={elapsed:.1f}s | jueces={','.join(sorted(judge_data))}"
     )
@@ -624,6 +696,311 @@ def cmd_reales(args):
         print(f"\nReport saved to {args.save_report}")
 
 
+def build_sorpresa_refs(plan, pdf_dir, cache_dir, force=False, need_gris=True):
+    import fino
+
+    os.makedirs(cache_dir, exist_ok=True)
+    judges = []
+    for jname, mod_name, fn in (
+        ("mupdf", "pymupdf", render_judge_mupdf_rgb),
+        ("pdfium", "pypdfium2", render_judge_pdfium_rgb),
+    ):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            continue
+        npz_path = os.path.join(cache_dir, f"ref_{jname}.npz")
+        gris_path = os.path.join(cache_dir, f"ref_gris_{jname}.npz")
+        build_blk = force or not os.path.exists(npz_path)
+        build_gr = need_gris and (force or not os.path.exists(gris_path))
+        if build_blk or build_gr:
+            total_pages = sum(len(ks) for ks in plan.values())
+            print(f"Building sorpresa cache for {jname} ({len(plan)} PDFs, {total_pages} pages)...", flush=True)
+            t0 = time.perf_counter()
+            out_blk = {}
+            out_gris = {}
+            errs = 0
+            for doc_id, pages in plan.items():
+                p = os.path.join(pdf_dir, f"{doc_id}.pdf")
+                if not os.path.exists(p):
+                    continue
+                for k in pages:
+                    key = f"{doc_id}|{k}"
+                    try:
+                        rgb = fn(p, k)
+                        if rgb is None:
+                            continue
+                        if build_blk:
+                            blk = to_blocks(rgb)
+                            if blk is not None:
+                                out_blk[key] = blk
+                        if build_gr:
+                            out_gris[key] = fino.gris(rgb)
+                    except Exception:
+                        errs += 1
+            if build_blk:
+                np.savez_compressed(npz_path, **out_blk)
+            if build_gr:
+                np.savez_compressed(gris_path, **out_gris)
+            print(
+                f"  Saved {jname} ({len(out_blk)} blk, {len(out_gris)} gris, {errs} errs) in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+        judges.append(jname)
+    return judges
+
+
+def cmd_sorpresa(args):
+    import fino
+
+    public_dir = os.path.join(ARENA_ROOT, "medir", "sorpresas")
+    semilla = args.semilla
+    if semilla is None:
+        avail = sorted(
+            int(fn[:-5]) for fn in os.listdir(public_dir) if fn.endswith(".json") and fn[:-5].isdigit()
+        )
+        if not avail:
+            raise SystemExit(f"No sorpresa seed files found in {public_dir}")
+        semilla = avail[-1]
+
+    seed_json = os.path.join(public_dir, f"{semilla}.json")
+    pdf_dir = os.path.join(ARENA_ROOT, "out", "sorpresa", str(semilla), "pdf")
+    cache_dir = os.path.join(ARENA_ROOT, "out", "sorpresa", str(semilla), "bloques_bench")
+
+    if not os.path.exists(seed_json):
+        raise SystemExit(f"Missing sorpresa seed list: {seed_json}")
+    if not os.path.isdir(pdf_dir):
+        raise SystemExit(f"Missing sorpresa PDFs directory: {pdf_dir}")
+
+    with open(seed_json, encoding="utf-8") as f:
+        meta = json.load(f)
+
+    full_plan = {entry["id"]: entry["paginas"] for entry in meta["pdfs"]}
+    need_gris = not args.no_detalle
+
+    missing_blk = not (
+        os.path.exists(os.path.join(cache_dir, "ref_mupdf.npz"))
+        and os.path.exists(os.path.join(cache_dir, "ref_pdfium.npz"))
+    )
+    missing_gris = need_gris and not (
+        os.path.exists(os.path.join(cache_dir, "ref_gris_mupdf.npz"))
+        and os.path.exists(os.path.join(cache_dir, "ref_gris_pdfium.npz"))
+    )
+    if args.build_refs or missing_blk or missing_gris:
+        build_sorpresa_refs(full_plan, pdf_dir, cache_dir, force=args.build_refs, need_gris=need_gris)
+
+    judge_data = {}
+    gris_data = {}
+    for jname in ("mupdf", "pdfium"):
+        npz_path = os.path.join(cache_dir, f"ref_{jname}.npz")
+        if os.path.exists(npz_path):
+            judge_data[jname] = dict(np.load(npz_path))
+        if need_gris:
+            gris_path = os.path.join(cache_dir, f"ref_gris_{jname}.npz")
+            if os.path.exists(gris_path):
+                gris_data[jname] = dict(np.load(gris_path))
+    if not judge_data:
+        raise SystemExit("No sorpresa reference caches found.")
+
+    jnames = sorted(judge_data)
+
+    # Compute unanimity across available local judges (and detalle consensus) once and cache it.
+    consensus_path = os.path.join(cache_dir, "consensus.json")
+    if args.build_refs or not os.path.exists(consensus_path):
+        all_keys = [f"{doc_id}|{k}" for doc_id, pages in full_plan.items() for k in pages]
+        unan = []
+        for q in all_keys:
+            if not all(q in judge_data[j] for j in jnames):
+                continue
+            if len(jnames) < 2 or all(
+                reales_coinciden(judge_data[a][q], judge_data[b][q])
+                for i, a in enumerate(jnames)
+                for b in jnames[i + 1 :]
+            ):
+                unan.append(q)
+        det_set = []
+        if need_gris and all(j in gris_data for j in jnames):
+            def check_det(q):
+                if not all(q in gris_data[j] for j in jnames):
+                    return False
+                if len(jnames) < 2:
+                    return True
+                return all(
+                    fino.se_parecen(gris_data[a][q], gris_data[b][q])
+                    for i, a in enumerate(jnames)
+                    for b in jnames[i + 1 :]
+                )
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                det_set = [q for q, ok in zip(unan, ex.map(check_det, unan)) if ok]
+        with open(consensus_path, "w", encoding="utf-8") as f:
+            json.dump({"judges": jnames, "unanimes": unan, "detalle": det_set}, f)
+        print(f"Sorpresa consensus ({','.join(jnames)}): {len(unan)} pages judged, {len(det_set)} with detalle", flush=True)
+
+    with open(consensus_path, encoding="utf-8") as f:
+        cons = json.load(f)
+    unan_set = set(cons["unanimes"])
+    det_set = set(cons["detalle"]) if need_gris else set()
+
+    doc_ids = sorted(full_plan)
+    if args.filter:
+        doc_ids = [d for d in doc_ids if args.filter.lower() in d.lower()]
+    if args.limit:
+        doc_ids = doc_ids[: args.limit]
+
+    # Only run docs that have at least one judged page.
+    doc_plan = [
+        (doc_id, [k for k in full_plan[doc_id] if f"{doc_id}|{k}" in unan_set])
+        for doc_id in doc_ids
+    ]
+    doc_plan = [(d, ks) for d, ks in doc_plan if ks]
+
+    def run_doc(item):
+        doc_id, pages = item
+        pdf = os.path.join(pdf_dir, f"{doc_id}.pdf")
+        out_rows = []
+        if not os.path.exists(pdf):
+            for k in pages:
+                out_rows.append((f"{doc_id}|{k}", "error", 0.0, "missing_pdf", None, None))
+            return out_rows
+
+        with tempfile.TemporaryDirectory(prefix="azahar_sorp_") as tmp:
+            prefix = os.path.join(tmp, "s")
+            rc, out, err, dt, timed_out = run_adapter(args.bin, pdf, REALES_LADO, prefix, pages, args.timeout)
+            page_times = {}
+            page_errs = {}
+            open_err = ""
+            for line in out.splitlines():
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get("paso") == "abrir" and "error" in ev:
+                    open_err = str(ev["error"])
+                elif ev.get("paso") == "pagina":
+                    n = ev.get("n")
+                    if "s" in ev:
+                        page_times[n] = float(ev["s"])
+                    if "error" in ev:
+                        page_errs[n] = str(ev["error"])
+            if not open_err and err:
+                open_err = err.strip()[:160]
+
+            for k in pages:
+                key = f"{doc_id}|{k}"
+                s_val = page_times.get(k, dt / max(1, len(pages)))
+                if timed_out:
+                    out_rows.append((key, "cuelgue", s_val, f">{args.timeout}s", None, None))
+                    continue
+                if is_crash_returncode(rc):
+                    out_rows.append((key, "cierre", s_val, f"rc={rc:#x} {open_err}", None, None))
+                    continue
+                ppm = f"{prefix}_p{k}.ppm"
+                if not os.path.exists(ppm):
+                    out_rows.append((key, "error", s_val, page_errs.get(k) or open_err or "sin_salida", None, None))
+                    continue
+                try:
+                    img = leer_ppm(ppm)
+                    blocks = to_blocks(img)
+                except Exception as e:
+                    out_rows.append((key, "error", s_val, f"ppm_error: {e}", None, None))
+                    continue
+                if blocks is None:
+                    out_rows.append((key, "error", s_val, "empty_blocks", None, None))
+                    continue
+
+                best_d, best_t, best_reason = 1.0, 1.0, None
+                matched = []
+                for j in jnames:
+                    ref = judge_data[j][key]
+                    d = reales_distintos(blocks, ref)
+                    t = reales_tinta(blocks, ref)
+                    if d <= REALES_UMBRAL and t <= REALES_TINTA:
+                        matched.append((j, d, t))
+                    if d < best_d or (d == best_d and t < best_t):
+                        best_d, best_t = d, t
+                        if abs(blocks.shape[0] - ref.shape[0]) > 1 or abs(blocks.shape[1] - ref.shape[1]) > 1:
+                            best_reason = f"size_mismatch({blocks.shape[:2]}!={ref.shape[:2]})"
+                        elif d > REALES_UMBRAL:
+                            best_reason = "diff>1%"
+                        else:
+                            best_reason = "tinta>60%"
+
+                if matched:
+                    _, d0, t0_val = matched[0]
+                    if need_gris and key in det_set:
+                        gj = [j for j, _, _ in matched if j in gris_data and key in gris_data[j]]
+                        if gj:
+                            ig = fino.gris(img)
+                            if not any(fino.se_parecen(ig, gris_data[j][key]) for j in gj):
+                                out_rows.append((key, "detalle", s_val, "fino", d0, t0_val))
+                                continue
+                    out_rows.append((key, "bien", s_val, "", d0, t0_val))
+                    continue
+
+                first_ref = judge_data[jnames[0]][key]
+                if reales_liso(blocks) and not reales_liso(first_ref):
+                    out_rows.append((key, "blanco", s_val, best_reason or "blank", best_d, best_t))
+                else:
+                    out_rows.append((key, "mal", s_val, best_reason or "mal", best_d, best_t))
+        return out_rows
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        nested = list(ex.map(run_doc, doc_plan))
+    elapsed = time.perf_counter() - t0
+
+    counts = collections.Counter()
+    failures = []
+    report_items = []
+    for rows in nested:
+        for key, st, s_val, detail, d, t in rows:
+            counts[st] += 1
+            if st != "bien":
+                failures.append((key, st, detail, d, t))
+            report_items.append(
+                {
+                    "page": key,
+                    "status": st,
+                    "s": round(s_val, 4),
+                    "detail": detail,
+                    "distintos": round(d, 4) if d is not None else None,
+                    "tinta": round(t, 4) if t is not None else None,
+                }
+            )
+
+    judged = sum(counts.values())
+    bien = counts["bien"]
+    print(
+        f"SORPRESA (semilla={semilla}): {bien}/{judged} ({100.0 * bien / max(1, judged):.2f}%) "
+        f"| bien {bien}  detalle {counts['detalle']}  mal {counts['mal']}  blanco {counts['blanco']}  "
+        f"error {counts['error']}  cierre {counts['cierre']}  cuelgue {counts['cuelgue']} "
+        f"| total={elapsed:.1f}s | jueces={','.join(jnames)}"
+    )
+    if args.show_failures and failures:
+        print(f"\nPrimeros fallos ({min(args.show_failures, len(failures))}/{len(failures)}):")
+        for key, st, detail, d, t in failures[: args.show_failures]:
+            ds = f"{100.0 * d:5.1f}%" if d is not None else "    -"
+            ts = f"{100.0 * t:5.1f}%" if t is not None else "    -"
+            print(f"  {st:7s} d={ds} t={ts}  {key:20s} {detail[:60]}")
+
+    if args.save_report:
+        os.makedirs(os.path.dirname(os.path.abspath(args.save_report)), exist_ok=True)
+        with open(args.save_report, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "semilla": semilla,
+                    "judged": judged,
+                    "counts": dict(counts),
+                    "judges": jnames,
+                    "items": report_items,
+                },
+                f,
+                indent=2,
+            )
+        print(f"\nReport saved to {args.save_report}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--bin", default=DEFAULT_BIN)
@@ -644,7 +1021,9 @@ def main():
     pco = sub.add_parser("corrientes")
     pco.add_argument("--limit", type=int)
     pco.add_argument("--timeout", type=float, default=15.0)
+    pco.add_argument("--workers", type=int, default=4)
     pco.add_argument("--show-failures", type=int, default=20)
+    pco.add_argument("--no-detalle", action="store_true")
     pco.set_defaults(func=cmd_corrientes)
 
     pm = sub.add_parser("monstruos")
@@ -660,8 +1039,21 @@ def main():
     pr.add_argument("--workers", type=int, default=6)
     pr.add_argument("--show-failures", type=int, default=40)
     pr.add_argument("--build-refs", action="store_true")
+    pr.add_argument("--no-detalle", action="store_true")
     pr.add_argument("--save-report")
     pr.set_defaults(func=cmd_reales)
+
+    ps = sub.add_parser("sorpresa")
+    ps.add_argument("--semilla", type=int)
+    ps.add_argument("--limit", type=int)
+    ps.add_argument("--filter")
+    ps.add_argument("--timeout", type=float, default=45.0)
+    ps.add_argument("--workers", type=int, default=6)
+    ps.add_argument("--show-failures", type=int, default=40)
+    ps.add_argument("--build-refs", action="store_true")
+    ps.add_argument("--no-detalle", action="store_true")
+    ps.add_argument("--save-report")
+    ps.set_defaults(func=cmd_sorpresa)
 
     args = p.parse_args()
     args.func(args)

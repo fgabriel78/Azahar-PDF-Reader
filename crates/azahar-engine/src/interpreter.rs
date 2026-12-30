@@ -817,6 +817,29 @@ impl<'a> Interpreter<'a> {
         any.then(|| Arc::new(out))
     }
 
+    fn clip_only(&mut self) -> Option<Arc<ClipMask>> {
+        if !self.clip_batch.is_empty() {
+            self.flush_clip_batch(false);
+        }
+        self.gstate.clip.as_ref().map(Arc::clone)
+    }
+
+    /// Resolve an Image XObject or inline image `/ColorSpace` entry, applying
+    /// `/DefaultGray`, `/DefaultRGB`, and `/DefaultCMYK` per ISO 32000-1 §8.6.5.6.
+    fn resolve_image_colorspace(&mut self, obj: &PdfObject, resources: &Dict) -> ColorSpace {
+        if let Ok(resolved) = self.doc.resolve(obj) {
+            if let Some(name) = resolved.as_name() {
+                match name {
+                    "DeviceGray" | "G" => return self.device_cs(0, resources),
+                    "DeviceRGB" | "RGB" => return self.device_cs(1, resources),
+                    "DeviceCMYK" | "CMYK" => return self.device_cs(2, resources),
+                    _ => {}
+                }
+            }
+        }
+        self.resolve_colorspace(obj, resources, 0)
+    }
+
     fn effective_clip(&mut self) -> Option<Arc<ClipMask>> {
         if !self.clip_batch.is_empty() {
             self.flush_clip_batch(false);
@@ -5212,9 +5235,12 @@ form_pixels: self.form_pixels,
 
         let mut is_vert = false;
         let mut is_shift_jis = false;
+        let mut is_euc_jp = false;
+        let mut is_gbk_euc = false;
         let mut is_adobe_uni_cmap = false;
         let mut is_identity_cmap = false;
         let mut is_japan1_ordering = false;
+        let mut cjk_ordering: Option<Vec<u8>> = None;
         let mut embedded_cmap = None;
         let mut predefined_cmap_name: Option<String> = None;
         if let Some(enc_obj) = fdict.get("Encoding") {
@@ -5223,6 +5249,16 @@ form_pixels: self.form_pixels,
                     is_vert = n.ends_with("-V");
                     if n.contains("RKSJ") {
                         is_shift_jis = true;
+                    }
+                    if n == "EUC-H" || n == "EUC-V" {
+                        is_euc_jp = true;
+                    }
+                    if n.starts_with("GBK-EUC")
+                        || n.starts_with("GBKp-EUC")
+                        || n.starts_with("GB-EUC")
+                        || n.starts_with("GBpc-EUC")
+                    {
+                        is_gbk_euc = true;
                     }
                     if n == "Identity-H" || n == "Identity-V" {
                         is_identity_cmap = true;
@@ -5263,6 +5299,7 @@ form_pixels: self.form_pixels,
                                         if ord == b"Japan1" {
                                             is_japan1_ordering = true;
                                         }
+                                        cjk_ordering = Some(ord);
                                     }
                                 }
                             }
@@ -5470,11 +5507,29 @@ form_pixels: self.form_pixels,
                 }
             }
         }
+        if !font.is_embedded {
+            if let Some(ref ord) = cjk_ordering {
+                if let Some(mut cjk) = LoadedFont::from_cjk_ordering(ord, base_font) {
+                    cjk.default_width = font.default_width;
+                    cjk.dw2 = font.dw2;
+                    cjk.widths = font.widths;
+                    cjk.cid_to_gid = font.cid_to_gid;
+                    cjk.to_unicode = font.to_unicode;
+                    font = cjk;
+                }
+            }
+        }
         font.is_vertical = is_vert;
         font.is_shift_jis = is_shift_jis;
+        font.is_euc_jp = is_euc_jp;
+        font.is_gbk_euc = is_gbk_euc;
         font.is_adobe_uni_cmap = is_adobe_uni_cmap;
-        font.is_adobe_japan1_cid =
-            !font.is_embedded && is_japan1_ordering && (is_identity_cmap || embedded_cmap.is_some());
+        font.is_adobe_japan1_cid = !font.is_embedded
+            && is_japan1_ordering
+            && !is_adobe_uni_cmap
+            && (is_identity_cmap
+                || embedded_cmap.is_some()
+                || predefined_cmap_name.is_some());
         if let Some(cm) = embedded_cmap {
             font.code_byte_lens = cm.code_byte_lens;
             font.cid_cmap = cm.cid_ranges;
@@ -6427,10 +6482,22 @@ form_pixels: self.form_pixels,
                 if func.input_arity() != 2 {
                     return None;
                 }
+                // ISO 32000 Table 79: Type 1 /Domain is [xmin xmax ymin ymax], NOT a rectangle [llx lly urx ury].
                 let d4 = dict
                     .get("Domain")
                     .and_then(|o| self.doc.resolve(o).ok())
-                    .and_then(|o| parse_rect(&o))
+                    .and_then(|o| {
+                        let arr = o.as_array()?;
+                        if arr.len() < 4 {
+                            return None;
+                        }
+                        let a = arr[0].as_f64()?;
+                        let b = arr[1].as_f64()?;
+                        let c = arr[2].as_f64()?;
+                        let d = arr[3].as_f64()?;
+                        (a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite())
+                            .then_some([a.min(b), a.max(b), c.min(d), c.max(d)])
+                    })
                     .unwrap_or([0.0, 1.0, 0.0, 1.0]);
                 let matrix = dict
                     .get("Matrix")
@@ -7335,7 +7402,12 @@ form_pixels: self.form_pixels,
         if !is_mask {
             if let Some(r) = obj_ref {
                 if let Some(cached) = self.form_cache.images.get(&(r, self.res_scope)).cloned() {
-                    let eff_clip = self.effective_clip();
+                    // ISO 32000-1 Table 89: an image's /SMask overrides the graphics state /SMask.
+                    let eff_clip = if cached.smask.is_some() || stm.dict.get("SMask").is_some() {
+                        self.clip_only()
+                    } else {
+                        self.effective_clip()
+                    };
                     let hi_ref = if let Some(ref arc) = cached.smask {
                         Some((arc.width, arc.height, arc.alpha.as_slice()))
                     } else {
@@ -7405,8 +7477,15 @@ form_pixels: self.form_pixels,
             if px_count > self.limits.max_image_pixels {
                 return Err(PdfError::LimitExceeded("image XObject pixel count"));
             }
-            // Cumulative per-page decoded image budget prevents thumbnail bombs (`jpeg_progresivos`).
-            if self.image_pixels_decoded.saturating_add(px_count) > self.limits.max_image_pixels {
+            // Cumulative per-page decoded image budget prevents thumbnail bombs (`jpeg_progresivos`,
+            // 48×67M px) while allowing legitimate multi-strip scanned/tiled pages (up to 512M px
+            // when each individual image is <= 16M px).
+            let page_budget = if px_count > 16_000_000 {
+                self.limits.max_image_pixels
+            } else {
+                self.limits.max_image_pixels.saturating_mul(2)
+            };
+            if self.image_pixels_decoded.saturating_add(px_count) > page_budget {
                 return Ok(());
             }
             self.image_pixels_decoded = self.image_pixels_decoded.saturating_add(px_count);
@@ -7473,8 +7552,8 @@ form_pixels: self.form_pixels,
             let cs = stm
                 .dict
                 .get("ColorSpace")
-                .map(|o| self.resolve_colorspace(o, resources, 0))
-                .unwrap_or(ColorSpace::DeviceRGB);
+                .map(|o| self.resolve_image_colorspace(o, resources))
+                .unwrap_or_else(|| self.device_cs(1, resources));
             let nc = cs.n_components();
             let dst_w = (self.gstate.ctm[0].hypot(self.gstate.ctm[1]) - 1e-6)
                 .ceil()
@@ -7530,7 +7609,7 @@ form_pixels: self.form_pixels,
             let pdf_cs = stm
                 .dict
                 .get("ColorSpace")
-                .map(|o| self.resolve_colorspace(o, resources, 0));
+                .map(|o| self.resolve_image_colorspace(o, resources));
             let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
             let Ok(jpeg) = decode_jpeg_with_options(&pre_jpeg, color_transform, self.limits) else {
                 return Ok(());
@@ -7552,7 +7631,7 @@ form_pixels: self.form_pixels,
             let pdf_cs = stm
                 .dict
                 .get("ColorSpace")
-                .map(|o| self.resolve_colorspace(o, resources, 0));
+                .map(|o| self.resolve_image_colorspace(o, resources));
             // ISO 32000 §7.4.9: when an Image XObject explicitly specifies /ColorSpace [/Indexed ...],
             // decode the raw JP2 codestream (`jp2c`) so the PDF's Indexed palette takes precedence
             // over any embedded JP2 `pclr` box.
@@ -7596,8 +7675,8 @@ form_pixels: self.form_pixels,
             let cs = stm
                 .dict
                 .get("ColorSpace")
-                .map(|o| self.resolve_colorspace(o, resources, 0))
-                .unwrap_or(ColorSpace::DeviceGray);
+                .map(|o| self.resolve_image_colorspace(o, resources))
+                .unwrap_or_else(|| self.device_cs(0, resources));
             let fill_rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
             decode_raw_image_to_rgba(
                 w,
@@ -7618,8 +7697,8 @@ form_pixels: self.form_pixels,
             let cs = stm
                 .dict
                 .get("ColorSpace")
-                .map(|o| self.resolve_colorspace(o, resources, 0))
-                .unwrap_or(ColorSpace::DeviceRGB);
+                .map(|o| self.resolve_image_colorspace(o, resources))
+                .unwrap_or_else(|| self.device_cs(1, resources));
             let fill_rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
             decode_raw_image_to_rgba(
                 w,
@@ -7686,7 +7765,12 @@ form_pixels: self.form_pixels,
             }
         }
 
-        let eff_clip = self.effective_clip();
+        // ISO 32000-1 Table 89: an image XObject's /SMask overrides the graphics state /SMask.
+        let eff_clip = if hi_mask_arc.is_some() || stm.dict.get("SMask").is_some() {
+            self.clip_only()
+        } else {
+            self.effective_clip()
+        };
         if is_mask {
             if let Some(pat_name) = self.gstate.fill_pattern.clone() {
                 if let Some(inv_ctm) = mat_invert(self.gstate.ctm) {

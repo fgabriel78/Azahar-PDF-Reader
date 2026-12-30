@@ -23,6 +23,8 @@ pub struct LoadedFont {
     pub is_cid: bool,
     pub is_vertical: bool,
     pub is_shift_jis: bool,
+    pub is_euc_jp: bool,
+    pub is_gbk_euc: bool,
     pub is_adobe_uni_cmap: bool,
     pub is_adobe_japan1_cid: bool,
     pub is_embedded: bool,
@@ -52,6 +54,8 @@ impl Default for LoadedFont {
             is_cid: false,
             is_vertical: false,
             is_shift_jis: false,
+            is_euc_jp: false,
+            is_gbk_euc: false,
             is_adobe_uni_cmap: false,
             is_adobe_japan1_cid: false,
             is_embedded: false,
@@ -176,12 +180,20 @@ impl LoadedFont {
         let sys_data = load_system_font(&lower);
         let mut f = match sys_data {
             Some(arc) => {
-                let upm = ttf_parser::Face::parse(&arc, 0)
+                // `msgothic.ttc` packs MS Gothic (0), MS PGothic (1), MS UI Gothic (2).
+                let face_index = if (lower.contains("pgothic") || lower.contains("p-gothic"))
+                    && ttf_parser::Face::parse(&arc, 1).is_ok()
+                {
+                    1
+                } else {
+                    0
+                };
+                let upm = ttf_parser::Face::parse(&arc, face_index)
                     .map(|face| face.units_per_em() as f64)
                     .unwrap_or(1000.0);
                 Self {
                     font_data: Some(arc),
-                    face_index: 0,
+                    face_index,
                     units_per_em: upm.max(1.0),
                     ..Default::default()
                 }
@@ -196,6 +208,54 @@ impl LoadedFont {
             f.default_width = 556.0;
         }
         f
+    }
+
+    /// Load a CJK system substitute font from CIDSystemInfo `/Ordering` (`GB1`, `CNS1`,
+    /// `Japan1`, `Korea1`) for non-embedded Type 0 CIDFonts whose `/BaseFont` name may be
+    /// legacy-encoded (e.g. raw GBK bytes for SimHei/SimSun) or unrecognized.
+    pub fn from_cjk_ordering(ordering: &[u8], base_font: &str) -> Option<Self> {
+        let lower = base_font.to_ascii_lowercase();
+        let hint = match ordering {
+            b"Japan1" => {
+                if lower.contains("mincho") || lower.contains("ryumin") || lower.contains("kozmin")
+                {
+                    "msmincho"
+                } else if lower.contains("pgothic") || lower.contains("p-gothic") {
+                    "mspgothic"
+                } else {
+                    "msgothic"
+                }
+            }
+            b"Korea1" => "malgun",
+            b"GB1" | b"CNS1" => {
+                if lower.contains("bold") {
+                    "simhei-bold"
+                } else if lower.contains("song") || lower.contains("sung") || lower.contains("ming")
+                {
+                    "simsun"
+                } else {
+                    "simhei"
+                }
+            }
+            _ => return None,
+        };
+        let arc = load_system_font(hint)?;
+        let face_index = if hint == "mspgothic" && ttf_parser::Face::parse(&arc, 1).is_ok() {
+            1
+        } else {
+            0
+        };
+        let upm = ttf_parser::Face::parse(&arc, face_index)
+            .map(|face| face.units_per_em() as f64)
+            .unwrap_or(1000.0);
+        Some(Self {
+            font_data: Some(arc),
+            face_index,
+            units_per_em: upm.max(1.0),
+            default_width: 1000.0,
+            is_cid: true,
+            ..Default::default()
+        })
     }
 
     /// Resolve a TrueType glyph ID following ISO 32000-1 §9.6.6.4.
@@ -602,6 +662,23 @@ impl LoadedFont {
         if let Some(&ch) = self.to_unicode.get(&code) {
             return ch;
         }
+        if self.is_gbk_euc {
+            if let Some(ch) = gbk_to_char(code) {
+                return ch;
+            }
+        }
+        if self.is_euc_jp {
+            if let Some(sjis) = euc_jp_to_sjis(code) {
+                if let Some(cid) = sjis_to_japan1_cid(sjis) {
+                    if let Some(ch) = adobe_japan1_cid_to_char(cid) {
+                        return ch;
+                    }
+                }
+                if let Some(ch) = shift_jis_to_char(sjis) {
+                    return ch;
+                }
+            }
+        }
         if self.is_shift_jis {
             if let Some(ch) = shift_jis_to_char(code) {
                 return ch;
@@ -753,6 +830,85 @@ pub fn adobe_japan1_cid_to_char(cid: u16) -> Option<char> {
         .copied()
         .filter(|&u| u != 0)
         .and_then(|u| char::from_u32(u as u32))
+}
+
+/// Map a 1- or 2-byte GBK character code (`GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`)
+/// to its Unicode scalar value using a delta-encoded zlib-compressed UCS-2 table.
+pub fn gbk_to_char(code: u16) -> Option<char> {
+    if code < 0x80 {
+        return Some(code as u8 as char);
+    }
+    let lead = (code >> 8) as usize;
+    let trail = (code & 0xFF) as usize;
+    if !(0x81..=0xFE).contains(&lead) || !(0x40..=0xFE).contains(&trail) {
+        return None;
+    }
+    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        use std::io::Read;
+        const COMPRESSED: &[u8] = include_bytes!("data/gbk_to_ucs2.zlib");
+        let mut dec = flate2::read::ZlibDecoder::new(COMPRESSED);
+        let mut raw = Vec::with_capacity(48_132);
+        if dec.read_to_end(&mut raw).is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let mut acc: u16 = 0;
+        for chunk in raw.chunks_exact(2) {
+            let delta = u16::from_le_bytes([chunk[0], chunk[1]]);
+            acc = acc.wrapping_add(delta);
+            out.push(acc);
+        }
+        out
+    });
+    let idx = (lead - 0x81) * 191 + (trail - 0x40);
+    table
+        .get(idx)
+        .copied()
+        .filter(|&u| u != 0)
+        .and_then(|u| char::from_u32(u as u32))
+}
+
+/// Convert an EUC-JP (`EUC-H` / `EUC-V`) code to Shift-JIS so it can be decoded via
+/// the bundled `90ms-RKSJ-H` -> Adobe-Japan1 -> Unicode tables.
+fn euc_jp_to_sjis(code: u16) -> Option<u16> {
+    if code < 0x80 {
+        return Some(code);
+    }
+    let b1 = (code >> 8) as u8;
+    let b2 = (code & 0xFF) as u8;
+    if b1 == 0x8E && (0xA1..=0xDF).contains(&b2) {
+        return Some(b2 as u16);
+    }
+    if (0xA1..=0xFE).contains(&b1) && (0xA1..=0xFE).contains(&b2) {
+        let j1 = (b1 - 0x80) as u16;
+        let j2 = (b2 - 0x80) as u16;
+        let s1 = ((j1 + 1) >> 1) + if j1 < 0x5F { 0x70 } else { 0xB0 };
+        let s2 = j2
+            + if (j1 & 1) != 0 {
+                if j2 < 0x60 {
+                    0x1F
+                } else {
+                    0x20
+                }
+            } else {
+                0x7E
+            };
+        return Some((s1 << 8) | s2);
+    }
+    None
+}
+
+fn sjis_to_japan1_cid(sjis: u16) -> Option<u16> {
+    static RKSJ: OnceLock<Option<EmbeddedCMap>> = OnceLock::new();
+    let cm = RKSJ.get_or_init(|| predefined_cjk_cmap("90ms-RKSJ-H")).as_ref()?;
+    let blen = if sjis > 0xFF { 2 } else { 1 };
+    for &(r_blen, lo, hi, start_cid) in &cm.cid_ranges {
+        if r_blen == blen && sjis >= lo && sjis <= hi {
+            return Some(start_cid.saturating_add(sjis - lo));
+        }
+    }
+    None
 }
 
 /// Basic WinAnsiEncoding mapping for bytes 0x80..=0x9F.
@@ -1329,7 +1485,24 @@ pub fn predefined_cjk_cmap(name: &str) -> Option<EmbeddedCMap> {
         }
         out
     });
-    map.get(name).cloned()
+    let canonical = match name {
+        "GBKp-EUC-H" | "GB-EUC-H" | "GBpc-EUC-H" => "GBK-EUC-H",
+        "GBKp-EUC-V" | "GB-EUC-V" | "GBpc-EUC-V" => "GBK-EUC-V",
+        "90msp-RKSJ-H" | "83pv-RKSJ-H" | "Add-RKSJ-H" | "Ext-RKSJ-H" | "RKSJ-H" => "90ms-RKSJ-H",
+        "90msp-RKSJ-V" | "Add-RKSJ-V" | "Ext-RKSJ-V" | "RKSJ-V" => "90ms-RKSJ-V",
+        "EUC-H" | "EUC-V" => {
+            return Some(EmbeddedCMap {
+                code_byte_lens: vec![
+                    (0x00, 0x7F, 1),
+                    (0x8E00, 0x8EFF, 2),
+                    (0xA1A1, 0xFEFE, 2),
+                ],
+                cid_ranges: Vec::new(),
+            });
+        }
+        other => other,
+    };
+    map.get(canonical).cloned()
 }
 
 pub fn parse_cid_cmap(data: &[u8]) -> EmbeddedCMap {
@@ -1586,12 +1759,31 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
         }
     }
 
-    if lower_name.contains("gothic")
-        || lower_name.contains("kozgoth")
-        || lower_name.contains("meiryo")
-        || lower_name.contains("yugoth")
-        || lower_name.contains("hiragino")
-        || lower_name.contains("heiseikakugo")
+    let is_latin_gothic = lower_name.contains("centurygothic")
+        || lower_name.contains("century gothic")
+        || lower_name.contains("franklingothic")
+        || lower_name.contains("franklin gothic")
+        || lower_name.contains("newsgothic")
+        || lower_name.contains("news gothic")
+        || lower_name.contains("tradegothic")
+        || lower_name.contains("trade gothic")
+        || lower_name.contains("bellgothic")
+        || lower_name.contains("lettergothic")
+        || lower_name.contains("bankgothic")
+        || lower_name.contains("copperplate");
+
+    if !is_latin_gothic
+        && (lower_name.contains("msgothic")
+            || lower_name.contains("ms-gothic")
+            || lower_name.contains("mspgothic")
+            || lower_name.contains("ms-pgothic")
+            || lower_name.contains("kozgoth")
+            || lower_name.contains("meiryo")
+            || lower_name.contains("yugoth")
+            || lower_name.contains("hiragino")
+            || lower_name.contains("heiseikakugo")
+            || lower_name.contains("gothicbbb")
+            || lower_name.contains("ipagothic"))
     {
         if let Some(f) = CJK_JP_GOTHIC
             .get_or_init(|| {
@@ -1643,6 +1835,26 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
         || lower_name.contains("mhei")
         || lower_name.contains("kaiti")
     {
+        if lower_name.contains("bold") {
+            static CJK_CN_BOLD: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+            if let Some(f) = CJK_CN_BOLD
+                .get_or_init(|| {
+                    find_first_font(&[
+                        "C:/Windows/Fonts/msyhbd.ttc",
+                        "C:/Windows/Fonts/msyh.ttc",
+                        "C:/Windows/Fonts/simhei.ttf",
+                        "C:/Windows/Fonts/simsun.ttc",
+                        "/System/Library/Fonts/STHeiti Medium.ttc",
+                        "/System/Library/Fonts/PingFang.ttc",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    ])
+                })
+                .clone()
+            {
+                return Some(f);
+            }
+        }
         if let Some(f) = CJK_CN
             .get_or_init(|| {
                 find_first_font(&[
@@ -1759,7 +1971,21 @@ fn load_system_font(lower_name: &str) -> Option<Arc<Vec<u8>>> {
             })
             .clone();
     }
-    if lower_name.contains("times") || lower_name.contains("serif") {
+    if lower_name.contains("times")
+        || lower_name.contains("serif")
+        || lower_name.contains("garamond")
+        || lower_name.contains("palatino")
+        || lower_name.contains("georgia")
+        || lower_name.contains("cambria")
+        || lower_name.contains("bookman")
+        || lower_name.contains("baskerville")
+        || lower_name.contains("minion")
+        || lower_name.contains("caslon")
+        || lower_name.contains("bodoni")
+        || lower_name.contains("didot")
+        || lower_name.contains("sabon")
+        || lower_name.contains("goudy")
+    {
         if lower_name.contains("bold") {
             if let Some(f) = SERIF_BOLD
                 .get_or_init(|| {
@@ -1993,11 +2219,22 @@ pub fn sanitize_ttf(mut data: Vec<u8>) -> Vec<u8> {
 
                 let mut new_glyf = Vec::with_capacity(glen);
                 let mut new_offs = Vec::with_capacity(num_glyphs + 1);
-                for &start in &offs[..num_glyphs] {
+                for i in 0..num_glyphs {
                     new_offs.push(new_glyf.len() as u32);
+                    let start = offs[i];
+                    let next = offs[i + 1];
+                    if next == start {
+                        // Explicitly empty glyph (e.g. space); preserve zero length.
+                        continue;
+                    }
                     if (start as usize) < glen {
-                        let idx = sorted.partition_point(|&x| x <= start);
-                        if let Some(&end) = sorted.get(idx) {
+                        let end = if next > start && (next as usize) <= glen {
+                            Some(next)
+                        } else {
+                            let idx = sorted.partition_point(|&x| x <= start);
+                            sorted.get(idx).copied()
+                        };
+                        if let Some(end) = end {
                             let s = start as usize;
                             let e = (end as usize).min(glen);
                             if e > s {

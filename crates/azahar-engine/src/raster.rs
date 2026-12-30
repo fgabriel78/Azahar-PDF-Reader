@@ -1541,6 +1541,15 @@ impl Pixmap {
             return;
         }
 
+        if !knockout && !track_group && blend_mode == BlendMode::Normal {
+            if let Some([rx0, ry0, rx1, ry1]) =
+                path_as_axis_rect_mat(path, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            {
+                self.fill_axis_rect_analytic(rx0, ry0, rx1, ry1, color_rgb, alpha, clip);
+                return;
+            }
+        }
+
         let edges = build_edges_clipped(path, y_min as f64, y_max as f64);
         if edges.is_empty() {
             return;
@@ -1748,6 +1757,13 @@ impl Pixmap {
         };
         if x_min >= x_max || y_min >= y_max {
             return;
+        }
+        let track_group = group_alpha.is_some() || group_shape.is_some();
+        if !knockout && !track_group && blend_mode == BlendMode::Normal {
+            if let Some([rx0, ry0, rx1, ry1]) = path_as_axis_rect_mat(user_path, ctm) {
+                self.fill_axis_rect_analytic(rx0, ry0, rx1, ry1, color_rgb, alpha, clip);
+                return;
+            }
         }
         let clip_y0 = y_min as f64;
         let clip_y1 = y_max as f64;
@@ -3085,13 +3101,18 @@ impl Pixmap {
                             continue;
                         }
                         // Scale coverage by the fraction of the device pixel footprint inside [0,1]^2
-                        // so edge pixels get exact partial coverage instead of being dropped or over-darkened.
-                        let foot_area = if step_x == 1 && step_y == 1 {
-                            ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                        // for unclipped images (`gigapixel`), but avoid double-attenuating seams
+                        // when an explicit clip mask already clips the image boundary (`7188688`).
+                        let avg_a = if clip.is_some() {
+                            acc_a / total_w
                         } else {
-                            total_w
+                            let foot_area = if step_x == 1 && step_y == 1 {
+                                ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                            } else {
+                                total_w
+                            };
+                            acc_a / foot_area.max(total_w)
                         };
-                        let avg_a = acc_a / foot_area.max(total_w);
                         (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
                     } else {
                         if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
@@ -6564,15 +6585,184 @@ pub(crate) fn path_covers_rect(path: &Path, x0: f64, y0: f64, x1: f64, y1: f64) 
         ry1 = ry1.max(ay);
         area2 += ax * by - bx * ay;
     }
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+        rw > 1e-6
+            && rh > 1e-6
+            && area2.abs() >= rw * rh * 1.99
+            && rx0 <= x0 + 1e-6
+            && ry0 <= y0 + 1e-6
+            && rx1 >= x1 - 1e-6
+            && ry1 >= y1 - 1e-6
+    }
+
+/// Exact analytical box-area coverage fill for a single axis-aligned device-space rectangle.
+/// Prevents subpixel-height/width rules (< 0.25 px) from falling between 4×4 scanlines.
+impl Pixmap {
+    fn fill_axis_rect_analytic(
+        &mut self,
+        rx0: f64,
+        ry0: f64,
+        rx1: f64,
+        ry1: f64,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) {
+        if rx1 <= rx0 || ry1 <= ry0 || alpha <= 0.0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut x_min = (rx0.floor() as isize).clamp(0, w as isize) as usize;
+        let mut x_max = (rx1.ceil() as isize).clamp(0, w as isize) as usize;
+        let mut y_min = (ry0.floor() as isize).clamp(0, h as isize) as usize;
+        let mut y_max = (ry1.ceil() as isize).clamp(0, h as isize) as usize;
+        if let Some(c) = clip {
+            x_min = x_min.max(c.bx0);
+            x_max = x_max.min(c.bx1);
+            y_min = y_min.max(c.by0);
+            y_max = y_max.min(c.by1);
+        }
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        let sr = (color_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sg = (color_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let sb = (color_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let px_rgba = [sr, sg, sb, 255u8];
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
+        let clip_is_none = clip_ref.is_none();
+
+        for y in y_min..y_max {
+            let cov_y = (ry1.min((y + 1) as f64) - ry0.max(y as f64)).clamp(0.0, 1.0) as f32;
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let row_off = y * w;
+            let row_a = alpha * cov_y;
+            let row_full = row_a >= 0.999 && clip_is_none;
+            let full_x0 = (rx0.ceil() as isize).clamp(x_min as isize, x_max as isize) as usize;
+            let full_x1 = (rx1.floor() as isize).clamp(full_x0 as isize, x_max as isize) as usize;
+
+            let blend_one = |data: &mut [u8], x: usize, cov_x: f32| {
+                let mut a_f = row_a * cov_x;
+                if !clip_is_none {
+                    let ca = clip_ref.at(row_off, x, y);
+                    if ca == 0 {
+                        return;
+                    }
+                    a_f *= ca as f32 / 255.0;
+                }
+                let a = (a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                if a == 0 {
+                    return;
+                }
+                let off = (row_off + x) * 4;
+                if a >= 255 {
+                    data[off..off + 4].copy_from_slice(&px_rgba);
+                } else {
+                    let da = data[off + 3] as u32;
+                    if da == 255 {
+                        let inv = 255 - a;
+                        data[off] = ((sr as u32 * a + data[off] as u32 * inv + 127) / 255) as u8;
+                        data[off + 1] =
+                            ((sg as u32 * a + data[off + 1] as u32 * inv + 127) / 255) as u8;
+                        data[off + 2] =
+                            ((sb as u32 * a + data[off + 2] as u32 * inv + 127) / 255) as u8;
+                        data[off + 3] = 255;
+                    } else if da == 0 {
+                        data[off] = sr;
+                        data[off + 1] = sg;
+                        data[off + 2] = sb;
+                        data[off + 3] = a as u8;
+                    } else {
+                        let dw = (da * (255 - a) + 127) / 255;
+                        let out_a = (a + dw).max(1);
+                        let half = out_a / 2;
+                        data[off] =
+                            ((sr as u32 * a + data[off] as u32 * dw + half) / out_a).min(255) as u8;
+                        data[off + 1] = ((sg as u32 * a + data[off + 1] as u32 * dw + half)
+                            / out_a)
+                            .min(255) as u8;
+                        data[off + 2] = ((sb as u32 * a + data[off + 2] as u32 * dw + half)
+                            / out_a)
+                            .min(255) as u8;
+                        data[off + 3] = out_a.min(255) as u8;
+                    }
+                }
+            };
+
+            for x in x_min..full_x0 {
+                let cov_x = (rx1.min((x + 1) as f64) - rx0.max(x as f64)).clamp(0.0, 1.0) as f32;
+                if cov_x > 0.0 {
+                    blend_one(&mut self.data, x, cov_x);
+                }
+            }
+            if row_full {
+                for chunk in self.data[(row_off + full_x0) * 4..(row_off + full_x1) * 4]
+                    .chunks_exact_mut(4)
+                {
+                    chunk.copy_from_slice(&px_rgba);
+                }
+            } else {
+                for x in full_x0..full_x1 {
+                    blend_one(&mut self.data, x, 1.0);
+                }
+            }
+            for x in full_x1..x_max {
+                let cov_x = (rx1.min((x + 1) as f64) - rx0.max(x as f64)).clamp(0.0, 1.0) as f32;
+                if cov_x > 0.0 {
+                    blend_one(&mut self.data, x, cov_x);
+                }
+            }
+        }
+    }
+}
+
+fn path_as_axis_rect_mat(path: &Path, ctm: [f64; 6]) -> Option<[f64; 4]> {
+    if path.subpath_count() != 1 {
+        return None;
+    }
+    let pts = path.subpath_points(0);
+    let n = pts.len();
+    if n < 4 || n > 5 {
+        return None;
+    }
+    let mut dp = [(0.0f64, 0.0f64); 5];
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        dp[i] = mat_transform_point(ctm, x, y);
+    }
+    if n == 5 && ((dp[4].0 - dp[0].0).abs() > 1e-4 || (dp[4].1 - dp[0].1).abs() > 1e-4) {
+        return None;
+    }
+    let mut rx0 = f64::INFINITY;
+    let mut ry0 = f64::INFINITY;
+    let mut rx1 = f64::NEG_INFINITY;
+    let mut ry1 = f64::NEG_INFINITY;
+    let mut area2 = 0.0f64;
+    for i in 0..4 {
+        let (ax, ay) = dp[i];
+        let (bx, by) = dp[(i + 1) % 4];
+        if (ax - bx).abs() > 1e-5 && (ay - by).abs() > 1e-5 {
+            return None;
+        }
+        rx0 = rx0.min(ax);
+        ry0 = ry0.min(ay);
+        rx1 = rx1.max(ax);
+        ry1 = ry1.max(ay);
+        area2 += ax * by - bx * ay;
+    }
+    if !(rx0.is_finite() && ry0.is_finite() && rx1.is_finite() && ry1.is_finite()) {
+        return None;
+    }
     let rw = rx1 - rx0;
     let rh = ry1 - ry0;
-    rw > 1e-6
-        && rh > 1e-6
-        && area2.abs() >= rw * rh * 1.99
-        && rx0 <= x0 + 1e-6
-        && ry0 <= y0 + 1e-6
-        && rx1 >= x1 - 1e-6
-        && ry1 >= y1 - 1e-6
+    if rw > 1e-9 && rh > 1e-9 && area2.abs() >= rw * rh * 1.99 {
+        Some([rx0, ry0, rx1, ry1])
+    } else {
+        None
+    }
 }
 
 fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {
