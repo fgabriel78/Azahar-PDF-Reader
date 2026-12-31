@@ -203,7 +203,7 @@ impl Shading {
         };
 
         let inv_func_mat = match self {
-            Shading::FunctionBased { matrix, .. } => mat_invert(*matrix),
+            Shading::FunctionBased { matrix, .. } => mat_invert(*matrix).map(|_| *matrix),
             _ => None,
         };
 
@@ -218,6 +218,11 @@ impl Shading {
         } = self
         {
             if let Some(inv_m) = inv_func_mat {
+                // Chaotic functions (escape-time fractals) amplify every rounding of the sample
+                // point, so map pixel centres with the most direct formulas: divide by an
+                // axis-aligned CTM's scale and undo a /Matrix's translation before its inverse.
+                let dev_to_user = PointInverse::of_ctm(ctm, inv_ctm);
+                let inv_m = PointInverse::of_matrix(inv_m);
                 let row_cap = (rx1 - rx0).max(1);
                 pixmap.data[ry0 * w * 4..ry1 * w * 4]
                     .par_chunks_mut(w * 4)
@@ -237,11 +242,11 @@ impl Shading {
                                 continue;
                             }
                             let px = x as f64 + 0.5;
-                            let (ux, uy) = mat_transform_point(inv_ctm, px, py);
+                            let (ux, uy) = dev_to_user.apply(px, py);
                             let in_bbox = bbox
                                 .map(|bb| ux >= bb[0] && ux <= bb[2] && uy >= bb[1] && uy <= bb[3])
                                 .unwrap_or(true);
-                            let (fx, fy) = mat_transform_point(inv_m, ux, uy);
+                            let (fx, fy) = inv_m.apply(ux, uy);
                             let in_dom = in_bbox
                                 && fx >= domain[0]
                                 && fx <= domain[1]
@@ -1864,6 +1869,58 @@ fn tessellate_bicubic(
                 p: [p10, p11, p01],
                 c: [c10, c11, c01],
             });
+        }
+    }
+}
+
+/// Maps device points back through a matrix with as few roundings as the matrix allows.
+#[derive(Clone, Copy)]
+enum PointInverse {
+    /// `u = p / a − e / a` per axis (an axis-aligned CTM: each coordinate is one correctly
+    /// rounded quotient plus a constant).
+    AxisDiv { a: f64, d: f64, tx: f64, ty: f64 },
+    /// `u = L⁻¹ (p − t)`: the translation is removed first, then the inverse linear part (exact
+    /// reciprocals for axis-aligned or quarter-turn matrices).
+    Solve { m: [f64; 6], lin: [f64; 4] },
+    Matrix([f64; 6]),
+}
+
+impl PointInverse {
+    fn of_ctm(ctm: [f64; 6], inv: [f64; 6]) -> Self {
+        if ctm[1] == 0.0 && ctm[2] == 0.0 && ctm[0] != 0.0 && ctm[3] != 0.0 {
+            PointInverse::AxisDiv {
+                a: ctm[0],
+                d: ctm[3],
+                tx: ctm[4] / ctm[0],
+                ty: ctm[5] / ctm[3],
+            }
+        } else {
+            PointInverse::Matrix(inv)
+        }
+    }
+
+    fn of_matrix(m: [f64; 6]) -> Self {
+        let [a, b, c, d, _, _] = m;
+        let lin = if b == 0.0 && c == 0.0 {
+            [1.0 / a, 0.0, 0.0, 1.0 / d]
+        } else if a == 0.0 && d == 0.0 {
+            [0.0, 1.0 / b, 1.0 / c, 0.0]
+        } else {
+            let det = a * d - b * c;
+            [d / det, -c / det, -b / det, a / det]
+        };
+        PointInverse::Solve { m, lin }
+    }
+
+    #[inline]
+    fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        match *self {
+            PointInverse::AxisDiv { a, d, tx, ty } => (x / a - tx, y / d - ty),
+            PointInverse::Solve { m, lin } => {
+                let (dx, dy) = (x - m[4], y - m[5]);
+                (lin[0] * dx + lin[1] * dy, lin[2] * dx + lin[3] * dy)
+            }
+            PointInverse::Matrix(inv) => mat_transform_point(inv, x, y),
         }
     }
 }
