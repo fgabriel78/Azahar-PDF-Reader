@@ -10399,6 +10399,34 @@ fn decode_raw_image_to_rgba(
     }
 
     let nc = cs.n_components();
+    // Single-component images of at most 8 bits have at most 256 distinct samples: convert each
+    // once through the generic path and map every pixel through that table.
+    if nc == 1 && matches!(bpc, 1 | 2 | 4 | 8) && smask_matte.is_none() && n > 4096 {
+        let levels = 1usize << bpc;
+        let mut packed = vec![0u8; (levels * bpc + 7) / 8];
+        for v in 0..levels {
+            let bit = v * bpc;
+            packed[bit / 8] |= (v as u8) << (8 - bpc - bit % 8);
+        }
+        let lut = decode_raw_image_to_rgba(
+            levels as u32, 1, bpc, false, fill_rgb, cs, &packed, decode, color_key_mask, None,
+        );
+        if lut.len() == levels * 4 {
+            let w_u = w as usize;
+            let row_bytes = (w_u * bpc + 7) / 8;
+            let mask = ((1u16 << bpc) - 1) as u8;
+            return par_fill_rgba(n, w_u, |px0, dst| {
+                for (i, o) in dst.chunks_exact_mut(4).enumerate() {
+                    let x = (px0 + i) % w_u;
+                    let y = (px0 + i) / w_u;
+                    let bit = x * bpc;
+                    let byte = pixels.get(y * row_bytes + bit / 8).copied().unwrap_or(0);
+                    let v = ((byte >> (8 - bpc - bit % 8)) & mask) as usize;
+                    o.copy_from_slice(&lut[v * 4..v * 4 + 4]);
+                }
+            });
+        }
+    }
     let max_val = ((1u32 << bpc.min(16)) - 1).max(1) as f64;
     let is_indexed = matches!(cs, ColorSpace::Indexed { .. });
     let w_u = w as usize;

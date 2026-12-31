@@ -5607,6 +5607,23 @@ impl ClipMask {
             }
             return;
         }
+        // A still-rectangular clip (e.g. the full page before a first `W`) only needs
+        // materializing where every intersected path can cover: outside the paths' bounds the
+        // result is zero anyway, so shrink the box first instead of filling and then clearing it.
+        if self.alpha.is_empty() && pending_fill.is_none() {
+            let mut b = [self.bx0, self.by0, self.bx1, self.by1];
+            let all_intersect = ops.iter().all(|op| {
+                if let ClipBatchOp::Intersect { px_min, px_max, py_min, py_max, .. } = op {
+                    b = [b[0].max(*px_min), b[1].max(*py_min), b[2].min(*px_max), b[3].min(*py_max)];
+                    true
+                } else {
+                    false
+                }
+            });
+            if all_intersect && b[0] < b[2] && b[1] < b[3] {
+                [self.bx0, self.by0, self.bx1, self.by1] = b;
+            }
+        }
         self.materialize();
 
         let w = self.width as usize;
