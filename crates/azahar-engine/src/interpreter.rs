@@ -614,9 +614,16 @@ fn build_page_ctm(vb: [f64; 4], vw: f64, vh: f64, pw: f64, ph: f64, rot: i32) ->
         270 => ([0.0, 1.0, -1.0, 0.0, vh, 0.0], vh, vw),
         _ => (IDENTITY_MAT, vw, vh),
     };
-    let sx = pw / rw.max(1e-6);
-    let sy = ph / rh.max(1e-6);
-    let scale_flip = [sx, 0.0, 0.0, -sy, 0.0, ph];
+    let mut sx = pw / rw.max(1e-6);
+    let mut sy = ph / rh.max(1e-6);
+    // Fitting a page into whole pixels rounds its shorter side; keep the page's aspect ratio
+    // (one scale, set by the longer side) rather than stretch it by that rounding.
+    let s = if pw >= ph { sx } else { sy };
+    if sx != sy && (rw * s - pw).abs() <= 1.0 && (rh * s - ph).abs() <= 1.0 {
+        sx = s;
+        sy = s;
+    }
+    let scale_flip = [sx, 0.0, 0.0, -sy, 0.0, sy * rh];
     mat_mul(mat_mul(t_origin, r_mat), scale_flip)
 }
 
