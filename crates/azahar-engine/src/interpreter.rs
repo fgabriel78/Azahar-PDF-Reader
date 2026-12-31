@@ -74,6 +74,10 @@ pub(crate) struct RenderCache {
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
     images: HashMap<ImageCacheKey, Arc<CachedImage>>,
     images_bytes: usize,
+    /// JPEGs decoded ahead of their `Do` by [`Interpreter::prefetch_jpegs`], keyed by image and
+    /// reduced decode size.
+    jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), crate::filter::DecodedJpeg>,
+    jpeg_prefetch_bytes: usize,
     oc_cache: HashMap<(u64, String), bool>,
     default_cs_scope: Option<u64>,
     default_cs: Option<Arc<[Option<ColorSpace>; 3]>>,
@@ -1478,10 +1482,100 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Decode in parallel the JPEG image XObjects that `data` paints with `Do`, at the reduced
+    /// size `draw_image_xobject` will ask for, so pages with several photos do not decode them
+    /// one after another. Only a cache warm-up: anything it misses or mispredicts is decoded
+    /// normally when drawn.
+    fn prefetch_jpegs(&mut self, data: &[u8], resources: &Dict) {
+        use rayon::prelude::*;
+        if self.text_collector.is_some() {
+            return;
+        }
+        let Some(xobjects) = resources.get("XObject").and_then(|o| self.doc.resolve(o).ok()) else {
+            return;
+        };
+        let draws = scan_xobject_draws(data, self.gstate.ctm, 64);
+        if draws.len() < 2 {
+            return;
+        }
+        let mut jobs: Vec<((ObjRef, Option<(u32, u32)>), Vec<u8>, Dict, Option<i64>, (u32, u32))> = Vec::new();
+        let mut budget = self.limits.max_image_pixels.min(64_000_000);
+        for (name, ctm) in draws {
+            let Some(obj) = xobjects.dict_get(&name) else { continue };
+            let Some(r) = obj.as_ref() else { continue };
+            let Ok(PdfObject::Stream(stm)) = self.doc.resolve(obj) else { continue };
+            let dict = &stm.dict;
+            if dict.get("Subtype").and_then(|o| o.as_name()) != Some("Image")
+                || dict.contains_key("OC")
+                || dict.get("ImageMask").and_then(|o| o.as_bool()).unwrap_or(false)
+            {
+                continue;
+            }
+            let dim = |key: &str| {
+                dict.get(key)
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_int())
+                    .unwrap_or(0)
+                    .max(0) as u32
+            };
+            let (w, h) = (dim("Width"), dim("Height"));
+            let px = u64::from(w) * u64::from(h);
+            if px == 0 || px > 16_000_000 || px > budget {
+                continue;
+            }
+            let resolved = self.doc.resolve_stream_filter_dict(dict);
+            let (filters, parms) = extract_filters(&resolved);
+            if !filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT")) {
+                continue;
+            }
+            let reducible = !dict.contains_key("Mask");
+            let target = reducible
+                .then(|| image_target_size(w, h, ctm, 1.25))
+                .flatten()
+                .filter(|&(tw, th)| tw <= w / 2 && th <= h / 2);
+            let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
+            let key = (r, target);
+            if self.form_cache.jpeg_prefetch.contains_key(&key)
+                || self.form_cache.images.contains_key(&(r, self.res_scope, target.or(reduce_to)))
+                || jobs.iter().any(|(k, ..)| *k == key)
+            {
+                continue;
+            }
+            let color_transform = extract_color_transform(&resolved, &filters, &parms);
+            budget -= px;
+            let raw = self.doc.raw_stream_bytes(&stm, Some(r));
+            jobs.push((key, raw, resolved, color_transform, (w, h)));
+        }
+        if jobs.len() < 2 {
+            return;
+        }
+        let limits = self.limits;
+        let decoded: Vec<_> = jobs
+            .into_par_iter()
+            .filter_map(|(key, raw, dict, color_transform, (w, h))| {
+                let jpeg_bytes = decode_prefix_filters(&raw, &dict, &["DCTDecode", "DCT"], limits);
+                let min_size = key.1.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+                crate::filter::decode_jpeg_scaled(&jpeg_bytes, color_transform, min_size, limits)
+                    .ok()
+                    .map(|j| (key, j))
+            })
+            .collect();
+        let cache = &mut *self.form_cache;
+        for (key, jpeg) in decoded {
+            if cache.jpeg_prefetch_bytes + jpeg.data.len() > 512 * 1024 * 1024 {
+                cache.jpeg_prefetch.clear();
+                cache.jpeg_prefetch_bytes = 0;
+            }
+            cache.jpeg_prefetch_bytes += jpeg.data.len();
+            cache.jpeg_prefetch.insert(key, jpeg);
+        }
+    }
+
     fn execute_stream(&mut self, data: &[u8], resources: &Dict) -> Result<()> {
         if self.depth > MAX_FORM_DEPTH {
             return Err(PdfError::LimitExceeded("content stream recursion depth"));
         }
+        self.prefetch_jpegs(data, resources);
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
         self.exec_stream_slice(data, &mut operands, resources, true)?;
         self.flush_text_fill();
@@ -8143,23 +8237,31 @@ form_pixels: self.form_pixels,
                 smask_matte,
             )
         } else if is_jpeg {
-            let raw = self.doc.raw_stream_bytes(stm, obj_ref);
-            let pre_jpeg = decode_prefix_filters(
-                &raw,
-                &resolved_stm_dict,
-                &["DCTDecode", "DCT"],
-                self.limits,
-            );
             let pdf_cs = stm
                 .dict
                 .get("ColorSpace")
                 .map(|o| self.resolve_image_colorspace(o, resources));
-            let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
-            let min_size = jpeg_target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
-            let Ok(jpeg) =
-                crate::filter::decode_jpeg_scaled(&pre_jpeg, color_transform, min_size, self.limits)
-            else {
-                return Ok(());
+            let prefetched = obj_ref.and_then(|r| self.form_cache.jpeg_prefetch.remove(&(r, jpeg_target)));
+            let jpeg = if let Some(jpeg) = prefetched {
+                self.form_cache.jpeg_prefetch_bytes =
+                    self.form_cache.jpeg_prefetch_bytes.saturating_sub(jpeg.data.len());
+                jpeg
+            } else {
+                let raw = self.doc.raw_stream_bytes(stm, obj_ref);
+                let pre_jpeg = decode_prefix_filters(
+                    &raw,
+                    &resolved_stm_dict,
+                    &["DCTDecode", "DCT"],
+                    self.limits,
+                );
+                let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
+                let min_size = jpeg_target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+                let Ok(jpeg) =
+                    crate::filter::decode_jpeg_scaled(&pre_jpeg, color_transform, min_size, self.limits)
+                else {
+                    return Ok(());
+                };
+                jpeg
             };
             if jpeg.width > 0 && jpeg.height > 0 {
                 w = jpeg.width;
@@ -9626,6 +9728,121 @@ fn path_as_axis_rect_transformed(path: &Path, ctm: [f64; 6]) -> Option<[f64; 4]>
 }
 
 #[inline]
+/// Cheap pre-pass over a content stream returning, for each `/Name Do`, the XObject name and
+/// the CTM it is painted with (tracking only `q`, `Q` and `cm`). Stops at the first inline image
+/// or after `max` draws; strings, arrays and dictionaries are skipped.
+fn scan_xobject_draws(data: &[u8], ctm: [f64; 6], max: usize) -> Vec<(String, [f64; 6])> {
+    let mut out = Vec::new();
+    let mut stack: Vec<[f64; 6]> = Vec::new();
+    let mut ctm = ctm;
+    let mut nums: Vec<f64> = Vec::with_capacity(8);
+    let mut name: Option<&[u8]> = None;
+    let mut i = 0;
+    let n = data.len();
+    while i < n && out.len() < max {
+        let b = data[i];
+        if is_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'%' => {
+                while i < n && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                let mut depth = 0usize;
+                while i < n {
+                    match data[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+                nums.clear();
+                name = None;
+            }
+            b'<' if data.get(i + 1) != Some(&b'<') => {
+                while i < n && data[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+                nums.clear();
+                name = None;
+            }
+            b'<' | b'>' | b'[' | b']' | b'{' | b'}' => {
+                i += 1;
+                nums.clear();
+                name = None;
+            }
+            b'/' => {
+                let st = i + 1;
+                i = st;
+                while i < n && !is_ws_or_delim(data[i]) {
+                    i += 1;
+                }
+                nums.clear();
+                name = Some(&data[st..i]);
+            }
+            _ => {
+                let st = i;
+                while i < n && !is_ws_or_delim(data[i]) {
+                    i += 1;
+                }
+                if i == st {
+                    i += 1;
+                    continue;
+                }
+                let tok = &data[st..i];
+                if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.') {
+                    match std::str::from_utf8(tok).ok().and_then(|t| t.parse::<f64>().ok()) {
+                        Some(v) => nums.push(v),
+                        None => nums.clear(),
+                    }
+                    name = None;
+                    continue;
+                }
+                match tok {
+                    b"q" => stack.push(ctm),
+                    b"Q" => {
+                        if let Some(prev) = stack.pop() {
+                            ctm = prev;
+                        }
+                    }
+                    b"cm" if nums.len() >= 6 => {
+                        let k = nums.len() - 6;
+                        let m = [nums[k], nums[k + 1], nums[k + 2], nums[k + 3], nums[k + 4], nums[k + 5]];
+                        if m.iter().all(|v| v.is_finite()) {
+                            ctm = mat_mul(m, ctm);
+                        }
+                    }
+                    b"Do" => {
+                        if let Some(nm) = name.filter(|nm| !nm.contains(&b'#')) {
+                            if let Ok(nm) = std::str::from_utf8(nm) {
+                                out.push((nm.to_string(), ctm));
+                            }
+                        }
+                    }
+                    b"BI" => break,
+                    _ => {}
+                }
+                nums.clear();
+                name = None;
+            }
+        }
+    }
+    out
+}
+
 fn num(args: &[PdfObject], idx: usize) -> f64 {
     args.get(idx).and_then(|o| o.as_f64()).unwrap_or(0.0)
 }
