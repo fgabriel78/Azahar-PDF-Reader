@@ -211,6 +211,9 @@ pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
 /// `min_size`, as a fraction of the full JPEG size per axis, lets the decoder use a reduced
 /// IDCT (1/2, 1/4, or 1/8 scale) whose output still covers at least that fraction.
 fn run_jpeg_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>) -> Result<DecodedJpeg> {
+    if let Some(img) = run_zune_decoder(bytes, limits, min_size) {
+        return Ok(img);
+    }
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
     decoder
         .read_info()
@@ -267,6 +270,135 @@ fn run_jpeg_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>)
         height: height as u32,
         channels,
         data: decoded,
+    })
+}
+
+/// Colour model `jpeg-decoder` assigns to an 8-bit JPEG (component IDs, JFIF, then the Adobe
+/// APP14 transform), or `None` when it would reject the file or the header is not plain
+/// sequential/progressive Huffman 8-bit.
+fn jpeg_decoder_color_model(data: &[u8]) -> Option<zune_jpeg::zune_core::colorspace::ColorSpace> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace as Zcs;
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let (mut ids, mut is_jfif, mut adobe): (Option<Vec<u8>>, bool, Option<u8>) = (None, false, None);
+    let mut i = 2usize;
+    loop {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        let marker = *data.get(i)?;
+        i += 1;
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([*data.get(i)?, *data.get(i + 1)?]) as usize;
+        let body = data.get(i + 2..i + len.max(2))?;
+        match marker {
+            0xC0..=0xC2 => {
+                if body.len() < 6 || body[0] != 8 || ids.is_some() {
+                    return None;
+                }
+                let nf = body[5] as usize;
+                ids = Some((0..nf).map(|c| body.get(6 + c * 3).copied()).collect::<Option<_>>()?);
+            }
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            0xE0 if body.len() >= 5 && &body[..5] == b"JFIF\0" => is_jfif = true,
+            0xEE if body.len() >= 12 && &body[..6] == b"Adobe\0" => adobe = Some(body[11]),
+            0xDA => break,
+            _ => {}
+        }
+        i += len;
+    }
+    let ids = ids?;
+    match ids.len() {
+        1 => Some(Zcs::Luma),
+        3 => match (ids[0], ids[1], ids[2]) {
+            (1, 2, 3) => Some(Zcs::YCbCr),
+            (82, 71, 66) => Some(Zcs::RGB),
+            (1, 34, 35) | (114, 103, 98) => None,
+            _ if is_jfif => Some(Zcs::YCbCr),
+            _ => match adobe {
+                Some(0) => Some(Zcs::RGB),
+                Some(1) | None => Some(Zcs::YCbCr),
+                _ => None,
+            },
+        },
+        4 => match adobe {
+            Some(0) | None => Some(Zcs::CMYK),
+            Some(2) => Some(Zcs::YCCK),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Fast path for [`run_jpeg_decoder`] using `zune-jpeg`, returning samples in the same layout
+/// as `jpeg-decoder` (four-component images as inverted CMYK, YCCK as `[R, G, B, 255 - K]`).
+/// Returns `None` whenever the two decoders could disagree on the colour model, so the caller
+/// falls back to `jpeg-decoder`.
+fn run_zune_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>) -> Option<DecodedJpeg> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace as Zcs;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+
+    let model = jpeg_decoder_color_model(bytes)?;
+    let (out_cs, channels) = match model {
+        Zcs::Luma => (Zcs::Luma, 1u8),
+        Zcs::YCbCr | Zcs::RGB => (Zcs::RGB, 3),
+        _ => (Zcs::CMYK, 4),
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
+        .jpeg_set_out_colorspace(out_cs);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    if decoder.input_colorspace()? != model {
+        return None;
+    }
+    let (fw, fh) = decoder.dimensions()?;
+    if fw == 0 || fh == 0 || (fw as u64) * (fh as u64) > limits.max_image_pixels {
+        return None;
+    }
+    let scale = min_size.and_then(|(fx, fy)| {
+        let (nw, nh) = ((fw as f64 * fx).ceil() as usize, (fh as f64 * fy).ceil() as usize);
+        [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
+            .into_iter()
+            .find(|&s| decoder.scaled_dimensions(s).is_some_and(|(sw, sh)| sw >= nw && sh >= nh))
+    });
+    let (width, height, mut data) = match scale {
+        Some(s) => {
+            let (sw, sh) = decoder.scaled_dimensions(s)?;
+            let mut out = vec![0u8; decoder.scaled_output_buffer_size(s)?];
+            decoder.decode_scaled_into(s, &mut out).ok()?;
+            (sw, sh, out)
+        }
+        None => {
+            let out = decoder.decode().ok()?;
+            (fw, fh, out)
+        }
+    };
+    if data.len() != width * height * channels as usize {
+        return None;
+    }
+    if channels == 4 {
+        for b in &mut data {
+            *b = 255 - *b;
+        }
+    }
+    Some(DecodedJpeg {
+        width: width as u32,
+        height: height as u32,
+        channels,
+        data,
     })
 }
 
