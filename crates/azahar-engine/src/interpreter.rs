@@ -4190,8 +4190,6 @@ impl<'a> Interpreter<'a> {
                                                 gs.stroke_cs = pcs.clone();
                                                 gs.stroke_color = pcol.clone();
                                             }
-                                            let saved_over = self.form_cache.form_over;
-                                            self.form_cache.form_over = over * (MW as f64 / max_step.max(1e-9)).max(1.0);
                                             let mut sub = Interpreter {
                                                 doc: self.doc,
                                                 pixmap: &mut mean_pix,
@@ -4241,7 +4239,6 @@ impl<'a> Interpreter<'a> {
                                                 text_collector: None,
                                             };
                                             let _ = sub.execute_stream(&pat_bytes, &pat_res);
-                                            sub.form_cache.form_over = saved_over;
                                             self.op_count = sub.op_count;
                                             self.form_op_count = sub.form_op_count;
                                             self.form_calls = sub.form_calls;
