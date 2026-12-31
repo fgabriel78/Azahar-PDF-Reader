@@ -97,12 +97,40 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
 
                 // Center: page navigation
                 cols[1].horizontal_centered(|ui| {
-                    let center_w = 196.0;
+                    let has_labels = tab.page_labels.is_some();
+                    let center_w = if has_labels { 318.0 } else { 254.0 };
                     let pad = ((ui.available_width() - center_w) * 0.5).max(0.0);
                     ui.add_space(pad);
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     let has_doc = tab.page_count > 0;
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::NavBack,
+                        24.0,
+                        false,
+                        tab.can_go_back(),
+                        app.tr.t(TextKey::NavBack),
+                    )
+                    .clicked()
+                    {
+                        tab.go_back();
+                    }
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::NavForward,
+                        24.0,
+                        false,
+                        tab.can_go_forward(),
+                        app.tr.t(TextKey::NavForward),
+                    )
+                    .clicked()
+                    {
+                        tab.go_forward();
+                    }
+                    ui.add_space(4.0);
                     if icon_button(
                         ui,
                         palette,
@@ -114,7 +142,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     )
                     .clicked()
                     {
-                        tab.go_to_page(0);
+                        tab.jump_to_page(0);
                     }
                     if icon_button(
                         ui,
@@ -133,7 +161,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     let edit = ui.add_enabled(
                         has_doc,
                         egui::TextEdit::singleline(&mut tab.page_input_buf)
-                            .desired_width(36.0)
+                            .desired_width(if has_labels { 56.0 } else { 36.0 })
                             .align(Align2::CENTER_CENTER),
                     );
                     if tab.page_input_focus_req {
@@ -151,24 +179,20 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     let pressed_enter = edit.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (edit.lost_focus() || pressed_enter) && has_doc {
-                        if let Ok(p) = tab.page_input_buf.trim().parse::<usize>() {
-                            if p >= 1 && p <= tab.page_count {
-                                tab.go_to_page(p - 1);
-                            } else {
-                                tab.page_input_buf = (tab.current_page + 1).to_string();
-                            }
-                        } else {
-                            tab.page_input_buf = (tab.current_page + 1).to_string();
+                        match tab.resolve_page_input(&tab.page_input_buf) {
+                            Some(p) => tab.jump_to_page(p),
+                            None => tab.page_input_buf = tab.page_label(tab.current_page),
                         }
                         if pressed_enter {
                             edit.surrender_focus();
                         }
                     }
-                    ui.label(rich_regular(
-                        format!("/ {}", tab.page_count),
-                        12.0,
-                        palette.text_muted,
-                    ));
+                    let total = if has_labels {
+                        format!("({} / {})", tab.current_page + 1, tab.page_count)
+                    } else {
+                        format!("/ {}", tab.page_count)
+                    };
+                    ui.label(rich_regular(total, 12.0, palette.text_muted));
 
                     if icon_button(
                         ui,
@@ -194,7 +218,7 @@ pub fn render_bottom_bar(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     )
                     .clicked()
                     {
-                        tab.go_to_page(tab.page_count - 1);
+                        tab.jump_to_page(tab.page_count - 1);
                     }
                 });
 

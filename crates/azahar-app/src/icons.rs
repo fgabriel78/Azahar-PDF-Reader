@@ -61,6 +61,8 @@ pub enum Icon {
     StrikeOut,
     TextNote,
     Keyboard,
+    NavBack,
+    NavForward,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -607,6 +609,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 }
             }
             painter.line_segment([p(-3.5, 2.9), p(3.5, 2.9)], thin);
+        }
+        Icon::NavBack | Icon::NavForward => {
+            let d = if icon == Icon::NavBack { 1.0 } else { -1.0 };
+            painter.line_segment([p(-6.0 * d, 0.0), p(6.0 * d, 0.0)], st);
+            painter.line_segment([p(-6.0 * d, 0.0), p(-1.5 * d, -4.5)], st);
+            painter.line_segment([p(-6.0 * d, 0.0), p(-1.5 * d, 4.5)], st);
         }
     }
 }

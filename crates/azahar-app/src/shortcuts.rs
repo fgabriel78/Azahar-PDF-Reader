@@ -28,6 +28,15 @@ fn shortcut_rows(tr: &Translator) -> Vec<(String, &str)> {
         (c("0"), tr.t(TextKey::ShortcutZoomReset)),
         ("PgDn / PgUp, → / ←".to_owned(), tr.t(TextKey::ShortcutPageNav)),
         ("Home / End".to_owned(), tr.t(TextKey::ShortcutFirstLast)),
+        (
+            if cfg!(target_os = "macos") {
+                "Cmd+[ / Cmd+], Alt+← / Alt+→".to_owned()
+            } else {
+                "Alt+← / Alt+→".to_owned()
+            },
+            tr.t(TextKey::ShortcutBackForward),
+        ),
+        ("F5".to_owned(), tr.t(TextKey::ShortcutReload)),
         ("F11".to_owned(), tr.t(TextKey::ShortcutSlideshow)),
         ("Esc".to_owned(), tr.t(TextKey::ShortcutEscape)),
         ("F1".to_owned(), tr.t(TextKey::ShortcutHelp)),

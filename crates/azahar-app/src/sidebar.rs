@@ -17,6 +17,7 @@ pub enum SidebarTab {
     Bookmarks,
     Signatures,
     Properties,
+    Search,
 }
 
 pub fn render_left_rail_and_sidebar(
@@ -55,6 +56,7 @@ pub fn render_left_rail_and_sidebar(
                     (SidebarTab::Bookmarks, Icon::Bookmarks, TextKey::TabBookmarks, None),
                     (SidebarTab::Signatures, Icon::Signatures, TextKey::TabSignatures, sig_dot),
                     (SidebarTab::Properties, Icon::Info, TextKey::TabProperties, None),
+                    (SidebarTab::Search, Icon::Search, TextKey::TabSearchResults, None),
                 ] {
                     let active = app.show_sidebar && app.sidebar_tab == st;
                     if rail_button(ui, palette, icon, app.tr.t(tip_key), active, dot).clicked() {
@@ -75,6 +77,7 @@ pub fn render_left_rail_and_sidebar(
 
     let mut close_drawer = false;
     let mut open_sign = false;
+    let mut open_search = false;
     let mut render_requests: Vec<(u64, std::sync::Arc<azahar_engine::Document>, CacheKey, u32)> =
         Vec::new();
 
@@ -94,6 +97,7 @@ pub fn render_left_rail_and_sidebar(
                 SidebarTab::Bookmarks => TextKey::TabBookmarks,
                 SidebarTab::Signatures => TextKey::TabSignatures,
                 SidebarTab::Properties => TextKey::TabProperties,
+                SidebarTab::Search => TextKey::TabSearchResults,
             };
             egui::Frame::default()
                 .fill(palette.surface_subtle)
@@ -142,6 +146,11 @@ pub fn render_left_rail_and_sidebar(
                 SidebarTab::Properties => {
                     render_properties(tab, ui, palette, &app.tr);
                 }
+                SidebarTab::Search => {
+                    if render_search_results(tab, ui, palette, &app.tr) {
+                        open_search = true;
+                    }
+                }
             }
         });
 
@@ -150,6 +159,12 @@ pub fn render_left_rail_and_sidebar(
     }
     if close_drawer {
         app.show_sidebar = false;
+    }
+    if open_search {
+        if let Some(tab) = app.active_tab.and_then(|i| app.tabs.get_mut(i)) {
+            tab.search_open = true;
+            tab.search_focus_req = true;
+        }
     }
     if open_sign {
         if let Some(p) = app.active_tab.and_then(|i| app.tabs.get(i).map(|t| t.current_page)) {
@@ -248,10 +263,11 @@ fn render_thumbnails(
                 );
 
                 // Page number pill
-                let num_str = format!("{}", p + 1);
+                let num_str = tab.page_label(p);
+                let pill_w = (num_str.chars().count() as f32 * 7.5 + 16.0).clamp(30.0, slot.width());
                 let pill_rect = Rect::from_center_size(
                     pos2(slot.center().x, slot.bottom() - 14.0),
-                    vec2(30.0, 18.0),
+                    vec2(pill_w, 18.0),
                 );
                 if selected {
                     ui.painter()
@@ -276,8 +292,125 @@ fn render_thumbnails(
         });
 
     if let Some(p) = jump_to {
-        tab.go_to_page(p);
+        tab.jump_to_page(p);
     }
+}
+
+/// List every search hit with its surrounding text. Returns true when the user asks to
+/// open the search bar from the empty state.
+fn render_search_results(
+    tab: &mut crate::document_tab::DocTab,
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tr: &azahar_i18n::Translator,
+) -> bool {
+    let searched = !tab.search_last_query.trim().is_empty();
+    if !searched || tab.search_hits.is_empty() {
+        let mut open = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            let (ir, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+            paint_icon(ui.painter(), ir, Icon::Search, palette.text_muted.linear_multiply(0.5));
+            ui.add_space(8.0);
+            let text = if searched {
+                tr.t(TextKey::SearchNoMatches)
+            } else {
+                tr.t(TextKey::SearchResultsHint)
+            };
+            ui.add(egui::Label::new(rich_regular(text, 13.0, palette.text_muted)).wrap());
+            if !tab.search_open {
+                ui.add_space(8.0);
+                if ui.button(tr.t(TextKey::SearchPlaceholder)).clicked() {
+                    open = true;
+                }
+            }
+        });
+        return open;
+    }
+
+    const MAX_HITS: usize = 2000;
+    let total = tab.search_hits.len();
+    let summary = if total >= MAX_HITS {
+        tr.t_fmt(TextKey::SearchResultsTruncated, &[("count", &total.to_string())])
+    } else {
+        tr.t_fmt(TextKey::SearchResultsCount, &[("count", &total.to_string())])
+    };
+    egui::Frame::default()
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.label(rich_regular(summary, 12.0, palette.text_muted));
+        });
+
+    let row_height = 48.0;
+    let mut select: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("search_results_scroll", tab.id))
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, total, |ui, range| {
+            for i in range {
+                let hit = &tab.search_hits[i];
+                let selected = i == tab.search_current;
+                let (rect, resp) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), row_height),
+                    Sense::click(),
+                );
+                let fill = if selected {
+                    palette.accent_soft
+                } else if resp.hovered() {
+                    palette.surface_subtle
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect.shrink2(vec2(6.0, 2.0)), CornerRadius::same(5), fill);
+
+                let inner = rect.shrink2(vec2(14.0, 6.0));
+                let page_text = tr.t_fmt(
+                    TextKey::SearchResultPage,
+                    &[("page", &tab.page_label(hit.page_idx))],
+                );
+                ui.painter().text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    page_text,
+                    font_semibold(11.0),
+                    if selected { palette.accent } else { palette.text_muted },
+                );
+
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = inner.width();
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let plain = egui::TextFormat {
+                    font_id: font_regular(12.5),
+                    color: palette.text,
+                    ..Default::default()
+                };
+                let strong = egui::TextFormat {
+                    font_id: font_semibold(12.5),
+                    color: palette.text,
+                    background: palette.status_warn.linear_multiply(0.35),
+                    ..Default::default()
+                };
+                job.append(&hit.context_before, 0.0, plain.clone());
+                job.append(&hit.context_match, 0.0, strong);
+                job.append(&hit.context_after, 0.0, plain);
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                ui.painter().galley(
+                    pos2(inner.left(), inner.top() + 17.0),
+                    galley,
+                    palette.text,
+                );
+
+                if resp.clicked() {
+                    select = Some(i);
+                }
+            }
+        });
+
+    if let Some(i) = select {
+        tab.select_search_hit(i);
+    }
+    false
 }
 
 fn render_bookmarks(
@@ -320,7 +453,7 @@ fn render_bookmarks(
         });
 
     if let Some(p) = jump_to {
-        tab.go_to_page(p);
+        tab.jump_to_page(p);
     }
 }
 
@@ -660,7 +793,7 @@ fn render_signatures(
                 });
         });
     if let Some(p) = jump_to_page {
-        tab.go_to_page(p);
+        tab.jump_to_page(p);
     }
     sign_clicked
 }

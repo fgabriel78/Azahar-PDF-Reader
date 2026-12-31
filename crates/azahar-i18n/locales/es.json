@@ -226,5 +226,19 @@
   "shortcut_slideshow": "Presentación (pantalla completa)",
   "shortcut_escape": "Cancelar herramienta, cerrar búsqueda, quitar selección o salir de la presentación",
   "shortcut_help": "Mostrar esta lista",
-  "shortcut_scroll_wheel": "rueda del ratón"
+  "shortcut_scroll_wheel": "rueda del ratón",
+  "nav_back": "Atrás (Alt+←)",
+  "nav_forward": "Adelante (Alt+→)",
+  "search_whole_word": "Solo palabras completas",
+  "search_ignore_accents": "Ignorar acentos (á = a)",
+  "search_show_results": "Mostrar todos los resultados",
+  "tab_search_results": "Resultados de búsqueda",
+  "search_results_hint": "Escribe en la barra de búsqueda (Ctrl+F) para ver aquí todas las coincidencias.",
+  "search_results_count": "{count} coincidencias",
+  "search_results_truncated": "Mostrando las primeras {count} coincidencias",
+  "search_result_page": "Página {page}",
+  "reload_success": "{file} recargado",
+  "reload_changed_unsaved": "{file} ha cambiado en el disco. Pulsa F5 para recargar (se perderán los cambios no guardados).",
+  "shortcut_back_forward": "Atrás / adelante en el historial de navegación",
+  "shortcut_reload": "Recargar el documento desde el disco"
 }

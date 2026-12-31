@@ -3,6 +3,7 @@
 mod app;
 mod bottom_bar;
 mod document_tab;
+mod file_watch;
 mod home;
 mod icons;
 mod os_integration;
@@ -239,6 +240,51 @@ mod tests {
         let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
         let items = outline::extract_outline(&doc);
         assert!(items.is_empty());
+    }
+
+    fn test_tab(page_count: usize) -> document_tab::DocTab {
+        let pdf = azahar_engine::build_simple_pdf(200.0, 200.0, b"");
+        let doc = Arc::new(Document::from_bytes(Arc::new(pdf.clone())).unwrap());
+        let mut tab =
+            document_tab::DocTab::new(1, None, "t".into(), pdf, doc, Vec::new(), None);
+        tab.page_count = page_count;
+        tab
+    }
+
+    #[test]
+    fn navigation_history_back_and_forward() {
+        let mut tab = test_tab(10);
+        tab.jump_to_page(4);
+        tab.jump_to_page(7);
+        tab.go_to_page(8); // sequential navigation is not recorded
+        assert_eq!(tab.nav_back, vec![0, 4]);
+
+        tab.go_back();
+        assert_eq!(tab.current_page, 4);
+        tab.go_back();
+        assert_eq!(tab.current_page, 0);
+        assert!(!tab.can_go_back());
+        tab.go_forward();
+        assert_eq!(tab.current_page, 4);
+        assert!(tab.can_go_forward());
+
+        // A new jump discards the forward stack.
+        tab.jump_to_page(2);
+        assert!(!tab.can_go_forward());
+        tab.go_back();
+        assert_eq!(tab.current_page, 4);
+    }
+
+    #[test]
+    fn page_input_resolves_labels_then_numbers() {
+        let mut tab = test_tab(4);
+        tab.page_labels = Some(vec!["i".into(), "ii".into(), "1".into(), "A-1".into()]);
+        assert_eq!(tab.resolve_page_input("ii"), Some(1));
+        assert_eq!(tab.resolve_page_input("a-1"), Some(3));
+        assert_eq!(tab.resolve_page_input(" 1 "), Some(2)); // label wins over physical number
+        assert_eq!(tab.resolve_page_input("4"), Some(3));
+        assert_eq!(tab.resolve_page_input("9"), None);
+        assert_eq!(tab.page_label(0), "i");
     }
 
     #[test]

@@ -1278,6 +1278,8 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
         .and_then(|i| app.tabs.get(i))
         .is_some_and(|t| t.search_open);
     if search_open {
+        let show_results_active = app.show_sidebar && app.sidebar_tab == SidebarTab::Search;
+        let mut show_results_clicked = false;
         egui::Panel::top("doc_search_bar")
             .exact_size(38.0)
             .frame(
@@ -1305,9 +1307,9 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                         tab.search_focus_req = false;
                     }
 
-                    // Re-run search automatically when query or case-sensitivity changes
+                    // Re-run search automatically when the query or options change
                     if tab.search_query != tab.search_last_query
-                        || tab.search_case_sensitive != tab.search_last_case
+                        || tab.search_opts != tab.search_last_opts
                     {
                         tab.run_search();
                     }
@@ -1322,38 +1324,28 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                         resp.request_focus();
                     }
 
-                    // Case-sensitive Aa toggle
-                    let cs_btn = egui::Button::new(rich_semibold(
+                    let opts = &mut tab.search_opts;
+                    search_toggle(
+                        ui,
+                        palette,
                         "Aa",
-                        12.0,
-                        if tab.search_case_sensitive {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        },
-                    ))
-                    .fill(if tab.search_case_sensitive {
-                        palette.accent_soft
-                    } else {
-                        palette.surface
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if tab.search_case_sensitive {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(5));
-                    if ui
-                        .add(cs_btn)
-                        .on_hover_text(app.tr.t(TextKey::SearchCaseSensitive))
-                        .clicked()
-                    {
-                        tab.search_case_sensitive = !tab.search_case_sensitive;
-                        tab.run_search();
-                    }
+                        &mut opts.case_sensitive,
+                        app.tr.t(TextKey::SearchCaseSensitive),
+                    );
+                    search_toggle(
+                        ui,
+                        palette,
+                        "\u{2039}ab\u{203A}",
+                        &mut opts.whole_word,
+                        app.tr.t(TextKey::SearchWholeWord),
+                    );
+                    search_toggle(
+                        ui,
+                        palette,
+                        "\u{e1}=a",
+                        &mut opts.ignore_accents,
+                        app.tr.t(TextKey::SearchIgnoreAccents),
+                    );
 
                     let has_hits = !tab.search_hits.is_empty();
                     if icon_button(
@@ -1413,8 +1405,48 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                         {
                             tab.close_search();
                         }
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Sidebar,
+                            24.0,
+                            show_results_active,
+                            true,
+                            app.tr.t(TextKey::SearchShowResults),
+                        )
+                        .clicked()
+                        {
+                            show_results_clicked = true;
+                        }
                     });
                 });
             });
+        if show_results_clicked {
+            if show_results_active {
+                app.show_sidebar = false;
+            } else {
+                app.show_sidebar = true;
+                app.sidebar_tab = SidebarTab::Search;
+            }
+        }
+    }
+}
+
+/// Small on/off pill used for the search options (case, whole word, accents).
+fn search_toggle(ui: &mut egui::Ui, palette: &AppPalette, label: &str, value: &mut bool, tip: &str) {
+    let on = *value;
+    let btn = egui::Button::new(rich_semibold(
+        label,
+        12.0,
+        if on { palette.accent } else { palette.text_muted },
+    ))
+    .fill(if on { palette.accent_soft } else { palette.surface })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if on { palette.accent } else { palette.border },
+    ))
+    .corner_radius(CornerRadius::same(5));
+    if ui.add(btn).on_hover_text(tip).clicked() {
+        *value = !on;
     }
 }

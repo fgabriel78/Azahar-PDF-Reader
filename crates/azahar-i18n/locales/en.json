@@ -226,5 +226,19 @@
   "shortcut_slideshow": "Slideshow (full screen)",
   "shortcut_escape": "Cancel tool, close search, clear selection or exit slideshow",
   "shortcut_help": "Show this list",
-  "shortcut_scroll_wheel": "scroll wheel"
+  "shortcut_scroll_wheel": "scroll wheel",
+  "nav_back": "Back (Alt+←)",
+  "nav_forward": "Forward (Alt+→)",
+  "search_whole_word": "Whole words only",
+  "search_ignore_accents": "Ignore accents (á = a)",
+  "search_show_results": "Show all results",
+  "tab_search_results": "Search results",
+  "search_results_hint": "Type in the search bar (Ctrl+F) to list every match here.",
+  "search_results_count": "{count} matches",
+  "search_results_truncated": "Showing the first {count} matches",
+  "search_result_page": "Page {page}",
+  "reload_success": "Reloaded {file}",
+  "reload_changed_unsaved": "{file} changed on disk. Press F5 to reload (unsaved changes will be lost).",
+  "shortcut_back_forward": "Go back / forward in navigation history",
+  "shortcut_reload": "Reload the document from disk"
 }

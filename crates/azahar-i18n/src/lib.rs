@@ -293,6 +293,20 @@ define_keys! {
     ShortcutEscape => "shortcut_escape",
     ShortcutHelp => "shortcut_help",
     ShortcutScrollWheel => "shortcut_scroll_wheel",
+    NavBack => "nav_back",
+    NavForward => "nav_forward",
+    SearchWholeWord => "search_whole_word",
+    SearchIgnoreAccents => "search_ignore_accents",
+    SearchShowResults => "search_show_results",
+    TabSearchResults => "tab_search_results",
+    SearchResultsHint => "search_results_hint",
+    SearchResultsCount => "search_results_count",
+    SearchResultsTruncated => "search_results_truncated",
+    SearchResultPage => "search_result_page",
+    ReloadSuccess => "reload_success",
+    ReloadChangedUnsaved => "reload_changed_unsaved",
+    ShortcutBackForward => "shortcut_back_forward",
+    ShortcutReload => "shortcut_reload",
 }
 
 #[derive(Debug, Clone)]

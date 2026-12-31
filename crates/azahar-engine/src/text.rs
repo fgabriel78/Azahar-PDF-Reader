@@ -25,6 +25,96 @@ pub struct TextMatch {
     pub rects: Vec<[f32; 4]>,
 }
 
+/// Options controlling how `PageText::find_matches_with` compares text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    /// Only match when the hit is not adjacent to other letters, digits, or `_`.
+    pub whole_word: bool,
+    /// Treat accented Latin letters as their base letter (`á` matches `a`).
+    pub ignore_accents: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+const ACCENT_FOLDS: &[(&str, char)] = &[
+    ("ÀÁÂÃÄÅĀĂĄǍ", 'A'),
+    ("àáâãäåāăąǎ", 'a'),
+    ("ÇĆĈĊČ", 'C'),
+    ("çćĉċč", 'c'),
+    ("ĎĐ", 'D'),
+    ("ďđ", 'd'),
+    ("ÈÉÊËĒĔĖĘĚ", 'E'),
+    ("èéêëēĕėęě", 'e'),
+    ("ĜĞĠĢ", 'G'),
+    ("ĝğġģ", 'g'),
+    ("ĤĦ", 'H'),
+    ("ĥħ", 'h'),
+    ("ÌÍÎÏĨĪĬĮİǏ", 'I'),
+    ("ìíîïĩīĭįıǐ", 'i'),
+    ("Ĵ", 'J'),
+    ("ĵ", 'j'),
+    ("Ķ", 'K'),
+    ("ķ", 'k'),
+    ("ĹĻĽĿŁ", 'L'),
+    ("ĺļľŀł", 'l'),
+    ("ÑŃŅŇ", 'N'),
+    ("ñńņň", 'n'),
+    ("ÒÓÔÕÖØŌŎŐǑ", 'O'),
+    ("òóôõöøōŏőǒ", 'o'),
+    ("ŔŖŘ", 'R'),
+    ("ŕŗř", 'r'),
+    ("ŚŜŞŠȘ", 'S'),
+    ("śŝşšș", 's'),
+    ("ŢŤŦȚ", 'T'),
+    ("ţťŧț", 't'),
+    ("ÙÚÛÜŨŪŬŮŰŲǓ", 'U'),
+    ("ùúûüũūŭůűųǔ", 'u'),
+    ("Ŵ", 'W'),
+    ("ŵ", 'w'),
+    ("ÝŶŸ", 'Y'),
+    ("ýÿŷ", 'y'),
+    ("ŹŻŽ", 'Z'),
+    ("źżž", 'z'),
+];
+
+fn strip_accent(c: char) -> Option<char> {
+    if c.is_ascii() {
+        return Some(c);
+    }
+    // Combining diacritical marks (decomposed accents) disappear entirely.
+    if ('\u{0300}'..='\u{036F}').contains(&c) {
+        return None;
+    }
+    Some(
+        ACCENT_FOLDS
+            .iter()
+            .find(|(set, _)| set.contains(c))
+            .map_or(c, |&(_, base)| base),
+    )
+}
+
+/// Emit the search-normalized form of `c` (zero or more chars) according to `opts`.
+fn fold_char(c: char, opts: SearchOptions, mut emit: impl FnMut(char)) {
+    let c = if opts.ignore_accents {
+        match strip_accent(c) {
+            Some(b) => b,
+            None => return,
+        }
+    } else {
+        c
+    };
+    if opts.case_sensitive {
+        emit(c);
+    } else {
+        for lc in c.to_lowercase() {
+            emit(lc);
+        }
+    }
+}
+
 /// Extracted reading-order Unicode text and character bounding boxes for a single PDF page.
 #[derive(Debug, Clone, Default)]
 pub struct PageText {
@@ -39,52 +129,59 @@ impl PageText {
 
     /// Find all non-overlapping matches of `query` on this page.
     pub fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<TextMatch> {
+        self.find_matches_with(
+            query,
+            SearchOptions {
+                case_sensitive,
+                ..SearchOptions::default()
+            },
+        )
+    }
+
+    /// Find all non-overlapping matches of `query` on this page using `opts`.
+    pub fn find_matches_with(&self, query: &str, opts: SearchOptions) -> Vec<TextMatch> {
         let q = query.trim();
         if q.is_empty() || self.text.is_empty() || self.glyphs.is_empty() {
             return Vec::new();
         }
+        let mut needle = String::with_capacity(q.len());
+        for ch in q.chars() {
+            fold_char(ch, opts, |c| needle.push(c));
+        }
+        if needle.is_empty() {
+            return Vec::new();
+        }
+
+        // Folded haystack plus, for every folded byte, the original char's byte span.
+        let mut hay = String::with_capacity(self.text.len());
+        let mut orig_start_for_byte: Vec<usize> = Vec::with_capacity(self.text.len());
+        let mut orig_end_for_byte: Vec<usize> = Vec::with_capacity(self.text.len());
+        for (orig_b, ch) in self.text.char_indices() {
+            let orig_e = orig_b + ch.len_utf8();
+            fold_char(ch, opts, |c| {
+                hay.push(c);
+                for _ in 0..c.len_utf8() {
+                    orig_start_for_byte.push(orig_b);
+                    orig_end_for_byte.push(orig_e);
+                }
+            });
+        }
+
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        if case_sensitive {
-            let mut offset = 0;
-            while let Some(pos) = self.text[offset..].find(q) {
-                let start = offset + pos;
-                let end = start + q.len();
-                ranges.push((start, end));
-                offset = end;
+        let mut offset = 0;
+        while let Some(pos) = hay[offset..].find(&needle) {
+            let s = offset + pos;
+            let e = s + needle.len();
+            let bs = orig_start_for_byte[s];
+            let be = orig_end_for_byte[e - 1];
+            if opts.whole_word && !self.is_whole_word(bs, be) {
+                offset = s + hay[s..].chars().next().map_or(1, char::len_utf8);
+                continue;
             }
-        } else {
-            let needle = q.to_lowercase();
-            if needle.is_empty() {
-                return Vec::new();
+            if bs < be {
+                ranges.push((bs, be));
             }
-            // Build lowercased haystack while recording original byte boundaries for each byte.
-            let mut hay = String::with_capacity(self.text.len());
-            let mut orig_start_for_byte: Vec<usize> = Vec::with_capacity(self.text.len() + 1);
-            let mut orig_end_for_byte: Vec<usize> = Vec::with_capacity(self.text.len() + 1);
-            for (orig_b, ch) in self.text.char_indices() {
-                let orig_e = orig_b + ch.len_utf8();
-                for lc in ch.to_lowercase() {
-                    let lc_len = lc.len_utf8();
-                    hay.push(lc);
-                    for _ in 0..lc_len {
-                        orig_start_for_byte.push(orig_b);
-                        orig_end_for_byte.push(orig_e);
-                    }
-                }
-            }
-            let mut offset = 0;
-            while let Some(pos) = hay[offset..].find(&needle) {
-                let s = offset + pos;
-                let e = s + needle.len();
-                if s < orig_start_for_byte.len() && e > s && e <= orig_end_for_byte.len() {
-                    let bs = orig_start_for_byte[s];
-                    let be = orig_end_for_byte[e - 1];
-                    if bs < be {
-                        ranges.push((bs, be));
-                    }
-                }
-                offset = e;
-            }
+            offset = e;
         }
 
         let mut matches = Vec::with_capacity(ranges.len());
@@ -99,6 +196,12 @@ impl PageText {
             }
         }
         matches
+    }
+
+    fn is_whole_word(&self, bs: usize, be: usize) -> bool {
+        let before = self.text[..bs].chars().next_back();
+        let after = self.text[be..].chars().next();
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
     }
 
     /// Compute merged highlight boxes and extracted text for a drag selection between two
@@ -367,5 +470,62 @@ pub fn unrotate_norm_point(pt: [f32; 2], extra_rot_deg: i32) -> [f32; 2] {
         180 => [1.0 - pt[0], 1.0 - pt[1]],
         270 => [1.0 - pt[1], pt[0]],
         _ => pt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(text: &str) -> PageText {
+        let glyphs = text
+            .char_indices()
+            .enumerate()
+            .map(|(i, (b, c))| TextGlyph {
+                ch: c.to_string(),
+                rect: [i as f32 * 0.01, 0.1, (i + 1) as f32 * 0.01, 0.12],
+                byte_start: b,
+                byte_end: b + c.len_utf8(),
+            })
+            .collect();
+        PageText {
+            text: text.to_string(),
+            glyphs,
+        }
+    }
+
+    fn hits<'a>(pt: &'a PageText, q: &str, opts: SearchOptions) -> Vec<&'a str> {
+        pt.find_matches_with(q, opts)
+            .iter()
+            .map(|m| &pt.text[m.byte_start..m.byte_end])
+            .collect()
+    }
+
+    #[test]
+    fn whole_word_and_accent_folding() {
+        let pt = page("Canción cancion CANCIONES e\u{301}xito exito");
+        let plain = SearchOptions::default();
+        assert_eq!(hits(&pt, "cancion", plain), ["cancion", "CANCION"]);
+
+        let accents = SearchOptions {
+            ignore_accents: true,
+            ..plain
+        };
+        assert_eq!(hits(&pt, "cancion", accents), ["Canción", "cancion", "CANCION"]);
+        assert_eq!(hits(&pt, "éxito", accents), ["e\u{301}xito", "exito"]);
+
+        let whole = SearchOptions {
+            whole_word: true,
+            ignore_accents: true,
+            ..plain
+        };
+        assert_eq!(hits(&pt, "cancion", whole), ["Canción", "cancion"]);
+
+        let strict = SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            ignore_accents: false,
+        };
+        assert_eq!(hits(&pt, "cancion", strict), ["cancion"]);
     }
 }

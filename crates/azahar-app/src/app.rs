@@ -15,6 +15,7 @@ use crate::bottom_bar::render_bottom_bar;
 use crate::document_tab::{
     AnnotationTool, CacheKey, DocTab, NoteDraft, PendingAnnotationKind,
 };
+use crate::file_watch::{FileStamp, FileWatcher};
 use crate::home::render_home;
 use crate::outline::extract_outline;
 use crate::password_dialog::{render_password_dialog, PasswordDialogAction, PasswordDialogState};
@@ -86,6 +87,8 @@ pub struct AzaharPdfApp {
     tx: Sender<RenderRequest>,
     rx: Receiver<RenderResponse>,
     ipc_rx: Receiver<Option<PathBuf>>,
+    file_watcher: FileWatcher,
+    last_watched: Vec<(PathBuf, Option<FileStamp>)>,
     print_tx: Sender<PrintJobResult>,
     print_rx: Receiver<PrintJobResult>,
     #[cfg(not(target_os = "windows"))]
@@ -220,6 +223,8 @@ impl AzaharPdfApp {
             tx: req_tx,
             rx: res_rx,
             ipc_rx,
+            file_watcher: FileWatcher::spawn(cc.egui_ctx.clone()),
+            last_watched: Vec::new(),
             print_tx,
             print_rx,
             #[cfg(not(target_os = "windows"))]
@@ -430,7 +435,7 @@ impl AzaharPdfApp {
 
         match Document::from_bytes(Arc::new(bytes.clone())) {
             Ok(d) => {
-                self.finish_open_tab(path, bytes, Arc::new(d), open_sign_after);
+                self.finish_open_tab(path, bytes, Arc::new(d), Vec::new(), open_sign_after);
             }
             Err(PdfError::Encrypted(_)) => {
                 self.password_dialog.open_for(path, bytes, open_sign_after);
@@ -455,7 +460,7 @@ impl AzaharPdfApp {
             Limits::default(),
         ) {
             Ok(d) => {
-                self.finish_open_tab(path, bytes, Arc::new(d), open_sign_after);
+                self.finish_open_tab(path, bytes, Arc::new(d), password.to_vec(), open_sign_after);
                 true
             }
             Err(PdfError::Encrypted(_)) => false,
@@ -472,8 +477,10 @@ impl AzaharPdfApp {
         path: PathBuf,
         bytes: Vec<u8>,
         doc: Arc<Document>,
+        password: Vec<u8>,
         open_sign_after: bool,
     ) {
+        let file_stamp = FileStamp::of(&path);
         let outline = extract_outline(&doc);
         let verify_report = verify_pdf(&bytes).ok();
         let file_size = bytes.len() as u64;
@@ -489,6 +496,8 @@ impl AzaharPdfApp {
         self.next_tab_id += 1;
         let mut tab =
             DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+        tab.password = password;
+        tab.file_stamp = file_stamp;
         tab.set_reading_mode(self.default_reading_mode);
         if let Some((last_page, saved_zoom)) = saved_pos {
             if let Some(z) = saved_zoom {
@@ -510,10 +519,56 @@ impl AzaharPdfApp {
 
     pub fn replace_active_tab_bytes(&mut self, bytes: Vec<u8>, path: PathBuf) {
         let Some(idx) = self.active_tab else { return };
-        let Ok(doc) = Document::from_bytes(Arc::new(bytes.clone())) else {
+        let password = self.tabs.get(idx).map(|t| t.password.clone()).unwrap_or_default();
+        let Ok(doc) =
+            Document::from_bytes_with_options(Arc::new(bytes.clone()), &password, Limits::default())
+        else {
             return;
         };
-        let doc = Arc::new(doc);
+        self.rebuild_tab(idx, path, bytes, Arc::new(doc));
+    }
+
+    /// Re-read tab `idx` from disk, keeping the view (page, scroll, zoom, history, search).
+    /// Automatic reloads (`manual == false`) never discard unsaved annotations or form input.
+    pub fn reload_tab(&mut self, idx: usize, manual: bool) {
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(path) = tab.path.clone() else { return };
+        let has_unsaved = tab.has_form_changes()
+            || (!tab.annotations.is_empty() && !tab.annotations_saved);
+        if !manual && has_unsaved {
+            let msg = self
+                .tr
+                .t_fmt(TextKey::ReloadChangedUnsaved, &[("file", &tab.title)]);
+            self.show_toast(msg, false);
+            return;
+        }
+        let password = tab.password.clone();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
+                self.show_toast(msg, false);
+                return;
+            }
+        };
+        match Document::from_bytes_with_options(Arc::new(bytes.clone()), &password, Limits::default())
+        {
+            Ok(doc) => {
+                self.rebuild_tab(idx, path, bytes, Arc::new(doc));
+                let title = self.tabs.get(idx).map(|t| t.title.clone()).unwrap_or_default();
+                let msg = self.tr.t_fmt(TextKey::ReloadSuccess, &[("file", &title)]);
+                self.show_toast(msg, true);
+            }
+            Err(e) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &e.to_string())]);
+                self.show_toast(msg, false);
+            }
+        }
+    }
+
+    /// Replace tab `idx` with a freshly parsed document while preserving its view state.
+    fn rebuild_tab(&mut self, idx: usize, path: PathBuf, bytes: Vec<u8>, doc: Arc<Document>) {
+        let Some(old) = self.tabs.get_mut(idx) else { return };
         let outline = extract_outline(&doc);
         let verify_report = verify_pdf(&bytes).ok();
         let file_size = bytes.len() as u64;
@@ -523,23 +578,52 @@ impl AzaharPdfApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "PDF".to_string());
 
-        if let Some(old_tab) = self.tabs.get_mut(idx) {
-            let keep_zoom = old_tab.zoom_pct;
-            let keep_rot = old_tab.extra_rot;
-            let keep_layout = old_tab.layout_mode;
-            let keep_reading = old_tab.reading_mode;
-            let keep_page = old_tab.current_page.min(page_count.saturating_sub(1));
-            let id = self.next_tab_id;
-            self.next_tab_id += 1;
-            let mut new_tab =
-                DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
-            new_tab.zoom_pct = keep_zoom;
-            new_tab.extra_rot = keep_rot;
-            new_tab.layout_mode = keep_layout;
-            new_tab.reading_mode = keep_reading;
-            new_tab.go_to_page(keep_page);
-            *old_tab = new_tab;
-            self.recent.record(&path, page_count, file_size);
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab =
+            DocTab::new(id, Some(path.clone()), title, bytes, doc, outline, verify_report);
+        tab.password = std::mem::take(&mut old.password);
+        tab.file_stamp = FileStamp::of(&path);
+        tab.zoom_pct = old.zoom_pct;
+        tab.extra_rot = old.extra_rot;
+        tab.layout_mode = old.layout_mode;
+        tab.reading_mode = old.reading_mode;
+        tab.hand_tool = old.hand_tool;
+        tab.sig_banner_dismissed = old.sig_banner_dismissed;
+        if page_count > 0 {
+            let keep_page = old.current_page.min(page_count - 1);
+            if page_count == old.page_count {
+                tab.current_page = keep_page;
+                tab.page_input_buf = tab.page_label(keep_page);
+                tab.scroll_offset_x = old.scroll_offset_x;
+                tab.scroll_offset_y = old.scroll_offset_y;
+                tab.restore_scroll = Some((old.scroll_offset_x, old.scroll_offset_y));
+            } else {
+                tab.go_to_page(keep_page);
+            }
+            tab.nav_back = old.nav_back.iter().copied().filter(|&p| p < page_count).collect();
+            tab.nav_forward =
+                old.nav_forward.iter().copied().filter(|&p| p < page_count).collect();
+        }
+        tab.search_open = old.search_open;
+        tab.search_query = std::mem::take(&mut old.search_query);
+        tab.search_opts = old.search_opts;
+        if tab.search_open {
+            tab.refresh_search(old.search_current);
+        }
+        *old = tab;
+        self.recent.record(&path, page_count, file_size);
+    }
+
+    fn sync_file_watcher(&mut self) {
+        let watched: Vec<(PathBuf, Option<FileStamp>)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.path.clone().map(|p| (p, t.file_stamp)))
+            .collect();
+        if watched != self.last_watched {
+            self.file_watcher.set_watched(watched.clone());
+            self.last_watched = watched;
         }
     }
 
@@ -753,6 +837,27 @@ impl AzaharPdfApp {
             }
         }
 
+        // Open files changed on disk
+        let mut changed: Vec<PathBuf> = Vec::new();
+        while let Ok(p) = self.file_watcher.rx.try_recv() {
+            changed.push(p);
+        }
+        for p in changed {
+            let tabs: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.path.as_deref().is_some_and(|tp| paths_equal(tp, &p))
+                        && t.file_stamp != FileStamp::of(&p)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in tabs {
+                self.reload_tab(i, false);
+            }
+        }
+
         // Completed background print jobs
         while let Ok(res) = self.print_rx.try_recv() {
             self.print_in_progress = false;
@@ -888,8 +993,12 @@ impl AzaharPdfApp {
             end,
             f11,
             esc,
+            nav_back,
+            nav_forward,
+            f5,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd;
+            let alt = i.modifiers.alt;
             (
                 cmd && i.key_pressed(Key::O),
                 cmd && i.key_pressed(Key::W),
@@ -906,12 +1015,21 @@ impl AzaharPdfApp {
                 cmd && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 cmd && i.key_pressed(Key::Minus),
                 cmd && i.key_pressed(Key::Num0),
-                !wants_kb && (i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight)),
-                !wants_kb && (i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft)),
+                !wants_kb
+                    && (i.key_pressed(Key::PageDown) || (!alt && i.key_pressed(Key::ArrowRight))),
+                !wants_kb
+                    && (i.key_pressed(Key::PageUp) || (!alt && i.key_pressed(Key::ArrowLeft))),
                 !wants_kb && i.key_pressed(Key::Home),
                 !wants_kb && i.key_pressed(Key::End),
                 i.key_pressed(Key::F11),
                 i.key_pressed(Key::Escape),
+                (!wants_kb && alt && i.key_pressed(Key::ArrowLeft))
+                    || (cfg!(target_os = "macos") && cmd && i.key_pressed(Key::OpenBracket))
+                    || i.pointer.button_pressed(egui::PointerButton::Extra1),
+                (!wants_kb && alt && i.key_pressed(Key::ArrowRight))
+                    || (cfg!(target_os = "macos") && cmd && i.key_pressed(Key::CloseBracket))
+                    || i.pointer.button_pressed(egui::PointerButton::Extra2),
+                i.key_pressed(Key::F5),
             )
         });
 
@@ -949,6 +1067,11 @@ impl AzaharPdfApp {
         if f11 && self.active_tab.is_some() {
             self.set_slideshow(ctx, !self.slideshow);
         }
+        if f5 {
+            if let Some(i) = self.active_tab {
+                self.reload_tab(i, true);
+            }
+        }
 
         let mut exit_slideshow = false;
         if let Some(idx) = self.active_tab {
@@ -965,6 +1088,12 @@ impl AzaharPdfApp {
                 }
                 if ctrl_g {
                     tab.page_input_focus_req = true;
+                }
+                if nav_back {
+                    tab.go_back();
+                }
+                if nav_forward {
+                    tab.go_forward();
                 }
                 if ctrl_a && !wants_kb {
                     tab.select_all_on_page(tab.current_page);
@@ -1006,10 +1135,10 @@ impl AzaharPdfApp {
                     tab.go_to_page(tab.current_page.saturating_sub(1));
                 }
                 if home && tab.page_count > 0 {
-                    tab.go_to_page(0);
+                    tab.jump_to_page(0);
                 }
                 if end && tab.page_count > 0 {
-                    tab.go_to_page(tab.page_count - 1);
+                    tab.jump_to_page(tab.page_count - 1);
                 }
             }
         } else if esc && self.slideshow {
@@ -1083,6 +1212,7 @@ impl eframe::App for AzaharPdfApp {
             render_home(self, ui, &palette);
         }
 
+        self.sync_file_watcher();
         render_sign_dialog(self, &ctx, &palette);
         render_shortcuts_dialog(&mut self.shortcuts_open, &self.tr, &palette, &ctx);
         match render_password_dialog(&mut self.password_dialog, &self.tr, &palette, &ctx) {

@@ -20,6 +20,7 @@ pub mod lexer;
 pub mod limits;
 pub mod links;
 pub mod object;
+pub mod page_labels;
 pub mod path;
 pub mod ppm;
 pub mod raster;
@@ -36,9 +37,12 @@ pub use annotations::{extract_page_text_notes, PageTextNote};
 pub use limits::{Limits, PdfError, Result};
 pub use links::{extract_page_links, normalize_pdf_rect, pdf_rect_from_norm, LinkTarget, PageLink};
 pub use object::{Dict, ObjRef, PdfObject, PdfStream};
+pub use page_labels::extract_page_labels;
 pub use ppm::write_ppm;
 pub use raster::Pixmap;
-pub use text::{rotate_norm_rect, unrotate_norm_point, PageText, TextGlyph, TextMatch};
+pub use text::{
+    rotate_norm_rect, unrotate_norm_point, PageText, SearchOptions, TextGlyph, TextMatch,
+};
 
 pub const ENGINE_NAME: &str = "Azahar PDF Reader";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

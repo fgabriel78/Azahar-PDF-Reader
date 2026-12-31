@@ -50,6 +50,10 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Official **Azahar PDF Reader** icon embedded in the executable (`.rsrc`), window chrome, and home screen.
   - Asynchronous render worker with LRU cache for smooth navigation.
   - Drag-and-drop `.pdf` opening, thumbnails, document properties, signature inspector, signing dialog, and light/dark themes.
+  - Back/forward navigation history across link, outline, thumbnail and go-to-page jumps.
+  - Page labels (`/PageLabels`): roman numerals and prefixed labels appear in the page box, the thumbnails, and go-to-page input.
+  - Open documents reload automatically when the file changes on disk, keeping the page and zoom; unsaved annotations or form input are never discarded without asking (`F5` reloads manually).
+  - Search with match case, whole words and ignore accents options, plus a sidebar list of every match with its surrounding text.
   - Keyboard shortcuts (`Cmd` replaces `Ctrl` on macOS); press `F1` or the keyboard button in the top bar to see them in the app:
 
     | Shortcut | Action |
@@ -63,6 +67,8 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
     | `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl`+scroll wheel | Zoom in / out / actual size, smooth zoom |
     | `PgDn` / `PgUp`, `→` / `←` | Next / previous page |
     | `Home` / `End` | First / last page |
+    | `Alt+←` / `Alt+→` (also `Cmd+[` / `Cmd+]` on macOS, mouse back/forward buttons) | Back / forward in navigation history |
+    | `F5` | Reload the document from disk |
     | `F11` | Slideshow (full screen) |
     | `Esc` | Cancel tool, close search, clear selection, or exit slideshow |
     | `F1` | Show keyboard shortcuts |

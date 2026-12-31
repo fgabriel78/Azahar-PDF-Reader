@@ -4,15 +4,20 @@ use std::sync::Arc;
 
 use eframe::egui::TextureHandle;
 use azahar_engine::{
-    extract_form_fields, extract_page_links, extract_page_text_notes, Document, DocumentInfo,
-    FormField, FormFieldValue, PageLink, PageText, PageTextNote,
+    extract_form_fields, extract_page_labels, extract_page_links, extract_page_text_notes,
+    Document, DocumentInfo, FormField, FormFieldValue, PageLink, PageText, PageTextNote,
+    SearchOptions,
 };
 use azahar_sign::{SignatureStatus, VerifyReport};
 
+use crate::file_watch::FileStamp;
 use crate::outline::OutlineItem;
 use crate::theme::ReadingMode;
 
 pub const MAX_CACHED_TEXTURES: usize = 32;
+const MAX_HISTORY: usize = 100;
+const CONTEXT_CHARS_BEFORE: usize = 32;
+const CONTEXT_CHARS_AFTER: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayoutMode {
@@ -53,6 +58,10 @@ pub enum SigSummaryKind {
 pub struct SearchHit {
     pub page_idx: usize,
     pub rects: Vec<[f32; 4]>,
+    /// Surrounding page text, split around the match, for the results list.
+    pub context_before: String,
+    pub context_match: String,
+    pub context_after: String,
 }
 
 #[derive(Debug, Clone)]
@@ -100,15 +109,24 @@ pub struct DocTab {
     pub path: Option<PathBuf>,
     pub title: String,
     pub raw_bytes: Vec<u8>,
+    /// Password that unlocked the document, reused when reloading it from disk.
+    pub password: Vec<u8>,
+    /// Size and modification time of the file on disk when it was (re)loaded.
+    pub file_stamp: Option<FileStamp>,
     pub doc: Arc<Document>,
     pub doc_info: DocumentInfo,
     pub outline: Vec<OutlineItem>,
     pub page_count: usize,
+    pub page_labels: Option<Vec<String>>,
     pub page_sizes_pt: Vec<(f64, f64)>,
     pub current_page: usize,
     pub page_input_buf: String,
     pub page_input_focus_req: bool,
     pub pending_scroll_to_page: Option<usize>,
+    /// Exact scroll offset to apply on the next frame (used after reloading).
+    pub restore_scroll: Option<(f32, f32)>,
+    pub nav_back: Vec<usize>,
+    pub nav_forward: Vec<usize>,
     pub zoom_pct: u32,
     pub extra_rot: i32,
     pub layout_mode: LayoutMode,
@@ -128,9 +146,9 @@ pub struct DocTab {
     pub search_open: bool,
     pub search_focus_req: bool,
     pub search_query: String,
-    pub search_case_sensitive: bool,
+    pub search_opts: SearchOptions,
     pub search_last_query: String,
-    pub search_last_case: bool,
+    pub search_last_opts: SearchOptions,
     pub search_hits: Vec<SearchHit>,
     pub search_current: usize,
     pub selection: Option<TextSelection>,
@@ -161,6 +179,7 @@ impl DocTab {
         verify_report: Option<VerifyReport>,
     ) -> Self {
         let page_count = doc.page_count();
+        let page_labels = extract_page_labels(&doc);
         let doc_info = doc.info();
         let form_fields = extract_form_fields(&doc);
         let page_sizes_pt = (0..page_count)
@@ -177,15 +196,24 @@ impl DocTab {
             path,
             title,
             raw_bytes,
+            password: Vec::new(),
+            file_stamp: None,
             doc,
             doc_info,
             outline,
             page_count,
+            page_input_buf: page_labels
+                .as_ref()
+                .and_then(|l| l.first().cloned())
+                .unwrap_or_else(|| "1".to_string()),
+            page_labels,
             page_sizes_pt,
             current_page: 0,
-            page_input_buf: "1".to_string(),
             page_input_focus_req: false,
             pending_scroll_to_page: None,
+            restore_scroll: None,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             zoom_pct: 110,
             extra_rot: 0,
             layout_mode: LayoutMode::Continuous,
@@ -204,9 +232,12 @@ impl DocTab {
             search_open: false,
             search_focus_req: false,
             search_query: String::new(),
-            search_case_sensitive: false,
+            search_opts: SearchOptions {
+                ignore_accents: true,
+                ..SearchOptions::default()
+            },
             search_last_query: String::new(),
-            search_last_case: false,
+            search_last_opts: SearchOptions::default(),
             search_hits: Vec::new(),
             search_current: 0,
             selection: None,
@@ -246,8 +277,81 @@ impl DocTab {
         }
         let clamped = page_idx.min(self.page_count - 1);
         self.current_page = clamped;
-        self.page_input_buf = (clamped + 1).to_string();
+        self.page_input_buf = self.page_label(clamped);
         self.pending_scroll_to_page = Some(clamped);
+    }
+
+    /// Navigate to `page_idx` as a jump (link, outline, search, typed page...), recording
+    /// the current page so `go_back` can return to it.
+    pub fn jump_to_page(&mut self, page_idx: usize) {
+        if self.page_count == 0 {
+            return;
+        }
+        let target = page_idx.min(self.page_count - 1);
+        if target != self.current_page {
+            if self.nav_back.last() != Some(&self.current_page) {
+                self.nav_back.push(self.current_page);
+                if self.nav_back.len() > MAX_HISTORY {
+                    self.nav_back.remove(0);
+                }
+            }
+            self.nav_forward.clear();
+        }
+        self.go_to_page(target);
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(p) = self.nav_back.pop() {
+            self.nav_forward.push(self.current_page);
+            self.go_to_page(p);
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if let Some(p) = self.nav_forward.pop() {
+            self.nav_back.push(self.current_page);
+            self.go_to_page(p);
+        }
+    }
+
+    /// Logical page label (from `/PageLabels`) or the 1-based physical page number.
+    pub fn page_label(&self, page_idx: usize) -> String {
+        self.page_labels
+            .as_ref()
+            .and_then(|l| l.get(page_idx))
+            .filter(|l| !l.is_empty())
+            .cloned()
+            .unwrap_or_else(|| (page_idx + 1).to_string())
+    }
+
+    /// Resolve user input from the page box: an exact page label first, then a label
+    /// ignoring case, then a 1-based physical page number.
+    pub fn resolve_page_input(&self, input: &str) -> Option<usize> {
+        let input = input.trim();
+        if input.is_empty() {
+            return None;
+        }
+        if let Some(labels) = &self.page_labels {
+            if let Some(i) = labels.iter().position(|l| l == input) {
+                return Some(i);
+            }
+            if let Some(i) = labels.iter().position(|l| l.eq_ignore_ascii_case(input)) {
+                return Some(i);
+            }
+        }
+        input
+            .parse::<usize>()
+            .ok()
+            .filter(|&p| p >= 1 && p <= self.page_count)
+            .map(|p| p - 1)
     }
 
     pub fn sync_current_page_from_scroll(&mut self, page_idx: usize) {
@@ -257,7 +361,7 @@ impl DocTab {
         let clamped = page_idx.min(self.page_count - 1);
         if self.current_page != clamped {
             self.current_page = clamped;
-            self.page_input_buf = (clamped + 1).to_string();
+            self.page_input_buf = self.page_label(clamped);
         }
     }
 
@@ -486,35 +590,7 @@ impl DocTab {
 
     /// Execute full-document search for `self.search_query` and jump to the nearest match.
     pub fn run_search(&mut self) {
-        self.search_last_query = self.search_query.clone();
-        self.search_last_case = self.search_case_sensitive;
-        self.search_hits.clear();
-        self.search_current = 0;
-
-        let q = self.search_query.trim().to_string();
-        if q.is_empty() || self.page_count == 0 {
-            return;
-        }
-
-        const MAX_HITS: usize = 2000;
-        let case_sensitive = self.search_case_sensitive;
-        for p in 0..self.page_count {
-            let pt = self.page_text(p);
-            let matches = pt.find_matches(&q, case_sensitive);
-            for m in matches {
-                self.search_hits.push(SearchHit {
-                    page_idx: p,
-                    rects: m.rects,
-                });
-                if self.search_hits.len() >= MAX_HITS {
-                    break;
-                }
-            }
-            if self.search_hits.len() >= MAX_HITS {
-                break;
-            }
-        }
-
+        self.collect_search_hits();
         if !self.search_hits.is_empty() {
             // Pick the first hit on or after the current page.
             let target = self
@@ -525,8 +601,59 @@ impl DocTab {
             self.search_current = target;
             let pg = self.search_hits[target].page_idx;
             if pg != self.current_page {
-                self.go_to_page(pg);
+                self.jump_to_page(pg);
             }
+        }
+    }
+
+    /// Recompute hits (e.g. after a reload) without moving the view.
+    pub fn refresh_search(&mut self, keep_current: usize) {
+        self.collect_search_hits();
+        self.search_current = keep_current.min(self.search_hits.len().saturating_sub(1));
+    }
+
+    fn collect_search_hits(&mut self) {
+        self.search_last_query = self.search_query.clone();
+        self.search_last_opts = self.search_opts;
+        self.search_hits.clear();
+        self.search_current = 0;
+
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() || self.page_count == 0 {
+            return;
+        }
+
+        const MAX_HITS: usize = 2000;
+        let opts = self.search_opts;
+        for p in 0..self.page_count {
+            let pt = self.page_text(p);
+            let matches = pt.find_matches_with(&q, opts);
+            for m in matches {
+                let (context_before, context_match, context_after) =
+                    match_context(&pt.text, m.byte_start, m.byte_end);
+                self.search_hits.push(SearchHit {
+                    page_idx: p,
+                    rects: m.rects,
+                    context_before,
+                    context_match,
+                    context_after,
+                });
+                if self.search_hits.len() >= MAX_HITS {
+                    break;
+                }
+            }
+            if self.search_hits.len() >= MAX_HITS {
+                break;
+            }
+        }
+    }
+
+    /// Select search hit `i` (e.g. from the results list) and jump to its page.
+    pub fn select_search_hit(&mut self, i: usize) {
+        if let Some(hit) = self.search_hits.get(i) {
+            let pg = hit.page_idx;
+            self.search_current = i;
+            self.jump_to_page(pg);
         }
     }
 
@@ -571,6 +698,46 @@ impl DocTab {
             .map(|s| s.text.as_str())
             .filter(|t| !t.is_empty())
     }
+}
+
+fn clean_context(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Split the page text around a match into (before, match, after) snippets.
+fn match_context(text: &str, start: usize, end: usize) -> (String, String, String) {
+    let before_raw = &text[..start];
+    let before_start = before_raw
+        .char_indices()
+        .rev()
+        .nth(CONTEXT_CHARS_BEFORE - 1)
+        .map_or(0, |(i, _)| i);
+    let after_raw = &text[end..];
+    let after_end = after_raw
+        .char_indices()
+        .nth(CONTEXT_CHARS_AFTER)
+        .map_or(after_raw.len(), |(i, _)| i);
+    let mut before = clean_context(&before_raw[before_start..]);
+    if before_start > 0 {
+        before.insert(0, '…');
+    }
+    if before_raw[before_start..].ends_with(|c: char| c.is_whitespace() || c.is_control()) {
+        before.push(' ');
+    }
+    let mut after = String::new();
+    if after_raw.starts_with(|c: char| c.is_whitespace() || c.is_control()) {
+        after.push(' ');
+    }
+    after.push_str(&clean_context(&after_raw[..after_end]));
+    if after_end < after_raw.len() {
+        after.push('…');
+    }
+    (before, clean_context(&text[start..end]), after)
 }
 
 pub fn format_bytes(bytes: u64) -> String {

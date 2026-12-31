@@ -1141,7 +1141,7 @@ fn draw_page_card(
             }
         }
         if let Some(p) = jump_to_page {
-            tab.go_to_page(p);
+            tab.jump_to_page(p);
         }
     }
 
@@ -2438,11 +2438,12 @@ fn render_single_or_two_page(
         total_w += PAGE_GAP_X;
     }
 
+    let restore = tab.restore_scroll.take();
     let scroll_override = if tab.pending_scroll_to_page.take().is_some() {
         tab.scroll_offset_y = 0.0;
         Some(vec2(tab.scroll_offset_x, 0.0))
     } else {
-        None
+        restore.map(|(x, y)| vec2(x, y))
     };
 
     let mut scroll = egui::ScrollArea::both()
@@ -2553,7 +2554,7 @@ fn render_continuous(
     let content_w = viewport_w.max(max_row_w + 48.0);
 
     // Handle pending scroll-to-page jump
-    let mut forced_offset: Option<egui::Vec2> = None;
+    let mut forced_offset: Option<egui::Vec2> = tab.restore_scroll.take().map(|(x, y)| vec2(x, y));
     if let Some(target_page) = tab.pending_scroll_to_page.take() {
         let row_idx = if two_page {
             target_page / 2
