@@ -1591,10 +1591,8 @@ pub fn predefined_cjk_cmap(name: &str) -> Option<EmbeddedCMap> {
         out
     });
     let canonical = match name {
-        "GBKp-EUC-H" => "GBK-EUC-H",
-        "GBKp-EUC-V" => "GBK-EUC-V",
-        "Add-RKSJ-H" | "RKSJ-H" => "90ms-RKSJ-H",
-        "Add-RKSJ-V" | "RKSJ-V" => "90ms-RKSJ-V",
+        "RKSJ-H" => "90ms-RKSJ-H",
+        "RKSJ-V" => "90ms-RKSJ-V",
         other => other,
     };
     map.get(canonical).cloned()
@@ -2523,6 +2521,30 @@ mod tests {
             };
             let (code, len) = font.next_code(&bytes, 0);
             assert_eq!(len, 4, "{name}");
+            assert_eq!(font.map_cid_with_len(code, len), cid, "{name}");
+        }
+    }
+
+    #[test]
+    fn predefined_ucs2_and_vendor_cmaps_map_two_byte_codes_to_cids() {
+        for (name, code, cid) in [
+            ("UniGB-UCS2-H", 0x4e2d, 4559),
+            ("UniCNS-UCS2-V", 0x4e2d, 661),
+            ("UniJIS-UCS2-H", 0x6771, 3174),
+            ("UniKS-UCS2-H", 0xac00, 1086),
+            ("ETenms-B5-H", 0xa4a4, 661),
+            ("90pv-RKSJ-H", 0x938c, 3174),
+        ] {
+            let cmap = predefined_cjk_cmap(name).unwrap();
+            let font = LoadedFont {
+                has_embedded_cmap: true,
+                code_byte_lens: cmap.code_byte_lens,
+                cid_cmap: cmap.cid_ranges,
+                ..Default::default()
+            };
+            let bytes = (code as u16).to_be_bytes();
+            let (code, len) = font.next_code(&bytes, 0);
+            assert_eq!(len, 2, "{name}");
             assert_eq!(font.map_cid_with_len(code, len), cid, "{name}");
         }
     }
