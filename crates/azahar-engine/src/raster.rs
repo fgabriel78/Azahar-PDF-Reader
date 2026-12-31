@@ -2136,7 +2136,8 @@ impl Pixmap {
         // small shapes (glyphs, stroked glyph outlines) finish faster than a thread-pool round trip.
         let big_enough = fill_is_big(row_count, x_max - x_min);
         let parallel = !track_group && big_enough;
-        let parallel_ga = group_alpha.is_some() && group_shape.is_none() && big_enough;
+        let group_fits = |g: &Option<&mut [u8]>| g.as_ref().map_or(true, |s| s.len() >= y_max * w);
+        let parallel_group = track_group && big_enough && group_fits(&group_alpha) && group_fits(&group_shape);
         if parallel {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
@@ -2166,25 +2167,31 @@ impl Pixmap {
                         );
                     }
                 });
-        } else if parallel_ga {
-            let ga_all = group_alpha.as_deref_mut().unwrap();
-            let ga_slice = &mut ga_all[y_min * w..y_max * w];
+        } else if parallel_group {
+            fn bands(g: Option<&mut [u8]>, lo: usize, hi: usize, band: usize, n: usize) -> Vec<Option<&mut [u8]>> {
+                match g {
+                    Some(g) => g[lo..hi].chunks_mut(band).map(Some).collect(),
+                    None => (0..n).map(|_| None).collect(),
+                }
+            }
+            let n_bands = row_count.div_ceil(BAND_H);
+            let ga_bands = bands(group_alpha.as_deref_mut(), y_min * w, y_max * w, w * BAND_H, n_bands);
+            let gs_bands = bands(group_shape.as_deref_mut(), y_min * w, y_max * w, w * BAND_H, n_bands);
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
-                .zip(ga_slice.par_chunks_mut(w * BAND_H))
+                .zip(ga_bands.into_par_iter())
+                .zip(gs_bands.into_par_iter())
                 .enumerate()
-                .for_each(|(bi, (band_data, ga_band))| {
+                .for_each(|(bi, ((band_data, mut ga_band), mut gs_band))| {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
                     let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
-                    for (dy, (row_data, ga_row)) in band_data
-                        .chunks_mut(w * 4)
-                        .zip(ga_band.chunks_mut(w))
-                        .enumerate()
-                    {
+                    for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
                         let y = y_min + bi * BAND_H + dy;
                         cov.fill(0.0);
                         rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
+                        let ga_row = ga_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
+                        let gs_row = gs_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
                         composite_row_cov(
                             y,
                             w,
@@ -2197,8 +2204,8 @@ impl Pixmap {
                             blend_mode,
                             knockout,
                             backdrop,
-                            Some(ga_row),
-                            None,
+                            ga_row,
+                            gs_row,
                         );
                     }
                 });
@@ -2631,7 +2638,11 @@ impl Pixmap {
             return;
         }
 
-        for sy in 0..copy_h {
+        let src_data = src.data.as_slice();
+        let blend_row = |sy: usize,
+                         dst_row: &mut [u8],
+                         mut dga_row: Option<&mut [u8]>,
+                         mut dgs_row: Option<&mut [u8]>| {
             let dy = dst_y as usize + sy;
             let dst_row_off = dy * dw;
             let src_row_off = sy * sw;
@@ -2644,33 +2655,34 @@ impl Pixmap {
                 }
                 let shape_s = src_shape
                     .map(|s| s[src_row_off + sx] as f32 / 255.0)
-                    .unwrap_or_else(|| src.data[soff + 3] as f32 / 255.0);
+                    .unwrap_or_else(|| src_data[soff + 3] as f32 / 255.0);
                 let m = (shape_s * ca).clamp(0.0, 1.0);
-                let sa = ((src.data[soff + 3] as f32 / 255.0) * alpha).clamp(0.0, 1.0);
+                let sa = ((src_data[soff + 3] as f32 / 255.0) * alpha).clamp(0.0, 1.0);
                 let eff_a = sa * ca;
 
                 if m > 0.0005 {
-                    if let Some(ref mut dgs) = dst_group_shape {
-                        let idx = dst_row_off + dx;
+                    if let Some(ref mut dgs) = dgs_row {
+                        let idx = dx;
                         let old_f = dgs[idx] as f32 / 255.0;
                         let new_f = old_f + m - old_f * m;
                         dgs[idx] = (new_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
                 if eff_a > 0.0005 {
-                    if let Some(ref mut dga) = dst_group_alpha {
-                        let idx = dst_row_off + dx;
+                    if let Some(ref mut dga) = dga_row {
+                        let idx = dx;
                         let old_a = dga[idx] as f32 / 255.0;
                         let new_a = old_a + eff_a - old_a * eff_a;
                         dga[idx] = (new_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
 
-                let doff = (dst_row_off + dx) * 4;
+                let doff = dx * 4;
+                let bdoff = (dst_row_off + dx) * 4;
                 let srgb = [
-                    src.data[soff] as f32 / 255.0,
-                    src.data[soff + 1] as f32 / 255.0,
-                    src.data[soff + 2] as f32 / 255.0,
+                    src_data[soff] as f32 / 255.0,
+                    src_data[soff + 1] as f32 / 255.0,
+                    src_data[soff + 2] as f32 / 255.0,
                 ];
                 if knockout {
                     if m <= 0.0005 {
@@ -2678,13 +2690,13 @@ impl Pixmap {
                     }
                     let c_eff = if mode != BlendMode::Normal {
                         if let Some(bd) = backdrop {
-                            if doff + 3 < bd.data.len() {
-                                let ba = bd.data[doff + 3] as f32 / 255.0;
+                            if bdoff + 3 < bd.data.len() {
+                                let ba = bd.data[bdoff + 3] as f32 / 255.0;
                                 if ba > 0.0005 {
                                     let brgb = [
-                                        bd.data[doff] as f32 / 255.0,
-                                        bd.data[doff + 1] as f32 / 255.0,
-                                        bd.data[doff + 2] as f32 / 255.0,
+                                        bd.data[bdoff] as f32 / 255.0,
+                                        bd.data[bdoff + 1] as f32 / 255.0,
+                                        bd.data[bdoff + 2] as f32 / 255.0,
                                     ];
                                     let bl = mode.apply_rgb(brgb, srgb);
                                     let inv_ba = 1.0 - ba;
@@ -2705,50 +2717,78 @@ impl Pixmap {
                     } else {
                         srgb
                     };
-                    let dst_a = self.data[doff + 3] as f32 / 255.0;
+                    let dst_a = dst_row[doff + 3] as f32 / 255.0;
                     let inv = 1.0 - m;
                     let out_a = inv * dst_a + eff_a;
                     if out_a <= 1e-6 {
-                        self.data[doff] = 0;
-                        self.data[doff + 1] = 0;
-                        self.data[doff + 2] = 0;
-                        self.data[doff + 3] = 0;
+                        dst_row[doff] = 0;
+                        dst_row[doff + 1] = 0;
+                        dst_row[doff + 2] = 0;
+                        dst_row[doff + 3] = 0;
                     } else {
                         let w_src = eff_a / out_a;
                         let w_dst = (inv * dst_a) / out_a;
-                        self.data[doff] = ((c_eff[0] * w_src
-                            + (self.data[doff] as f32 / 255.0) * w_dst)
+                        dst_row[doff] = ((c_eff[0] * w_src
+                            + (dst_row[doff] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 1] = ((c_eff[1] * w_src
-                            + (self.data[doff + 1] as f32 / 255.0) * w_dst)
+                        dst_row[doff + 1] = ((c_eff[1] * w_src
+                            + (dst_row[doff + 1] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 2] = ((c_eff[2] * w_src
-                            + (self.data[doff + 2] as f32 / 255.0) * w_dst)
+                        dst_row[doff + 2] = ((c_eff[2] * w_src
+                            + (dst_row[doff + 2] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        dst_row[doff + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 } else {
                     if eff_a <= 0.0005 {
                         continue;
                     }
                     let bd = [
-                        self.data[doff] as f32 / 255.0,
-                        self.data[doff + 1] as f32 / 255.0,
-                        self.data[doff + 2] as f32 / 255.0,
-                        self.data[doff + 3] as f32 / 255.0,
+                        dst_row[doff] as f32 / 255.0,
+                        dst_row[doff + 1] as f32 / 255.0,
+                        dst_row[doff + 2] as f32 / 255.0,
+                        dst_row[doff + 3] as f32 / 255.0,
                     ];
                     let out = blend_pixel(bd, srgb, eff_a, mode);
-                    self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
+            }
+        };
+        let rows = &mut self.data[dst_y as usize * dw * 4..(dst_y as usize + copy_h) * dw * 4];
+        let ga_rows: Vec<Option<&mut [u8]>> = match dst_group_alpha.as_deref_mut() {
+            Some(g) if g.len() >= (dst_y as usize + copy_h) * dw => g
+                [dst_y as usize * dw..(dst_y as usize + copy_h) * dw]
+                .chunks_mut(dw)
+                .map(Some)
+                .collect(),
+            _ => (0..copy_h).map(|_| None).collect(),
+        };
+        let gs_rows: Vec<Option<&mut [u8]>> = match dst_group_shape.as_deref_mut() {
+            Some(g) if g.len() >= (dst_y as usize + copy_h) * dw => g
+                [dst_y as usize * dw..(dst_y as usize + copy_h) * dw]
+                .chunks_mut(dw)
+                .map(Some)
+                .collect(),
+            _ => (0..copy_h).map(|_| None).collect(),
+        };
+        if copy_h >= 32 && copy_w * copy_h >= 16_384 {
+            rows.par_chunks_mut(dw * 4)
+                .zip(ga_rows.into_par_iter())
+                .zip(gs_rows.into_par_iter())
+                .enumerate()
+                .for_each(|(sy, ((row, ga), gs))| blend_row(sy, row, ga, gs));
+        } else {
+            for (sy, ((row, ga), gs)) in rows.chunks_mut(dw * 4).zip(ga_rows).zip(gs_rows).enumerate() {
+                blend_row(sy, row, ga, gs);
             }
         }
     }

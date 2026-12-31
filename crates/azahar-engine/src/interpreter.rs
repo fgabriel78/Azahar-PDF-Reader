@@ -527,6 +527,7 @@ pub(crate) fn render_page_internal(
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
@@ -619,6 +620,7 @@ pub(crate) fn extract_page_text_internal(
             text_collector: Some(&mut collector),
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
@@ -875,6 +877,7 @@ fn render_annotations(
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                     };
                     let _ = interp.execute_stream(&bytes, &res);
                     pixmap.composite_over_at(
@@ -947,6 +950,7 @@ fn render_annotations(
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
         };
         let _ = interp.execute_stream(&bytes, &res);
     }
@@ -1027,6 +1031,8 @@ struct Interpreter<'a> {
     /// and coverage of consecutive runs are prepared in parallel; all share `pending_text_clip`.
     pending_text: Vec<TextOp>,
     pending_text_clip: Option<Arc<ClipMask>>,
+    /// `pending_text` holds glyphs of a knockout text object (their backdrop is saved at flush).
+    pending_text_ko: bool,
 }
 
 /// Whether a `gs` may run before the `ET` closing the text object that starts at `data[pos..]`
@@ -4434,6 +4440,7 @@ impl<'a> Interpreter<'a> {
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
         };
         sub.smask_depth += 1;
         let _ = sub.execute_stream(&g_data, &g_res);
@@ -4811,6 +4818,7 @@ impl<'a> Interpreter<'a> {
                                                 text_collector: None,
                                                 pending_text: Vec::new(),
                                                 pending_text_clip: None,
+                                                pending_text_ko: false,
                                             };
                                             let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                             self.op_count = sub.op_count;
@@ -5020,6 +5028,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                                     };
                                     let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                     self.op_count = sub.op_count;
@@ -5323,6 +5332,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                                 };
                                 let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                 self.op_count = sub.op_count;
@@ -5580,6 +5590,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                                         };
                                         let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                         self.op_count = sub.op_count;
@@ -6621,6 +6632,9 @@ form_pixels: self.form_pixels,
     }
 
     fn flush_text_knockout(&mut self) {
+        if self.pending_text_ko {
+            self.flush_pending_text();
+        }
         if let Some(ko) = self.text_backdrop.as_deref_mut() {
             ko.flush(self.pixmap);
         }
@@ -6809,7 +6823,11 @@ form_pixels: self.form_pixels,
         let ko_translucent =
             text_ko && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
         if !ko_translucent {
-            self.flush_text_knockout();
+            // Queued translucent glyphs and pending opaque knockout glyphs never coexist, so the
+            // pending ones can stay queued here.
+            if let Some(ko) = self.text_backdrop.as_deref_mut() {
+                ko.flush(self.pixmap);
+            }
         }
         let batch_fill = simple_fill_text
             && !text_ko
@@ -6875,13 +6893,14 @@ form_pixels: self.form_pixels,
 
         // Glyph paints of the cached stroke path, kept in painting order so the coverage of a
         // run of small fills can be computed in parallel before compositing.
-        let batchable = (can_glyph_cache && !text_ko) || can_stroke_text_cache;
+        let opaque_ko = text_ko && !ko_translucent;
+        let batchable = (can_glyph_cache && !text_ko) || can_stroke_text_cache || (can_glyph_cache && opaque_ko);
         let same_clip = match (&self.pending_text_clip, &eff_clip) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if !batchable || !same_clip {
+        if !batchable || !same_clip || self.pending_text_ko != opaque_ko {
             self.flush_pending_text();
         }
         let mut text_ops = std::mem::take(&mut self.pending_text);
@@ -6972,66 +6991,28 @@ form_pixels: self.form_pixels,
                                 self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
                             }
                         }
-                    } else if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
-                        if text_ko {
-                            save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, mask, fx, fy);
-                        }
-                        self.pixmap.blit_glyph_mask(
-                            mask,
-                            fx as i32,
-                            fy as i32,
-                            cached_fill_rgb,
-                            self.gstate.fill_alpha,
-                            eff_clip.as_deref(),
-                        );
                     } else {
-                        let outline = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
-                        if let Some(mask) = CachedGlyphMask::rasterize(
-                            &outline,
-                            [trm[0], trm[1], trm[2], trm[3]],
-                            sub_x,
-                            sub_y,
-                        ) {
-                            if text_ko {
-                                save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, &mask, fx, fy);
-                            }
-                            self.pixmap.blit_glyph_mask(
-                                &mask,
+                        // Knockout text: masks are rasterised in parallel at flush time, where each
+                        // glyph's backdrop is saved right before it is painted.
+                        if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
+                            text_ops.push(TextOp::Blit(
+                                mask.clone(),
                                 fx as i32,
                                 fy as i32,
                                 cached_fill_rgb,
                                 self.gstate.fill_alpha,
-                                eff_clip.as_deref(),
-                            );
-                            let entry_bytes = mask.alpha.len() + 64;
-                            if self.form_cache.glyph_masks.len() >= 8192
-                                || self.form_cache.glyph_masks_bytes + entry_bytes
-                                    > 12 * 1024 * 1024
-                            {
-                                self.form_cache.glyph_masks.clear();
-                                self.form_cache.glyph_masks_bytes = 0;
-                            }
-                            self.form_cache.glyph_masks_bytes += entry_bytes;
-                            self.form_cache.glyph_masks.insert(gkey, Arc::new(mask));
-                        } else if !outline.is_empty() {
-                            if let Some(b) = outline.transform(trm).bounds().filter(|_| text_ko) {
-                                if let Some(t) = self.text_backdrop.as_deref_mut() {
-                                    t.tiles_mut().save(self.pixmap, b);
-                                }
-                            }
-                            self.pixmap.fill_path_transformed(
-                                &outline,
+                            ));
+                        } else {
+                            text_ops.push(TextOp::NewMask(
+                                gkey,
+                                font.glyph_outline_with_len(code, adv_bytes, ch, self.limits),
                                 trm,
-                                FillRule::NonZero,
                                 cached_fill_rgb,
                                 self.gstate.fill_alpha,
-                                self.gstate.blend_mode,
-                                eff_clip.as_deref(),
-                                self.knockout,
-                                self.group_backdrop.as_deref(),
-                                self.group_alpha.as_deref_mut(),
-                                self.group_shape.as_deref_mut(),
-                            );
+                            ));
+                        }
+                        if text_ops.len() >= 256 {
+                            self.flush_text_ops_ex(&mut text_ops, eff_clip.as_deref(), true);
                         }
                     }
                 } else if let Some((ref text_stroke, style_tag)) = cached_text_stroke.as_ref().filter(|_| trm[4].is_finite() && trm[5].is_finite()) {
@@ -7128,7 +7109,7 @@ form_pixels: self.form_pixels,
                         self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
                     }
                 } else {
-                    self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
+                    self.flush_text_ops_ex(&mut text_ops, eff_clip.as_deref(), text_ko);
                     let giant_skip = if glyph_px_est > 256.0 {
                         let px_est = ((self.pixmap.width as u64) * (self.pixmap.height as u64))
                             .min((glyph_px_est * glyph_px_est) as u64);
@@ -7270,6 +7251,7 @@ form_pixels: self.form_pixels,
             };
             self.text_matrix = mat_mul(advance, self.text_matrix);
         }
+        self.pending_text_ko = opaque_ko && !text_ops.is_empty();
         if text_ops.is_empty() {
             self.pending_text_clip = None;
         } else {
@@ -7285,20 +7267,33 @@ form_pixels: self.form_pixels,
         }
         let mut ops = std::mem::take(&mut self.pending_text);
         let clip = self.pending_text_clip.take();
-        self.flush_text_ops(&mut ops, clip.as_deref());
+        let ko = std::mem::replace(&mut self.pending_text_ko, false);
+        self.flush_text_ops_ex(&mut ops, clip.as_deref(), ko);
         self.pending_text = ops;
     }
 
     /// Paints `ops` in order; glyph masks and the coverage of small path fills are computed in
     /// parallel first.
     fn flush_text_ops(&mut self, ops: &mut Vec<TextOp>, clip: Option<&ClipMask>) {
+        self.flush_text_ops_ex(ops, clip, false);
+    }
+
+    /// `knockout_text`: save each glyph's area into the text knockout backdrop before painting it.
+    fn flush_text_ops_ex(&mut self, ops: &mut Vec<TextOp>, clip: Option<&ClipMask>, knockout_text: bool) {
         use rayon::prelude::*;
         if ops.is_empty() {
             return;
         }
         let pixmap: &Pixmap = self.pixmap;
+        // A glyph repeated in one batch is rasterised once; later copies use the cached mask.
+        let mut seen = std::collections::HashSet::new();
+        let repeat: Vec<bool> = ops
+            .iter()
+            .map(|op| matches!(op, TextOp::NewMask(key, ..) if !seen.insert(*key)))
+            .collect();
         let work = ops.iter().filter(|op| !matches!(op, TextOp::Blit(..))).count();
-        let prepare = |op: &TextOp| match op {
+        let prepare = |(op, &repeat): (&TextOp, &bool)| match op {
+            _ if repeat => PreparedTextOp::None,
             TextOp::Fill(path, ctm, _, alpha) => PreparedTextOp::Fill(
                 pixmap.prepare_small_fill(path, *ctm, FillRule::NonZero, *alpha, clip),
             ),
@@ -7308,13 +7303,16 @@ form_pixels: self.form_pixels,
             TextOp::Blit(..) => PreparedTextOp::None,
         };
         let prepared: Vec<PreparedTextOp> = if work >= 2 {
-            ops.par_iter().map(prepare).collect()
+            ops.par_iter().zip(repeat.par_iter()).map(prepare).collect()
         } else {
-            ops.iter().map(prepare).collect()
+            ops.iter().zip(repeat.iter()).map(prepare).collect()
         };
         for (op, prep) in ops.drain(..).zip(prepared) {
             let (path, ctm, rgb, alpha) = match (op, prep) {
                 (TextOp::Blit(mask, fx, fy, rgb, alpha), _) => {
+                    if knockout_text {
+                        save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, &mask, fx as f64, fy as f64);
+                    }
                     self.pixmap.blit_glyph_mask(&mask, fx, fy, rgb, alpha, clip);
                     continue;
                 }
@@ -7326,6 +7324,15 @@ form_pixels: self.form_pixels,
                 }
                 (TextOp::Fill(path, ctm, rgb, alpha), _) => (path, ctm, rgb, alpha),
                 (TextOp::NewMask(key, _, trm, rgb, alpha), PreparedTextOp::Mask(Some(mask))) => {
+                    if knockout_text {
+                        save_mask_backdrop(
+                            self.text_backdrop.as_deref_mut(),
+                            self.pixmap,
+                            &mask,
+                            trm[4].floor(),
+                            trm[5].floor(),
+                        );
+                    }
                     self.pixmap.blit_glyph_mask(
                         &mask,
                         trm[4].floor() as i32,
@@ -7345,9 +7352,34 @@ form_pixels: self.form_pixels,
                     self.form_cache.glyph_masks.insert(key, Arc::new(mask));
                     continue;
                 }
+                (TextOp::NewMask(key, outline, trm, rgb, alpha), PreparedTextOp::None) => {
+                    let mask = match self.form_cache.glyph_masks.get(&key) {
+                        Some(m) => Some(Arc::clone(m)),
+                        None => CachedGlyphMask::rasterize(&outline, [trm[0], trm[1], trm[2], trm[3]], key.4, key.5)
+                            .map(Arc::new),
+                    };
+                    match mask {
+                        Some(mask) => {
+                            let (fx, fy) = (trm[4].floor(), trm[5].floor());
+                            if knockout_text {
+                                save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, &mask, fx, fy);
+                            }
+                            self.pixmap.blit_glyph_mask(&mask, fx as i32, fy as i32, rgb, alpha, clip);
+                            continue;
+                        }
+                        None => (outline, trm, rgb, alpha),
+                    }
+                }
                 (TextOp::NewMask(_, outline, trm, rgb, alpha), _) => (outline, trm, rgb, alpha),
             };
             if !path.is_empty() {
+                if knockout_text {
+                    if let Some(b) = path.transform(ctm).bounds() {
+                        if let Some(t) = self.text_backdrop.as_deref_mut() {
+                            t.tiles_mut().save(self.pixmap, b);
+                        }
+                    }
+                }
                 self.pixmap.fill_path_transformed(
                     &path,
                     ctm,
@@ -7613,6 +7645,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                                 };
                                 let _ = sub.execute_stream(&data, font_res);
                                 proc_wx = sub.type3_wx;
@@ -8451,6 +8484,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                             });
                             let saved_over = group_interp.form_cache.form_over;
                             let saved_in = group_interp.form_cache.in_oversampled_group;
@@ -8758,6 +8792,7 @@ form_pixels: self.form_pixels,
             text_collector: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
+            pending_text_ko: false,
                     });
                     if let Some(ref bytes) = data {
                         let _ = group_interp.execute_stream(bytes, form_res);
