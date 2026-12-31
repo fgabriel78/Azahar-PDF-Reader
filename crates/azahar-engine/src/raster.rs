@@ -3488,8 +3488,94 @@ impl Pixmap {
         }
     }
 
+    /// Box-filters this pixmap as one period of a seamless tiling: each texel becomes the
+    /// (premultiplied) average of the `wx x wy` texels centred on it, wrapping around the edges.
+    pub fn periodic_box_filter(&mut self, wx: f64, wy: f64) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || (wx <= 1.0 && wy <= 1.0) {
+            return;
+        }
+        let mut planes = vec![0.0f64; w * h * 4];
+        for (i, px) in self.data.chunks_exact(4).enumerate() {
+            let a = px[3] as f64 / 255.0;
+            planes[i * 4] = px[0] as f64 * a;
+            planes[i * 4 + 1] = px[1] as f64 * a;
+            planes[i * 4 + 2] = px[2] as f64 * a;
+            planes[i * 4 + 3] = a;
+        }
+        // Average of `src` (period n) over [c - r, c + r) for each texel centre c, through the
+        // running sum extended periodically: F(x) = (x div n) * total + prefix(x mod n).
+        fn blur_line(src: &[f64], dst: &mut [f64], width: f64) {
+            let n = src.len();
+            let mut prefix = Vec::with_capacity(n + 1);
+            let mut acc = 0.0;
+            prefix.push(0.0);
+            for &v in src {
+                acc += v;
+                prefix.push(acc);
+            }
+            let total = acc;
+            let f = |x: f64| -> f64 {
+                let q = (x / n as f64).floor();
+                let rem = x - q * n as f64;
+                let r = (rem.floor() as usize).min(n - 1);
+                q * total + prefix[r] + (rem - r as f64) * src[r]
+            };
+            let half = width / 2.0;
+            for (i, d) in dst.iter_mut().enumerate() {
+                let c = i as f64 + 0.5;
+                *d = (f(c + half) - f(c - half)) / width;
+            }
+        }
+        let mut line = Vec::new();
+        let mut out = Vec::new();
+        if wx > 1.0 {
+            line.resize(w, 0.0);
+            out.resize(w, 0.0);
+            for y in 0..h {
+                for ch in 0..4 {
+                    for x in 0..w {
+                        line[x] = planes[(y * w + x) * 4 + ch];
+                    }
+                    blur_line(&line, &mut out, wx);
+                    for x in 0..w {
+                        planes[(y * w + x) * 4 + ch] = out[x];
+                    }
+                }
+            }
+        }
+        if wy > 1.0 {
+            line.resize(h, 0.0);
+            out.resize(h, 0.0);
+            for x in 0..w {
+                for ch in 0..4 {
+                    for y in 0..h {
+                        line[y] = planes[(y * w + x) * 4 + ch];
+                    }
+                    blur_line(&line, &mut out, wy);
+                    for y in 0..h {
+                        planes[(y * w + x) * 4 + ch] = out[y];
+                    }
+                }
+            }
+        }
+        for (i, px) in self.data.chunks_exact_mut(4).enumerate() {
+            let a = planes[i * 4 + 3];
+            if a <= 1e-9 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            for ch in 0..3 {
+                px[ch] = (planes[i * 4 + ch] / a).round().clamp(0.0, 255.0) as u8;
+            }
+            px[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
     /// Tile a single rendered pattern cell (`tile`, covering `bbox` with period `x_step x y_step`)
-    /// across `mask` under an arbitrary (including rotated/skewed) affine `base_ctm`.
+    /// across `mask` under an arbitrary (including rotated/skewed) affine `base_ctm`, taking
+    /// `samples x samples` bilinear samples per pixel.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tiled_pixmap(
         &mut self,
@@ -3501,6 +3587,7 @@ impl Pixmap {
         alpha: f32,
         mode: BlendMode,
         mask: &ClipMask,
+        samples: usize,
     ) {
         if tile.width == 0 || tile.height == 0 || alpha <= 0.0005 || mask.is_empty() {
             return;
@@ -3525,15 +3612,7 @@ impl Pixmap {
         let bh = (bb_y1 - bb_y0).max(1e-9);
         let inv_bw = tw as f64 / bw;
         let inv_bh = th as f64 / bh;
-        let step_px = (base_ctm[0].hypot(base_ctm[1]) * x_step)
-            .min(base_ctm[2].hypot(base_ctm[3]) * y_step);
-        let ss: usize = if step_px < 4.0 {
-            4
-        } else if step_px < 32.0 {
-            2
-        } else {
-            1
-        };
+        let ss = samples.clamp(1, 16);
         let inv_ss = 1.0 / ss as f64;
         let inv_ss2 = 1.0 / (ss * ss) as f32;
 
@@ -6852,5 +6931,35 @@ fn accumulate_xings(
             }
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pixmap;
+
+    #[test]
+    fn periodic_box_filter_averages_subpixel_checkerboard() {
+        let mut p = Pixmap::new_transparent(8, 8).unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                p.data[(y * 8 + x) * 4..][..4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        p.periodic_box_filter(2.0, 2.0);
+        for px in p.data.chunks_exact(4) {
+            assert!((127..=128).contains(&px[0]) && px[3] == 255, "{px:?}");
+        }
+    }
+
+    #[test]
+    fn periodic_box_filter_wraps_around_edges() {
+        let mut p = Pixmap::new_transparent(4, 1).unwrap();
+        p.data[..4].copy_from_slice(&[255, 0, 0, 255]);
+        p.periodic_box_filter(3.0, 1.0);
+        assert_eq!(p.data[3 * 4 + 3], 85);
+        assert_eq!(p.data[2 * 4 + 3], 0);
+        assert_eq!(&p.data[3 * 4..3 * 4 + 3], &[255, 0, 0]);
     }
 }

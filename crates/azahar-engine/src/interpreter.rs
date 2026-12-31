@@ -87,6 +87,8 @@ pub(crate) struct RenderCache {
     /// Set while rendering the content of an oversampled group; its nested groups oversample too.
     in_oversampled_group: bool,
     form_pix_bytes: usize,
+    /// Count of pattern paints whose cells span under 16 device pixels (fine detail detector).
+    fine_patterns: u64,
 }
 
 pub(crate) struct DecodedSMask {
@@ -4137,7 +4139,12 @@ impl<'a> Interpreter<'a> {
                         // Subpixel DC mean-color fast path: when each pattern period is smaller than
                         // ~0.45 device pixels (or while integrating a parent subpixel pattern's DC
                         // mean), integrate one cell at 128x128 and memoize by `(ObjRef, color_key)`.
-                        if self.in_pattern_mean || (max_step < 0.65 && nx.saturating_mul(ny) >= 4) {
+                        let over = self.form_cache.form_over.max(1.0);
+                        let dev_step = max_step / over;
+                        if dev_step < 16.0 {
+                            self.form_cache.fine_patterns += 1;
+                        }
+                        if self.in_pattern_mean || (dev_step < 0.65 && nx.saturating_mul(ny) >= 4) {
                             let cached_mean = pat_ref.and_then(|r| {
                                 self.form_cache.pattern_mean.get(&(r, color_key)).copied()
                             });
@@ -4183,6 +4190,8 @@ impl<'a> Interpreter<'a> {
                                                 gs.stroke_cs = pcs.clone();
                                                 gs.stroke_color = pcol.clone();
                                             }
+                                            let saved_over = self.form_cache.form_over;
+                                            self.form_cache.form_over = over * (MW as f64 / max_step.max(1e-9)).max(1.0);
                                             let mut sub = Interpreter {
                                                 doc: self.doc,
                                                 pixmap: &mut mean_pix,
@@ -4232,6 +4241,7 @@ impl<'a> Interpreter<'a> {
                                                 text_collector: None,
                                             };
                                             let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                            sub.form_cache.form_over = saved_over;
                                             self.op_count = sub.op_count;
                                             self.form_op_count = sub.form_op_count;
                                             self.form_calls = sub.form_calls;
@@ -4589,48 +4599,90 @@ form_pixels: self.form_pixels,
                         // pattern-aligned coordinates (supersampled when small) and sample modulo
                         // (XStep, YStep) across `mask`. Avoids O(nx*ny) cell rasterizations (`babel`,
                         // `7384872` 4K fractional-step background tiles).
-                        if max_step >= 0.45
-                            && max_step <= 2048.0
+                        // Texels per pixmap pixel: enough for the samples per *device* pixel
+                        // that a period of this size needs (`over` already counts the
+                        // oversampling of enclosing tiles), so nested sub-pixel levels are
+                        // area-averaged instead of aliased, and each nesting level shrinks.
+                        let rotated = base_ctm[1].abs() > 1e-6 || base_ctm[2].abs() > 1e-6;
+                        let dev_samples = if dev_step < 16.0 {
+                            16.0
+                        } else if rotated {
+                            // A rotated tile resampled near 1:1 is blurred by the bilinear filter.
+                            4.0
+                        } else if dev_step < 64.0 {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        let ss = (dev_samples / over).ceil().max(1.0);
+                        let max_dim = if ss <= 1.0 { 1536 } else { 512 };
+                        let scale_x = base_ctm[0].hypot(base_ctm[1]);
+                        let scale_y = base_ctm[2].hypot(base_ctm[3]);
+                        // A tile that cannot hold the wanted resolution would be blurred when
+                        // resampled; few large cells are drawn directly instead (fallback below).
+                        let tile_too_coarse = (scale_x * bb_w * ss).max(scale_y * bb_h * ss) > max_dim as f64
+                            && nx.saturating_mul(ny) <= 4096;
+                        if max_step <= 2048.0
+                            && !tile_too_coarse
                             && nx.saturating_mul(ny) >= 4
                             && bb_w <= x_step + 1e-4
                             && bb_h <= y_step + 1e-4
                         {
-                            let ss = if max_step < 4.0 {
-                                8.0
-                            } else if max_step < 16.0 {
-                                4.0
-                            } else if max_step < 64.0 {
-                                2.0
-                            } else {
-                                1.0
+                            // The tile spans one whole period (XStep x YStep, the cell clipped to
+                            // its BBox) so it wraps seamlessly and can be box-filtered in place.
+                            let tw = ((scale_x * x_step * ss).ceil() as u32).clamp(4, max_dim);
+                            let th = ((scale_y * y_step * ss).ceil() as u32).clamp(4, max_dim);
+                            let dens_x = tw as f64 / (scale_x * x_step).max(1e-9);
+                            let dens_y = th as f64 / (scale_y * y_step).max(1e-9);
+                            let tile_over = over * dens_x.min(dens_y).max(1.0);
+                            // Texels per pixmap pixel above 1: pre-average the tile over one pixel
+                            // footprint (a fraction of it per axis when rotated, then sampled KxK so
+                            // the rotated pixel square is followed) so drawing it is an area average,
+                            // not a point sample of sub-pixel detail.
+                            let prefilter = dens_x.max(dens_y) > 1.5;
+                            // Rotated tiles holding finer nested patterns need more samples; that is
+                            // only known after rendering, so the cache is probed for both variants.
+                            let sample_options: &[usize] = if prefilter && rotated { &[4, 1] } else { &[1] };
+                            let tile_key_for = |k: usize| {
+                                hash_f64_slice(&[tile_over, dens_x, dens_y, k as f64], color_key)
                             };
-                            let max_dim = if ss <= 1.0 { 1536 } else { 512 };
-                            let tw = ((base_ctm[0].hypot(base_ctm[1]) * bb_w * ss).ceil() as u32)
-                                .clamp(64, max_dim);
-                            let th = ((base_ctm[2].hypot(base_ctm[3]) * bb_h * ss).ceil() as u32)
-                                .clamp(64, max_dim);
                             let need_tile_shape = self.knockout || self.group_shape.is_some();
                             let tile_cached = pat_ref.and_then(|r| {
-                                self.form_cache
-                                    .pattern_tile
-                                    .get(&(r, tw, th, color_key))
-                                    .filter(|(_, sh)| !need_tile_shape || sh.is_some())
-                                    .cloned()
+                                sample_options.iter().find_map(|&k| {
+                                    self.form_cache
+                                        .pattern_tile
+                                        .get(&(r, tw, th, tile_key_for(k)))
+                                        .filter(|(_, sh)| !need_tile_shape || sh.is_some())
+                                        .map(|(t, sh)| (Arc::clone(t), sh.clone(), k))
+                                })
                             });
+                            let fine_before = self.form_cache.fine_patterns;
                             let tile_arc = if let Some(t) = tile_cached {
                                 Some(t)
                             } else if let Some(mut tile_pix) = Pixmap::new_transparent(tw, th) {
                                 let tile_ctm = [
-                                    tw as f64 / bb_w,
+                                    tw as f64 / x_step,
                                     0.0,
                                     0.0,
-                                    -(th as f64 / bb_h),
-                                    -bb_x0 * (tw as f64 / bb_w),
-                                    bb_y1 * (th as f64 / bb_h),
+                                    -(th as f64 / y_step),
+                                    -bb_x0 * (tw as f64 / x_step),
+                                    (bb_y0 + y_step) * (th as f64 / y_step),
                                 ];
+                                let cell_clip = if bb_w < x_step - 1e-9 || bb_h < y_step - 1e-9 {
+                                    Some(Arc::new(ClipMask::from_rect(
+                                        tw,
+                                        th,
+                                        0.0,
+                                        (y_step - bb_h) * (th as f64 / y_step),
+                                        bb_w * (tw as f64 / x_step),
+                                        th as f64,
+                                    )))
+                                } else {
+                                    None
+                                };
                                 let mut gs = GraphicsState {
                                     ctm: tile_ctm,
-                                    clip: None,
+                                    clip: cell_clip,
                                     fill_alpha: 1.0,
                                     stroke_alpha: 1.0,
                                     blend_mode: BlendMode::Normal,
@@ -4647,6 +4699,8 @@ form_pixels: self.form_pixels,
                                     gs.stroke_cs = pcs.clone();
                                     gs.stroke_color = pcol.clone();
                                 }
+                                let saved_over = self.form_cache.form_over;
+                                self.form_cache.form_over = tile_over;
                                 let mut sub = Interpreter {
                                     doc: self.doc,
                                     pixmap: &mut tile_pix,
@@ -4700,27 +4754,51 @@ form_pixels: self.form_pixels,
             text_collector: None,
                                 };
                                 let _ = sub.execute_stream(&pat_bytes, &pat_res);
+                                sub.form_cache.form_over = saved_over;
                                 self.op_count = sub.op_count;
                                 self.form_op_count = sub.form_op_count;
                                 self.form_calls = sub.form_calls;
         self.form_pixels = sub.form_pixels;
                                 self.smask_calls = sub.smask_calls;
                                 self.glyph_draws = sub.glyph_draws;
-                                let sh_arc = sub.group_shape.map(Arc::new);
+                                let mut tile_shape = sub.group_shape;
+                                let tile_samples = if sample_options.len() > 1
+                                    && self.form_cache.fine_patterns == fine_before
+                                {
+                                    sample_options[1]
+                                } else {
+                                    sample_options[0]
+                                };
+                                if prefilter {
+                                    let k = tile_samples as f64;
+                                    tile_pix.periodic_box_filter(dens_x / k, dens_y / k);
+                                    if let Some(ts) = tile_shape.as_mut() {
+                                        if let Some(mut sp) = Pixmap::new_transparent(tw, th) {
+                                            for (i, &v) in ts.iter().enumerate() {
+                                                sp.data[i * 4 + 3] = v;
+                                            }
+                                            sp.periodic_box_filter(dens_x / k, dens_y / k);
+                                            for (i, v) in ts.iter_mut().enumerate() {
+                                                *v = sp.data[i * 4 + 3];
+                                            }
+                                        }
+                                    }
+                                }
+                                let sh_arc = tile_shape.map(Arc::new);
                                 let arc = Arc::new(tile_pix);
                                 if let Some(r) = pat_ref {
                                     if self.form_cache.pattern_tile.len() < 128 {
                                         self.form_cache.pattern_tile.insert(
-                                            (r, tw, th, color_key),
+                                            (r, tw, th, tile_key_for(tile_samples)),
                                             (Arc::clone(&arc), sh_arc.clone()),
                                         );
                                     }
                                 }
-                                Some((arc, sh_arc))
+                                Some((arc, sh_arc, tile_samples))
                             } else {
                                 None
                             };
-                            if let Some((tile_pix, tile_shape)) = tile_arc {
+                            if let Some((tile_pix, tile_shape, tile_samples)) = tile_arc {
                                 if self.knockout
                                     || self.group_alpha.is_some()
                                     || self.group_shape.is_some()
@@ -4731,13 +4809,14 @@ form_pixels: self.form_pixels,
                                     ) {
                                         tmp.draw_tiled_pixmap(
                                             &tile_pix,
-                                            [bb_x0, bb_y0, bb_x1, bb_y1],
+                                            [bb_x0, bb_y0, bb_x0 + x_step, bb_y0 + y_step],
                                             x_step,
                                             y_step,
                                             base_ctm,
                                             1.0,
                                             BlendMode::Normal,
                                             mask,
+                                            tile_samples,
                                         );
                                         let tmp_shape: Option<Vec<u8>> = tile_shape.as_deref().and_then(|ts| {
                                             let w = self.pixmap.width as usize;
@@ -4762,13 +4841,14 @@ form_pixels: self.form_pixels,
                                                 ) {
                                                     sh_pix.draw_tiled_pixmap(
                                                         &sh_tile,
-                                                        [bb_x0, bb_y0, bb_x1, bb_y1],
+                                                        [bb_x0, bb_y0, bb_x0 + x_step, bb_y0 + y_step],
                                                         x_step,
                                                         y_step,
                                                         base_ctm,
                                                         1.0,
                                                         BlendMode::Normal,
                                                         mask,
+                                                        tile_samples,
                                                     );
                                                     Some(
                                                         sh_pix
@@ -4801,13 +4881,14 @@ form_pixels: self.form_pixels,
                                 } else {
                                     self.pixmap.draw_tiled_pixmap(
                                         &tile_pix,
-                                        [bb_x0, bb_y0, bb_x1, bb_y1],
+                                        [bb_x0, bb_y0, bb_x0 + x_step, bb_y0 + y_step],
                                         x_step,
                                         y_step,
                                         base_ctm,
                                         paint_alpha,
                                         self.gstate.blend_mode,
                                         mask,
+                                        tile_samples,
                                     );
                                 }
                                 if pat_ref.is_some() {
