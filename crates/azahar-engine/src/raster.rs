@@ -1573,6 +1573,77 @@ impl Pixmap {
         );
     }
 
+    /// Fills a device-space glyph `path` the way a glyph of a knockout text object is painted
+    /// (ISO 32000 §9.3.8, `/TK true`): it is composited over the backdrop the text object started
+    /// with (kept in `tiles` wherever earlier glyphs painted), not over those earlier glyphs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_path_text_knockout(
+        &mut self,
+        path: &Path,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+        tiles: &BackdropTiles,
+    ) {
+        let Some(b) = path.bounds() else {
+            return;
+        };
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut x0 = (b[0].floor().max(0.0) as usize).min(w);
+        let mut y0 = (b[1].floor().max(0.0) as usize).min(h);
+        let mut x1 = (b[2].ceil().max(0.0) as usize).min(w);
+        let mut y1 = (b[3].ceil().max(0.0) as usize).min(h);
+        if let Some(c) = clip {
+            x0 = x0.max(c.bx0);
+            y0 = y0.max(c.by0);
+            x1 = x1.min(c.bx1);
+            y1 = y1.min(c.by1);
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        let Some(mut cov) = Pixmap::new_transparent(bw as u32, bh as u32) else {
+            return;
+        };
+        let local = path.transform([1.0, 0.0, 0.0, 1.0, -(x0 as f64), -(y0 as f64)]);
+        cov.fill_path_ex(&local, FillRule::NonZero, [0.0; 3], 1.0, BlendMode::Normal, None, false, None, None, None);
+        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x0, y0, x1, y1));
+        let sa = alpha.clamp(0.0, 1.0);
+        for y in y0..y1 {
+            let row_off = y * w;
+            for x in x0..x1 {
+                let g = cov.data[((y - y0) * bw + (x - x0)) * 4 + 3];
+                if g == 0 {
+                    continue;
+                }
+                let ca = clip_ref.at(row_off, x, y);
+                if ca == 0 {
+                    continue;
+                }
+                let m = (g as f32 / 255.0) * (ca as f32 / 255.0);
+                let off = (row_off + x) * 4;
+                let cur = [self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]];
+                let bd = tiles.get(x, y).unwrap_or(cur);
+                let ba = bd[3] as f32 / 255.0;
+                let out_ba = sa + ba * (1.0 - sa);
+                let ca_cur = cur[3] as f32 / 255.0;
+                let out_a = ca_cur + m * (out_ba - ca_cur);
+                if out_a <= 1e-6 {
+                    self.data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+                for k in 0..3 {
+                    let src_p = color_rgb[k] * sa + (bd[k] as f32 / 255.0) * ba * (1.0 - sa);
+                    let cur_p = (cur[k] as f32 / 255.0) * ca_cur;
+                    let v = (cur_p + m * (src_p - cur_p)) / out_a;
+                    self.data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                self.data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
     /// Fast fixed-point integer Porter-Duff SrcOver blit for a cached 8-bit glyph coverage mask.
     #[allow(clippy::too_many_arguments)]
     pub fn blit_glyph_mask(
@@ -3846,6 +3917,73 @@ fn sample_premul_bilinear(data: &[u8], iw: usize, ih: usize, fx: f64, fy: f64) -
 /// active bounding box `(bx0..bx1, by0..by1)`, per-row active spans `(row_x0, row_x1)`,
 /// and a list of partial-alpha border pixels (`0 < alpha < 255`) for O(perimeter) clips & fills.
 /// Lightweight read-only clip coverage sampler (zero-allocation for axis-aligned rect clips).
+/// Pixels as they were before the glyphs of the current text object painted over them, saved
+/// in 32×32 tiles the first time a glyph touches each tile.
+#[derive(Default)]
+pub struct BackdropTiles {
+    tiles: std::collections::HashMap<(u32, u32), Box<[u8]>>,
+}
+
+impl BackdropTiles {
+    const SIZE: usize = 32;
+
+    pub fn clear(&mut self) {
+        self.tiles.clear();
+    }
+
+    fn tile_range(pix: &Pixmap, b: [f64; 4]) -> Option<(usize, usize, usize, usize)> {
+        let (w, h) = (pix.width as usize, pix.height as usize);
+        if !b.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let x0 = (b[0].floor().max(0.0) as usize).min(w);
+        let y0 = (b[1].floor().max(0.0) as usize).min(h);
+        let x1 = (b[2].ceil().max(0.0) as usize).min(w);
+        let y1 = (b[3].ceil().max(0.0) as usize).min(h);
+        (x0 < x1 && y0 < y1).then(|| (x0 / Self::SIZE, y0 / Self::SIZE, (x1 - 1) / Self::SIZE, (y1 - 1) / Self::SIZE))
+    }
+
+    /// Saves the tiles of `pix` under the device box `b` = `[x0, y0, x1, y1]` not saved yet.
+    pub fn save(&mut self, pix: &Pixmap, b: [f64; 4]) {
+        let Some((tx0, ty0, tx1, ty1)) = Self::tile_range(pix, b) else {
+            return;
+        };
+        let (w, h) = (pix.width as usize, pix.height as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                self.tiles.entry((tx as u32, ty as u32)).or_insert_with(|| {
+                    let (px0, py0) = (tx * Self::SIZE, ty * Self::SIZE);
+                    let px1 = (px0 + Self::SIZE).min(w);
+                    let py1 = (py0 + Self::SIZE).min(h);
+                    let mut t = vec![0u8; Self::SIZE * Self::SIZE * 4];
+                    for y in py0..py1 {
+                        let src = &pix.data[(y * w + px0) * 4..(y * w + px1) * 4];
+                        t[(y - py0) * Self::SIZE * 4..][..src.len()].copy_from_slice(src);
+                    }
+                    t.into_boxed_slice()
+                });
+            }
+        }
+    }
+
+    /// Whether any saved tile lies under the device box `b`.
+    pub fn touches(&self, pix: &Pixmap, b: [f64; 4]) -> bool {
+        if self.tiles.is_empty() {
+            return false;
+        }
+        let Some((tx0, ty0, tx1, ty1)) = Self::tile_range(pix, b) else {
+            return false;
+        };
+        (ty0..=ty1).any(|ty| (tx0..=tx1).any(|tx| self.tiles.contains_key(&(tx as u32, ty as u32))))
+    }
+
+    fn get(&self, x: usize, y: usize) -> Option<[u8; 4]> {
+        let t = self.tiles.get(&((x / Self::SIZE) as u32, (y / Self::SIZE) as u32))?;
+        let o = ((y % Self::SIZE) * Self::SIZE + x % Self::SIZE) * 4;
+        Some([t[o], t[o + 1], t[o + 2], t[o + 3]])
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum ClipRef<'a> {
     None,

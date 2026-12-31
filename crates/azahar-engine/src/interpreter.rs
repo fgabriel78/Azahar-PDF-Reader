@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap};
+use crate::raster::{BackdropTiles, CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type4_mesh_parametric, Shading};
 use crate::text::{PageText, TextCollector};
 
@@ -396,6 +396,7 @@ pub(crate) fn render_page_internal(
             in_compat: false,
             text_clip_path: Path::new(),
             text_fill_path: None,
+            text_backdrop: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -483,6 +484,7 @@ pub(crate) fn extract_page_text_internal(
             in_compat: false,
             text_clip_path: Path::new(),
             text_fill_path: None,
+            text_backdrop: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -734,6 +736,7 @@ fn render_annotations(
                         in_compat: false,
                         text_clip_path: Path::new(),
                         text_fill_path: None,
+                        text_backdrop: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
@@ -801,6 +804,7 @@ fn render_annotations(
             in_compat: false,
             text_clip_path: Path::new(),
             text_fill_path: None,
+            text_backdrop: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -869,6 +873,8 @@ struct Interpreter<'a> {
     in_compat: bool,
     text_clip_path: Path,
     text_fill_path: Option<Path>,
+    /// Backdrop under the glyphs of the current knockout text object (§9.3.8).
+    text_backdrop: Option<Box<BackdropTiles>>,
     oc_stack: Vec<bool>,
     type3_d0_mode: bool,
     type3_saw_d0: bool,
@@ -881,6 +887,14 @@ struct Interpreter<'a> {
     active_patterns: Vec<ObjRef>,
     active_type3: Vec<String>,
     text_collector: Option<&'a mut TextCollector>,
+}
+
+fn save_mask_backdrop(tiles: Option<&mut BackdropTiles>, pix: &Pixmap, mask: &CachedGlyphMask, fx: f64, fy: f64) {
+    if let Some(t) = tiles {
+        let x0 = fx + f64::from(mask.ox);
+        let y0 = fy + f64::from(mask.oy);
+        t.save(pix, [x0, y0, x0 + f64::from(mask.w), y0 + f64::from(mask.h)]);
+    }
 }
 
 impl<'a> Interpreter<'a> {
@@ -2490,9 +2504,14 @@ impl<'a> Interpreter<'a> {
                 self.text_line_matrix = IDENTITY_MAT;
                 self.text_clip_path.clear();
                 self.text_fill_path = Some(Path::new());
+                match &mut self.text_backdrop {
+                    Some(t) => t.clear(),
+                    None => self.text_backdrop = Some(Box::default()),
+                }
             }
             "ET" => {
                 self.text_fill_path = None;
+                self.text_backdrop = None;
                 if !self.text_clip_path.is_empty() {
                     let cp = std::mem::take(&mut self.text_clip_path);
                     self.apply_clip_path(&cp, FillRule::NonZero);
@@ -3910,6 +3929,7 @@ impl<'a> Interpreter<'a> {
             in_compat: false,
             text_clip_path: Path::new(),
             text_fill_path: None,
+            text_backdrop: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -4247,6 +4267,7 @@ impl<'a> Interpreter<'a> {
                                                 in_compat: false,
                                                 text_clip_path: Path::new(),
                                                 text_fill_path: None,
+                                                text_backdrop: None,
                                                 oc_stack: Vec::new(),
                                                 type3_d0_mode: paint_type == 2,
                                                 type3_saw_d0: false,
@@ -4447,6 +4468,7 @@ form_pixels: self.form_pixels,
                                         in_compat: false,
                                         text_clip_path: Path::new(),
                                         text_fill_path: None,
+                                        text_backdrop: None,
                                         oc_stack: Vec::new(),
                                         type3_d0_mode: paint_type == 2,
                                         type3_saw_d0: false,
@@ -4711,6 +4733,7 @@ form_pixels: self.form_pixels,
                                     in_compat: false,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
+                                    text_backdrop: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: paint_type == 2,
                                     type3_saw_d0: false,
@@ -4958,6 +4981,7 @@ form_pixels: self.form_pixels,
                                             in_compat: false,
                                             text_clip_path: Path::new(),
                                             text_fill_path: None,
+                                            text_backdrop: None,
                                             oc_stack: Vec::new(),
                                             type3_d0_mode: paint_type == 2,
                                             type3_saw_d0: false,
@@ -5995,13 +6019,34 @@ form_pixels: self.form_pixels,
         // Sub-half-pixel visible non-clipping text (`< 0.5 px` tall, e.g. deep zoom labels in
         // `abismo`): skip immediately before incrementing `text_steps` or touching clip state.
         // Note: hidden OCG text MUST still advance `self.text_matrix` (`capa_texto`).
-        if self.text_collector.is_none() && !hidden && glyph_px_est < 0.5 && trm_mode == 0 {
-            return Ok(());
-        }
-
         let is_vert = font.is_vertical;
         let th = self.gstate.horiz_scale / 100.0;
         let tr = self.gstate.text_rise;
+        if self.text_collector.is_none() && !hidden && glyph_px_est < 0.5 && trm_mode == 0 {
+            // Unseen glyphs still advance the text position (ISO 32000 §9.4.4).
+            let mut i = 0;
+            while i < bytes.len() {
+                let (code, adv_bytes) = font.next_code(bytes, i);
+                i += adv_bytes;
+                let ch = font.decode_code_with_len(code, adv_bytes);
+                let width = font.advance_width_with_len(code, adv_bytes, ch);
+                let space_adj = if adv_bytes == 1 && code == 0x20 {
+                    self.gstate.word_space
+                } else {
+                    0.0
+                };
+                let advance = if is_vert {
+                    let [w1y, _, _] = font.vertical_metrics(code, adv_bytes, width);
+                    let ty = (w1y / 1000.0) * tfs + self.gstate.char_space + space_adj;
+                    [1.0, 0.0, 0.0, 1.0, 0.0, ty]
+                } else {
+                    let tx = (width / 1000.0 * tfs + self.gstate.char_space + space_adj) * th;
+                    [1.0, 0.0, 0.0, 1.0, tx, 0.0]
+                };
+                self.text_matrix = mat_mul(advance, self.text_matrix);
+            }
+            return Ok(());
+        }
 
         if self.text_collector.is_some() {
             let mut i = 0;
@@ -6071,7 +6116,19 @@ form_pixels: self.form_pixels,
         let simple_fill_text = trm_mode == 0
             && self.gstate.fill_pattern.is_none()
             && !self.gstate.fill_cs.is_none();
+        // Glyphs of a knockout text object (§9.3.8) are each composited over the text object's
+        // initial backdrop: `text_backdrop` keeps it wherever earlier glyphs painted.
+        let text_ko = simple_fill_text
+            && self.gstate.text_knockout
+            && self.text_backdrop.is_some()
+            && self.gstate.blend_mode == BlendMode::Normal
+            && !self.knockout
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none();
+        let ko_translucent =
+            text_ko && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
         let batch_fill = simple_fill_text
+            && !text_ko
             && self.gstate.text_knockout
             && self.text_fill_path.is_some()
             && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
@@ -6154,7 +6211,24 @@ form_pixels: self.form_pixels,
 
             if !hidden && !skip_tiny && trm_mode != 3 && (on_screen || matches!(trm_mode, 4..=7)) {
                 self.glyph_draws += 1;
-                if can_glyph_cache && trm[4].is_finite() && trm[5].is_finite() {
+                let mut ko_painted = false;
+                if ko_translucent {
+                    let dev = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits).transform(trm);
+                    if let (Some(b), Some(tiles)) = (dev.bounds(), self.text_backdrop.as_deref()) {
+                        if tiles.touches(self.pixmap, b) {
+                            self.pixmap.fill_path_text_knockout(
+                                &dev,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                                eff_clip.as_deref(),
+                                tiles,
+                            );
+                            ko_painted = true;
+                        }
+                    }
+                }
+                if ko_painted {
+                } else if can_glyph_cache && trm[4].is_finite() && trm[5].is_finite() {
                     let fx = trm[4].floor();
                     let fy = trm[5].floor();
                     let sub_x = ((trm[4] - fx) * 4.0).floor().clamp(0.0, 3.0) as u8;
@@ -6173,6 +6247,9 @@ form_pixels: self.form_pixels,
                         sub_y,
                     );
                     if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
+                        if text_ko {
+                            save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, mask, fx, fy);
+                        }
                         self.pixmap.blit_glyph_mask(
                             mask,
                             fx as i32,
@@ -6189,6 +6266,9 @@ form_pixels: self.form_pixels,
                             sub_x,
                             sub_y,
                         ) {
+                            if text_ko {
+                                save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, &mask, fx, fy);
+                            }
                             self.pixmap.blit_glyph_mask(
                                 &mask,
                                 fx as i32,
@@ -6208,6 +6288,11 @@ form_pixels: self.form_pixels,
                             self.form_cache.glyph_masks_bytes += entry_bytes;
                             self.form_cache.glyph_masks.insert(gkey, mask);
                         } else if !outline.is_empty() {
+                            if let Some(b) = outline.transform(trm).bounds().filter(|_| text_ko) {
+                                if let Some(t) = self.text_backdrop.as_deref_mut() {
+                                    t.save(self.pixmap, b);
+                                }
+                            }
                             self.pixmap.fill_path_transformed(
                                 &outline,
                                 trm,
@@ -6681,6 +6766,7 @@ form_pixels: self.form_pixels,
                                     in_compat: false,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
+                                    text_backdrop: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: false,
                                     type3_saw_d0: false,
@@ -7473,6 +7559,7 @@ form_pixels: self.form_pixels,
                                 in_compat: false,
                                 text_clip_path: Path::new(),
                                 text_fill_path: None,
+                                text_backdrop: None,
                                 oc_stack: Vec::new(),
                                 type3_d0_mode: false,
                                 type3_saw_d0: false,
@@ -7769,6 +7856,7 @@ form_pixels: self.form_pixels,
                         in_compat: false,
                         text_clip_path: Path::new(),
                         text_fill_path: None,
+                        text_backdrop: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
