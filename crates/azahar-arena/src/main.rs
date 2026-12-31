@@ -4,7 +4,7 @@
 //!   azahar-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 //!
 //! Prints one JSON line per step flushed immediately to stdout:
-//!   {"paso":"motor","nombre":"Azahar PDF Reader","version":"0.4.1"}
+//!   {"paso":"motor","nombre":"Azahar PDF Reader","version":"0.4.2"}
 //!   {"paso":"abrir","s":0.003000,"paginas":1}
 //!   {"paso":"pagina","n":1,"s":0.012000,"pt":[612.000,792.000],"px":[773,1000]}
 //!
