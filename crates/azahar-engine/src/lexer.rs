@@ -41,8 +41,10 @@ pub fn skip_whitespace(data: &[u8], mut pos: usize, end: usize) -> usize {
     let end = end.min(data.len());
     while pos < end && is_whitespace(data[pos]) {
         pos += 1;
-        while pos + 32 <= end && data[pos..pos + 32].iter().fold(true, |a, &c| a & ws(c)) {
-            pos += 32;
+        if pos < end && ws(data[pos]) {
+            while pos + 32 <= end && data[pos..pos + 32].iter().fold(true, |a, &c| a & ws(c)) {
+                pos += 32;
+            }
         }
     }
     pos

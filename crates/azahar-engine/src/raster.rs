@@ -76,6 +76,89 @@ impl CachedGlyphMask {
     }
 }
 
+fn fill_uses_fine(n_edges: usize, rows: usize) -> bool {
+    n_edges >= 2048 && rows >= 8
+}
+
+fn fill_is_big(rows: usize, cols: usize) -> bool {
+    rows >= 48 && rows.saturating_mul(cols) >= 32_768
+}
+
+const fn u8_unit_table() -> [f32; 256] {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+}
+
+/// `v as f32 / 255.0` for every byte, so hot loops avoid a float division per sample.
+static U8_UNIT: [f32; 256] = u8_unit_table();
+
+/// Coverage of a small path fill computed by [`Pixmap::prepare_small_fill`], possibly on another
+/// thread, to be composited later in painting order.
+pub enum PreparedFill {
+    /// Nothing to paint.
+    Skip,
+    /// Not a small fill: paint it with [`Pixmap::fill_path_transformed`].
+    Direct,
+    Coverage { x_min: usize, y_min: usize, cols: usize, cov: Vec<f32> },
+}
+
+/// Device-space edges of `user_path` under `ctm` that reach the rows `clip_y0..clip_y1`, with their
+/// bounding box `[min_x, min_y, max_x, max_y]`.
+fn transformed_edges(user_path: &Path, ctm: [f64; 6], clip_y0: f64, clip_y1: f64) -> (Vec<Edge>, [f64; 4]) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut edges = Vec::with_capacity(user_path.total_points().min(8_000_000));
+    for (sp_pts, _) in user_path.iter_subpaths() {
+        let n = sp_pts.len();
+        if n < 2 {
+            continue;
+        }
+        let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
+        let mut prev = first;
+        for i in 0..n {
+            let next = if i + 1 < n {
+                mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
+            } else {
+                first
+            };
+            let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
+            prev = next;
+            if (y1 - y0).abs() < 1e-12 {
+                continue;
+            }
+            let dir = if y1 > y0 {
+                1
+            } else {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                -1
+            };
+            if y1 <= clip_y0 || y0 >= clip_y1 {
+                continue;
+            }
+            min_x = min_x.min(x0).min(x1);
+            max_x = max_x.max(x0).max(x1);
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+            edges.push(Edge {
+                x0,
+                y0,
+                y1,
+                dir,
+                inv_slope: (x1 - x0) / (y1 - y0),
+            });
+        }
+    }
+    (edges, [min_x, min_y, max_x, max_y])
+}
+
 /// Edges of `outline` under `ctm`, shifted so the pixel box `(ox, oy, w, h)` they span starts at 0;
 /// `None` when nothing is covered.
 fn glyph_edges(outline: &Path, ctm: [f64; 6]) -> Option<(Vec<Edge>, i32, i32, usize, usize)> {
@@ -1397,7 +1480,8 @@ impl Pixmap {
                     continue;
                 }
                 let a0 = bd[off + 3];
-                if a0 > 0 {
+                // With full group alpha the correction term is exactly zero.
+                if a0 > 0 && ga_u8 != 255 {
                     let ag = ga_u8 as f32 / 255.0;
                     let a0_f = a0 as f32 / 255.0;
                     let k = a0_f / ag - a0_f;
@@ -1741,6 +1825,92 @@ impl Pixmap {
         }
     }
 
+    /// Computes the coverage of a nonzero/even-odd fill of `user_path` under `ctm` exactly as
+    /// [`Self::fill_path_transformed`] does for a small shape with Normal blending and no
+    /// knockout or group tracking, so [`Self::composite_prepared`] paints the same pixels.
+    pub fn prepare_small_fill(
+        &self,
+        user_path: &Path,
+        ctm: [f64; 6],
+        rule: FillRule,
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) -> PreparedFill {
+        if user_path.is_empty() || alpha <= 0.0 {
+            return PreparedFill::Skip;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (mut x_min, mut y_min, mut x_max, mut y_max) =
+            clip.map_or((0, 0, w, h), |c| (c.bx0, c.by0, c.bx1, c.by1));
+        if x_min >= x_max || y_min >= y_max {
+            return PreparedFill::Skip;
+        }
+        if path_as_axis_rect_mat(user_path, ctm).is_some() {
+            return PreparedFill::Direct;
+        }
+        let (edges, [min_x, min_y, max_x, max_y]) =
+            transformed_edges(user_path, ctm, y_min as f64, y_max as f64);
+        if edges.is_empty() {
+            return PreparedFill::Skip;
+        }
+        x_min = x_min.max((min_x.floor() as isize).clamp(0, w as isize) as usize);
+        x_max = x_max.min((max_x.ceil() as isize).clamp(0, w as isize) as usize);
+        y_min = y_min.max((min_y.floor() as isize).clamp(0, h as isize) as usize);
+        y_max = y_max.min((max_y.ceil() as isize).clamp(0, h as isize) as usize);
+        if x_min >= x_max || y_min >= y_max {
+            return PreparedFill::Skip;
+        }
+        let (rows, cols) = (y_max - y_min, x_max - x_min);
+        if fill_uses_fine(edges.len(), rows) || fill_is_big(rows, cols) {
+            return PreparedFill::Direct;
+        }
+        let order = ActiveEdges::sorted_order(&edges);
+        let mut active = ActiveEdges::new(&edges, &order, y_min);
+        let mut xings = Vec::with_capacity(32);
+        let mut cov = vec![0.0f32; rows * cols];
+        for (dy, row) in cov.chunks_exact_mut(cols).enumerate() {
+            let y = y_min + dy;
+            rasterize_row_coverage_indexed(&edges, active.advance(y), y, x_min, x_max, rule, row, &mut xings);
+        }
+        PreparedFill::Coverage { x_min, y_min, cols, cov }
+    }
+
+    /// Paints coverage from [`Self::prepare_small_fill`] with Normal blending.
+    pub fn composite_prepared(
+        &mut self,
+        fill: &PreparedFill,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) {
+        let PreparedFill::Coverage { x_min, y_min, cols, cov } = fill else {
+            return;
+        };
+        let (x_min, y_min, cols) = (*x_min, *y_min, *cols);
+        let rows = cov.len() / cols;
+        let w = self.width as usize;
+        let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_min + cols, y_min + rows));
+        for (dy, row_cov) in cov.chunks_exact(cols).enumerate() {
+            let y = y_min + dy;
+            composite_row_cov(
+                y,
+                w,
+                x_min,
+                row_cov,
+                &mut self.data[y * w * 4..(y + 1) * w * 4],
+                clip_slice,
+                color_rgb,
+                alpha,
+                BlendMode::Normal,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
     /// Zero-`dev_path`-alloc transformed fill: builds clipped device-space edges directly
     /// from `user_path` + `ctm` and rasterizes via the strip-bucketed parallel rasterizer.
     #[allow(clippy::too_many_arguments)]
@@ -1778,54 +1948,8 @@ impl Pixmap {
                 return;
             }
         }
-        let clip_y0 = y_min as f64;
-        let clip_y1 = y_max as f64;
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut edges = Vec::with_capacity(user_path.total_points().min(8_000_000));
-        for (sp_pts, _) in user_path.iter_subpaths() {
-            let n = sp_pts.len();
-            if n < 2 {
-                continue;
-            }
-            let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
-            let mut prev = first;
-            for i in 0..n {
-                let next = if i + 1 < n {
-                    mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
-                } else {
-                    first
-                };
-                let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
-                prev = next;
-                if (y1 - y0).abs() < 1e-12 {
-                    continue;
-                }
-                let dir = if y1 > y0 {
-                    1
-                } else {
-                    std::mem::swap(&mut x0, &mut x1);
-                    std::mem::swap(&mut y0, &mut y1);
-                    -1
-                };
-                if y1 <= clip_y0 || y0 >= clip_y1 {
-                    continue;
-                }
-                min_x = min_x.min(x0).min(x1);
-                max_x = max_x.max(x0).max(x1);
-                min_y = min_y.min(y0);
-                max_y = max_y.max(y1);
-                edges.push(Edge {
-                    x0,
-                    y0,
-                    y1,
-                    dir,
-                    inv_slope: (x1 - x0) / (y1 - y0),
-                });
-            }
-        }
+        let (edges, [min_x, min_y, max_x, max_y]) =
+            transformed_edges(user_path, ctm, y_min as f64, y_max as f64);
         if edges.is_empty() {
             return;
         }
@@ -1994,7 +2118,7 @@ impl Pixmap {
 
         // Massive paths (e.g. millions of sub-pixel slivers): bucket edges into strips once and count the exact
         // winding at many samples per pixel, so overlapping or repeated subpaths still follow the fill rule.
-        if !track_group && edges.len() >= 2048 && row_count >= 8 {
+        if !track_group && fill_uses_fine(edges.len(), row_count) {
             self.fill_edges_fine(
                 edges, x_min, x_max, y_min, y_max, rule, color_rgb, alpha, blend_mode, clip_slice, knockout,
                 backdrop,
@@ -2010,9 +2134,10 @@ impl Pixmap {
         let slice = &mut self.data[start_byte..end_byte];
         // With the active-edge list a row costs about its width plus the edges crossing it, so
         // small shapes (glyphs, stroked glyph outlines) finish faster than a thread-pool round trip.
-        let big_enough = row_count >= 48 && row_count.saturating_mul(x_max - x_min) >= 32_768;
+        let big_enough = fill_is_big(row_count, x_max - x_min);
         let parallel = !track_group && big_enough;
-        let parallel_ga = group_alpha.is_some() && group_shape.is_none() && big_enough;
+        let group_fits = |g: &Option<&mut [u8]>| g.as_ref().map_or(true, |s| s.len() >= y_max * w);
+        let parallel_group = track_group && big_enough && group_fits(&group_alpha) && group_fits(&group_shape);
         if parallel {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
@@ -2042,25 +2167,31 @@ impl Pixmap {
                         );
                     }
                 });
-        } else if parallel_ga {
-            let ga_all = group_alpha.as_deref_mut().unwrap();
-            let ga_slice = &mut ga_all[y_min * w..y_max * w];
+        } else if parallel_group {
+            fn bands(g: Option<&mut [u8]>, lo: usize, hi: usize, band: usize, n: usize) -> Vec<Option<&mut [u8]>> {
+                match g {
+                    Some(g) => g[lo..hi].chunks_mut(band).map(Some).collect(),
+                    None => (0..n).map(|_| None).collect(),
+                }
+            }
+            let n_bands = row_count.div_ceil(BAND_H);
+            let ga_bands = bands(group_alpha.as_deref_mut(), y_min * w, y_max * w, w * BAND_H, n_bands);
+            let gs_bands = bands(group_shape.as_deref_mut(), y_min * w, y_max * w, w * BAND_H, n_bands);
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
-                .zip(ga_slice.par_chunks_mut(w * BAND_H))
+                .zip(ga_bands.into_par_iter())
+                .zip(gs_bands.into_par_iter())
                 .enumerate()
-                .for_each(|(bi, (band_data, ga_band))| {
+                .for_each(|(bi, ((band_data, mut ga_band), mut gs_band))| {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
                     let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
-                    for (dy, (row_data, ga_row)) in band_data
-                        .chunks_mut(w * 4)
-                        .zip(ga_band.chunks_mut(w))
-                        .enumerate()
-                    {
+                    for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
                         let y = y_min + bi * BAND_H + dy;
                         cov.fill(0.0);
                         rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
+                        let ga_row = ga_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
+                        let gs_row = gs_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
                         composite_row_cov(
                             y,
                             w,
@@ -2073,8 +2204,8 @@ impl Pixmap {
                             blend_mode,
                             knockout,
                             backdrop,
-                            Some(ga_row),
-                            None,
+                            ga_row,
+                            gs_row,
                         );
                     }
                 });
@@ -2507,7 +2638,11 @@ impl Pixmap {
             return;
         }
 
-        for sy in 0..copy_h {
+        let src_data = src.data.as_slice();
+        let blend_row = |sy: usize,
+                         dst_row: &mut [u8],
+                         mut dga_row: Option<&mut [u8]>,
+                         mut dgs_row: Option<&mut [u8]>| {
             let dy = dst_y as usize + sy;
             let dst_row_off = dy * dw;
             let src_row_off = sy * sw;
@@ -2520,33 +2655,34 @@ impl Pixmap {
                 }
                 let shape_s = src_shape
                     .map(|s| s[src_row_off + sx] as f32 / 255.0)
-                    .unwrap_or_else(|| src.data[soff + 3] as f32 / 255.0);
+                    .unwrap_or_else(|| src_data[soff + 3] as f32 / 255.0);
                 let m = (shape_s * ca).clamp(0.0, 1.0);
-                let sa = ((src.data[soff + 3] as f32 / 255.0) * alpha).clamp(0.0, 1.0);
+                let sa = ((src_data[soff + 3] as f32 / 255.0) * alpha).clamp(0.0, 1.0);
                 let eff_a = sa * ca;
 
                 if m > 0.0005 {
-                    if let Some(ref mut dgs) = dst_group_shape {
-                        let idx = dst_row_off + dx;
+                    if let Some(ref mut dgs) = dgs_row {
+                        let idx = dx;
                         let old_f = dgs[idx] as f32 / 255.0;
                         let new_f = old_f + m - old_f * m;
                         dgs[idx] = (new_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
                 if eff_a > 0.0005 {
-                    if let Some(ref mut dga) = dst_group_alpha {
-                        let idx = dst_row_off + dx;
+                    if let Some(ref mut dga) = dga_row {
+                        let idx = dx;
                         let old_a = dga[idx] as f32 / 255.0;
                         let new_a = old_a + eff_a - old_a * eff_a;
                         dga[idx] = (new_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
 
-                let doff = (dst_row_off + dx) * 4;
+                let doff = dx * 4;
+                let bdoff = (dst_row_off + dx) * 4;
                 let srgb = [
-                    src.data[soff] as f32 / 255.0,
-                    src.data[soff + 1] as f32 / 255.0,
-                    src.data[soff + 2] as f32 / 255.0,
+                    src_data[soff] as f32 / 255.0,
+                    src_data[soff + 1] as f32 / 255.0,
+                    src_data[soff + 2] as f32 / 255.0,
                 ];
                 if knockout {
                     if m <= 0.0005 {
@@ -2554,13 +2690,13 @@ impl Pixmap {
                     }
                     let c_eff = if mode != BlendMode::Normal {
                         if let Some(bd) = backdrop {
-                            if doff + 3 < bd.data.len() {
-                                let ba = bd.data[doff + 3] as f32 / 255.0;
+                            if bdoff + 3 < bd.data.len() {
+                                let ba = bd.data[bdoff + 3] as f32 / 255.0;
                                 if ba > 0.0005 {
                                     let brgb = [
-                                        bd.data[doff] as f32 / 255.0,
-                                        bd.data[doff + 1] as f32 / 255.0,
-                                        bd.data[doff + 2] as f32 / 255.0,
+                                        bd.data[bdoff] as f32 / 255.0,
+                                        bd.data[bdoff + 1] as f32 / 255.0,
+                                        bd.data[bdoff + 2] as f32 / 255.0,
                                     ];
                                     let bl = mode.apply_rgb(brgb, srgb);
                                     let inv_ba = 1.0 - ba;
@@ -2581,50 +2717,78 @@ impl Pixmap {
                     } else {
                         srgb
                     };
-                    let dst_a = self.data[doff + 3] as f32 / 255.0;
+                    let dst_a = dst_row[doff + 3] as f32 / 255.0;
                     let inv = 1.0 - m;
                     let out_a = inv * dst_a + eff_a;
                     if out_a <= 1e-6 {
-                        self.data[doff] = 0;
-                        self.data[doff + 1] = 0;
-                        self.data[doff + 2] = 0;
-                        self.data[doff + 3] = 0;
+                        dst_row[doff] = 0;
+                        dst_row[doff + 1] = 0;
+                        dst_row[doff + 2] = 0;
+                        dst_row[doff + 3] = 0;
                     } else {
                         let w_src = eff_a / out_a;
                         let w_dst = (inv * dst_a) / out_a;
-                        self.data[doff] = ((c_eff[0] * w_src
-                            + (self.data[doff] as f32 / 255.0) * w_dst)
+                        dst_row[doff] = ((c_eff[0] * w_src
+                            + (dst_row[doff] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 1] = ((c_eff[1] * w_src
-                            + (self.data[doff + 1] as f32 / 255.0) * w_dst)
+                        dst_row[doff + 1] = ((c_eff[1] * w_src
+                            + (dst_row[doff + 1] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 2] = ((c_eff[2] * w_src
-                            + (self.data[doff + 2] as f32 / 255.0) * w_dst)
+                        dst_row[doff + 2] = ((c_eff[2] * w_src
+                            + (dst_row[doff + 2] as f32 / 255.0) * w_dst)
                             * 255.0
                             + 0.5)
                             .clamp(0.0, 255.0) as u8;
-                        self.data[doff + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        dst_row[doff + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 } else {
                     if eff_a <= 0.0005 {
                         continue;
                     }
                     let bd = [
-                        self.data[doff] as f32 / 255.0,
-                        self.data[doff + 1] as f32 / 255.0,
-                        self.data[doff + 2] as f32 / 255.0,
-                        self.data[doff + 3] as f32 / 255.0,
+                        dst_row[doff] as f32 / 255.0,
+                        dst_row[doff + 1] as f32 / 255.0,
+                        dst_row[doff + 2] as f32 / 255.0,
+                        dst_row[doff + 3] as f32 / 255.0,
                     ];
                     let out = blend_pixel(bd, srgb, eff_a, mode);
-                    self.data[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    self.data[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[doff + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
+            }
+        };
+        let rows = &mut self.data[dst_y as usize * dw * 4..(dst_y as usize + copy_h) * dw * 4];
+        let ga_rows: Vec<Option<&mut [u8]>> = match dst_group_alpha.as_deref_mut() {
+            Some(g) if g.len() >= (dst_y as usize + copy_h) * dw => g
+                [dst_y as usize * dw..(dst_y as usize + copy_h) * dw]
+                .chunks_mut(dw)
+                .map(Some)
+                .collect(),
+            _ => (0..copy_h).map(|_| None).collect(),
+        };
+        let gs_rows: Vec<Option<&mut [u8]>> = match dst_group_shape.as_deref_mut() {
+            Some(g) if g.len() >= (dst_y as usize + copy_h) * dw => g
+                [dst_y as usize * dw..(dst_y as usize + copy_h) * dw]
+                .chunks_mut(dw)
+                .map(Some)
+                .collect(),
+            _ => (0..copy_h).map(|_| None).collect(),
+        };
+        if copy_h >= 32 && copy_w * copy_h >= 16_384 {
+            rows.par_chunks_mut(dw * 4)
+                .zip(ga_rows.into_par_iter())
+                .zip(gs_rows.into_par_iter())
+                .enumerate()
+                .for_each(|(sy, ((row, ga), gs))| blend_row(sy, row, ga, gs));
+        } else {
+            for (sy, ((row, ga), gs)) in rows.chunks_mut(dw * 4).zip(ga_rows).zip(gs_rows).enumerate() {
+                blend_row(sy, row, ga, gs);
             }
         }
     }
@@ -2930,6 +3094,20 @@ impl Pixmap {
             return;
         }
 
+        // Axis-aligned downscales: the box filter's source columns and weights depend only on
+        // the device column (and its rows only on the device row), so tabulate them once.
+        let col_tab = (downscale && inv[1] == 0.0 && inv[2] == 0.0).then(|| {
+            let mut spans = Vec::with_capacity(x1 - x0);
+            let mut taps = Vec::new();
+            for x in x0..x1 {
+                let u = mat_transform_point(inv, x as f64 + 0.5, 0.0).0;
+                let start = taps.len();
+                let one = box_taps(u, half_du, iw, false, &mut taps);
+                spans.push((start, taps.len(), one));
+            }
+            (spans, taps)
+        });
+
         slice
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -2937,10 +3115,59 @@ impl Pixmap {
                 let y = y0 + dy;
                 let row_off = y * w;
                 let py = y as f64 + 0.5;
+                let mut row_taps: Vec<(usize, f32)> = Vec::new();
+                let mut row_one = None;
+                if col_tab.is_some() {
+                    let v = mat_transform_point(inv, x0 as f64 + 0.5, py).1;
+                    row_one = box_taps(v, half_dv, ih, true, &mut row_taps);
+                    if row_one.is_none() {
+                        return;
+                    }
+                }
                 for x in x0..x1 {
                     let px = x as f64 + 0.5;
                     let (u, v) = mat_transform_point(inv, px, py);
-                    let (sr, sg, sb, sa_img) = if downscale {
+                    let (sr, sg, sb, sa_img) = if let (Some((spans, taps)), Some(step_y1)) = (&col_tab, row_one) {
+                        let (c0, c1, col_one) = spans[x - x0];
+                        let Some(step_x1) = col_one else {
+                            continue;
+                        };
+                        let mut acc_r = 0.0f32;
+                        let mut acc_g = 0.0f32;
+                        let mut acc_b = 0.0f32;
+                        let mut acc_a = 0.0f32;
+                        let mut total_w = 0.0f32;
+                        for &(sy, wy) in &row_taps {
+                            let row_base = sy * iw;
+                            for &(sx, wx) in &taps[c0..c1] {
+                                let wt = wx * wy;
+                                let ioff = (row_base + sx) * 4;
+                                if wt > 0.0 && ioff + 3 < img_rgba.len() {
+                                    let a_s = U8_UNIT[img_rgba[ioff + 3] as usize];
+                                    let wa = wt * a_s;
+                                    acc_r += (U8_UNIT[img_rgba[ioff] as usize]) * wa;
+                                    acc_g += (U8_UNIT[img_rgba[ioff + 1] as usize]) * wa;
+                                    acc_b += (U8_UNIT[img_rgba[ioff + 2] as usize]) * wa;
+                                    acc_a += wa;
+                                    total_w += wt;
+                                }
+                            }
+                        }
+                        if total_w <= 0.0 || acc_a <= 0.0005 {
+                            continue;
+                        }
+                        let avg_a = if clip.is_some() {
+                            acc_a / total_w
+                        } else {
+                            let foot_area = if step_x1 && step_y1 {
+                                ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                            } else {
+                                total_w
+                            };
+                            acc_a / foot_area.max(total_w)
+                        };
+                        (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
+                    } else if downscale {
                         if u + half_du <= 0.0
                             || u - half_du >= 1.0
                             || v + half_dv <= 0.0
@@ -2986,11 +3213,11 @@ impl Pixmap {
                                 let wt = wx * wy;
                                 let ioff = (row_base + sx) * 4;
                                 if wt > 0.0 && ioff + 3 < img_rgba.len() {
-                                    let a_s = img_rgba[ioff + 3] as f32 / 255.0;
+                                    let a_s = U8_UNIT[img_rgba[ioff + 3] as usize];
                                     let wa = wt * a_s;
-                                    acc_r += (img_rgba[ioff] as f32 / 255.0) * wa;
-                                    acc_g += (img_rgba[ioff + 1] as f32 / 255.0) * wa;
-                                    acc_b += (img_rgba[ioff + 2] as f32 / 255.0) * wa;
+                                    acc_r += (U8_UNIT[img_rgba[ioff] as usize]) * wa;
+                                    acc_g += (U8_UNIT[img_rgba[ioff + 1] as usize]) * wa;
+                                    acc_b += (U8_UNIT[img_rgba[ioff + 2] as usize]) * wa;
                                     acc_a += wa;
                                     total_w += wt;
                                 }
@@ -3032,13 +3259,13 @@ impl Pixmap {
                             continue;
                         }
                         (
-                            img_rgba[ioff] as f32 / 255.0,
-                            img_rgba[ioff + 1] as f32 / 255.0,
-                            img_rgba[ioff + 2] as f32 / 255.0,
-                            img_rgba[ioff + 3] as f32 / 255.0,
+                            U8_UNIT[img_rgba[ioff] as usize],
+                            U8_UNIT[img_rgba[ioff + 1] as usize],
+                            U8_UNIT[img_rgba[ioff + 2] as usize],
+                            U8_UNIT[img_rgba[ioff + 3] as usize],
                         )
                     };
-                    let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
+                    let ca = U8_UNIT[clip_ref.at(row_off, x, y) as usize];
                     let mask_a = match hi_mask {
                         Some((mw, mh, mbuf)) if mask_downscale => {
                             let mw_u = mw as usize;
@@ -3061,7 +3288,7 @@ impl Pixmap {
                                 let mut mx = mu0;
                                 while mx < mu1 {
                                     if let Some(&mv) = mbuf.get(mrow + mx) {
-                                        m_sum += mv as f32 / 255.0;
+                                        m_sum += U8_UNIT[mv as usize];
                                         m_cnt += 1.0;
                                     }
                                     mx += msx;
@@ -3073,7 +3300,7 @@ impl Pixmap {
                         Some((mw, mh, mbuf)) => {
                             let mx = ((u * mw as f64) as usize).min(mw as usize - 1);
                             let my = (((1.0 - v) * mh as f64) as usize).min(mh as usize - 1);
-                            mbuf.get(my * mw as usize + mx).copied().unwrap_or(255) as f32 / 255.0
+                            U8_UNIT[mbuf.get(my * mw as usize + mx).copied().unwrap_or(255) as usize]
                         }
                         None => 1.0,
                     };
@@ -3083,10 +3310,10 @@ impl Pixmap {
                     }
                     let off = x * 4;
                     let bd = [
-                        row_data[off] as f32 / 255.0,
-                        row_data[off + 1] as f32 / 255.0,
-                        row_data[off + 2] as f32 / 255.0,
-                        row_data[off + 3] as f32 / 255.0,
+                        U8_UNIT[row_data[off] as usize],
+                        U8_UNIT[row_data[off + 1] as usize],
+                        U8_UNIT[row_data[off + 2] as usize],
+                        U8_UNIT[row_data[off + 3] as usize],
                     ];
                     let srgb = [sr, sg, sb];
                     let out = blend_pixel(bd, srgb, eff_a, mode);
@@ -4233,6 +4460,14 @@ struct KoGlyph {
     alpha: f32,
 }
 
+/// A glyph mask still to be rasterized, with the layer glyphs (index, origin, window) using it.
+struct KoPending {
+    key: GlyphKey,
+    outline: Arc<Path>,
+    lin: [f64; 4],
+    uses: Vec<(usize, (i32, i32), [i64; 4])>,
+}
+
 /// State of a knockout text object (ISO 32000 §9.3.8, `/TK true`): each glyph is composited over
 /// the backdrop the text object started with, not over the glyphs before it. Glyphs painted at
 /// once save that backdrop in `tiles`; translucent fills wait in a layer and are composited
@@ -4244,11 +4479,25 @@ pub struct TextKnockout {
     layer_clip: Option<Arc<ClipMask>>,
     masks: std::collections::HashMap<(GlyphKey, Option<(i32, i32)>), Arc<RunMask>>,
     masks_bytes: usize,
+    /// Masks the layer needs that are rasterized together, in parallel, before compositing.
+    pending: Vec<KoPending>,
+    pending_index: std::collections::HashMap<GlyphKey, usize>,
+    placeholder: Option<Arc<RunMask>>,
 }
 
 impl TextKnockout {
     const MASK_BUDGET: usize = 48 << 20;
-    const BAND_PIXELS: usize = 1 << 20;
+    const BAND_PIXELS: usize = 1 << 16;
+    const MAX_PENDING: usize = 256;
+
+    /// Prepares a finished text object's state for the next one, keeping the glyph masks.
+    pub fn reset(&mut self) {
+        self.tiles.tiles.clear();
+        self.layer.clear();
+        self.layer_clip = None;
+        self.pending.clear();
+        self.pending_index.clear();
+    }
 
     pub fn tiles_mut(&mut self) -> &mut BackdropTiles {
         &mut self.tiles
@@ -4278,24 +4527,19 @@ impl TextKnockout {
         let at = (fx as i32, fy as i32);
         let key: GlyphKey = (key.0, key.1, key.2, key.3, sub_x, sub_y);
         let found = self.masks.get(&(key, None)).or_else(|| self.masks.get(&(key, Some(at)))).cloned();
-        let mask = match found {
-            Some(m) => m,
+        let window = [-fx, -fy, i64::from(pix.width) - fx, i64::from(pix.height) - fy];
+        let (mask, pending_outline) = match found {
+            Some(m) => (m, None),
+            None if self.pending_index.contains_key(&key) => (self.placeholder(), None),
             None => {
-                let window = [-fx, -fy, i64::from(pix.width) - fx, i64::from(pix.height) - fy];
-                let (m, clipped) = RunMask::rasterize(&outline(), lin, sub_x, sub_y, window);
-                let m = Arc::new(m);
-                let bytes = m.bytes();
-                if self.masks_bytes + bytes > Self::MASK_BUDGET {
-                    self.flush(pix);
-                    self.masks.clear();
-                    self.masks_bytes = 0;
+                let outline = outline();
+                if outline.is_empty() {
+                    return;
                 }
-                self.masks_bytes += bytes;
-                self.masks.insert((key, clipped.then_some(at)), Arc::clone(&m));
-                m
+                (self.placeholder(), Some(outline))
             }
         };
-        if mask.runs.is_empty() {
+        if mask.runs.is_empty() && !Arc::ptr_eq(&mask, &self.placeholder()) {
             return;
         }
         let same_clip = match (&self.layer_clip, &clip) {
@@ -4309,7 +4553,73 @@ impl TextKnockout {
         if self.layer.is_empty() {
             self.layer_clip = clip;
         }
+        let gi = self.layer.len();
+        let is_pending = Arc::ptr_eq(&mask, &self.placeholder());
         self.layer.push(KoGlyph { mask, x: at.0, y: at.1, rgb, alpha: alpha.clamp(0.0, 1.0) });
+        if is_pending {
+            match (pending_outline, self.pending_index.get(&key)) {
+                (_, Some(&pi)) => self.pending[pi].uses.push((gi, at, window)),
+                (Some(outline), None) => {
+                    self.pending_index.insert(key, self.pending.len());
+                    self.pending.push(KoPending { key, outline, lin, uses: vec![(gi, at, window)] });
+                }
+                (None, None) => {}
+            }
+            if self.pending.len() >= Self::MAX_PENDING {
+                self.resolve_pending();
+            }
+        }
+    }
+
+    fn placeholder(&mut self) -> Arc<RunMask> {
+        Arc::clone(self.placeholder.get_or_insert_with(|| {
+            Arc::new(RunMask { ox: 0, oy: 0, h: 0, w: 0, rows: vec![0], runs: Vec::new(), cov: Vec::new() })
+        }))
+    }
+
+    /// Rasterizes the pending masks in parallel and hands them to their layer glyphs.
+    fn resolve_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_index.clear();
+        let raster = |p: &KoPending, window: [i64; 4]| {
+            RunMask::rasterize(&p.outline, p.lin, p.key.4, p.key.5, window)
+        };
+        let first: Vec<(RunMask, bool)> = if pending.len() >= 2 {
+            pending.par_iter().map(|p| raster(p, p.uses[0].2)).collect()
+        } else {
+            pending.iter().map(|p| raster(p, p.uses[0].2)).collect()
+        };
+        for (p, (m, clipped)) in pending.iter().zip(first) {
+            let first_at = p.uses[0].1;
+            let m = Arc::new(m);
+            self.cache_mask(p.key, clipped.then_some(first_at), &m);
+            for &(gi, at, window) in &p.uses {
+                let mask = if !clipped || at == first_at {
+                    Arc::clone(&m)
+                } else if let Some(c) = self.masks.get(&(p.key, Some(at))) {
+                    Arc::clone(c)
+                } else {
+                    let (m2, clipped2) = raster(p, window);
+                    let m2 = Arc::new(m2);
+                    self.cache_mask(p.key, clipped2.then_some(at), &m2);
+                    m2
+                };
+                self.layer[gi].mask = mask;
+            }
+        }
+    }
+
+    fn cache_mask(&mut self, key: GlyphKey, at: Option<(i32, i32)>, m: &Arc<RunMask>) {
+        let bytes = m.bytes();
+        if self.masks_bytes + bytes > Self::MASK_BUDGET {
+            self.masks.clear();
+            self.masks_bytes = 0;
+        }
+        self.masks_bytes += bytes;
+        self.masks.insert((key, at), Arc::clone(m));
     }
 
     /// Composites the queued glyphs onto `pix`.
@@ -4317,7 +4627,9 @@ impl TextKnockout {
         if self.layer.is_empty() {
             return;
         }
-        let glyphs = std::mem::take(&mut self.layer);
+        self.resolve_pending();
+        let mut glyphs = std::mem::take(&mut self.layer);
+        glyphs.retain(|g| !g.mask.runs.is_empty());
         let clip = self.layer_clip.take();
         composite_knockout_layer(pix, &glyphs, clip.as_deref(), &mut self.tiles);
         self.layer = glyphs;
@@ -4354,21 +4666,18 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
         return;
     }
     let (rw, rh) = ((rx1 - rx0) as usize, (ry1 - ry0) as usize);
-    let band = (TextKnockout::BAND_PIXELS / rw).clamp(1, rh);
     let width = pix.width as usize;
+    // Every pixel's result only depends on its own row, so bands are independent once the
+    // backdrop of the whole region is saved.
+    tiles.save(pix, [rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]);
+    let tiles: &BackdropTiles = tiles;
     const INIT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let mut acc = vec![INIT; band * rw];
-    let mut live: Vec<Vec<(u32, u32)>> = vec![Vec::new(); band];
-    let mut fresh: Vec<(u32, u32)> = Vec::new();
-    let mut by0 = ry0;
-    while by0 < ry1 {
-        let by1 = (by0 + band as i64).min(ry1);
+    let band_rows = |by0: i64, data: &mut [u8]| {
+        let by1 = by0 + (data.len() / (width * 4)) as i64;
         let rows = (by1 - by0) as usize;
-        acc[..rows * rw].fill(INIT);
-        for row in &mut live[..rows] {
-            row.clear();
-            row.push((rx0 as u32, rx1 as u32));
-        }
+        let mut acc = vec![INIT; rows * rw];
+        let mut live: Vec<Vec<(u32, u32)>> = vec![vec![(rx0 as u32, rx1 as u32)]; rows];
+        let mut fresh: Vec<(u32, u32)> = Vec::new();
         {
             let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(rx0 as usize, by0 as usize, rx1 as usize, by1 as usize));
             for g in glyphs.iter().rev() {
@@ -4456,7 +4765,6 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                 }
             }
         }
-        tiles.save(pix, [rx0 as f64, by0 as f64, rx1 as f64, by1 as f64]);
         const T: usize = BackdropTiles::SIZE;
         for y in by0 as usize..by1 as usize {
             let base = (y - by0 as usize) * rw;
@@ -4469,8 +4777,8 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                     if p[0] == 1.0 && p[1] == 0.0 && p[5] == 0.0 {
                         continue;
                     }
-                    let off = (y * width + x) * 4;
-                    let cur = [pix.data[off], pix.data[off + 1], pix.data[off + 2], pix.data[off + 3]];
+                    let off = ((y - by0 as usize) * width + x) * 4;
+                    let cur = [data[off], data[off + 1], data[off + 2], data[off + 3]];
                     let bd = tile.map_or(cur, |t| {
                         let o = ((y % T) * T + x % T) * 4;
                         [t[o], t[o + 1], t[o + 2], t[o + 3]]
@@ -4479,19 +4787,28 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                     let bd_a = f32::from(bd[3]) / 255.0;
                     let out_a = cur_a * p[0] + bd_a * p[1] + p[5];
                     if out_a <= 1e-6 {
-                        pix.data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
                         continue;
                     }
                     for k in 0..3 {
                         let v = (f32::from(cur[k]) / 255.0 * cur_a * p[0] + f32::from(bd[k]) / 255.0 * bd_a * p[1] + p[2 + k]) / out_a;
-                        pix.data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
-                    pix.data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
                 x = chunk_end;
             }
         }
-        by0 = by1;
+    };
+    let region = &mut pix.data[ry0 as usize * width * 4..ry1 as usize * width * 4];
+    if rw * rh >= TextKnockout::BAND_PIXELS {
+        let band = (TextKnockout::BAND_PIXELS / rw).clamp(4, rh);
+        region
+            .par_chunks_mut(band * width * 4)
+            .enumerate()
+            .for_each(|(i, data)| band_rows(ry0 + (i * band) as i64, data));
+    } else {
+        band_rows(ry0, region);
     }
 }
 
@@ -5843,6 +6160,23 @@ impl ClipMask {
                 }
             }
             return;
+        }
+        // A still-rectangular clip (e.g. the full page before a first `W`) only needs
+        // materializing where every intersected path can cover: outside the paths' bounds the
+        // result is zero anyway, so shrink the box first instead of filling and then clearing it.
+        if self.alpha.is_empty() && pending_fill.is_none() {
+            let mut b = [self.bx0, self.by0, self.bx1, self.by1];
+            let all_intersect = ops.iter().all(|op| {
+                if let ClipBatchOp::Intersect { px_min, px_max, py_min, py_max, .. } = op {
+                    b = [b[0].max(*px_min), b[1].max(*py_min), b[2].min(*px_max), b[3].min(*py_max)];
+                    true
+                } else {
+                    false
+                }
+            });
+            if all_intersect && b[0] < b[2] && b[1] < b[3] {
+                [self.bx0, self.by0, self.bx1, self.by1] = b;
+            }
         }
         self.materialize();
 
@@ -7816,4 +8150,32 @@ mod text_knockout_tests {
         assert_eq!(px(14, 14), [255, 128, 128, 255]);
         assert_eq!(px(0, 0), [255, 255, 255, 255]);
     }
+}
+
+/// Source taps `(index, weight)` of [`Pixmap::draw_image_with_mask`]'s box filter along one
+/// image axis for a device pixel centred at image coordinate `c` (`flip` for the bottom-up
+/// vertical axis), appended to `taps`. Returns `None` when the footprint misses the image,
+/// else whether every source sample was visited (step 1).
+fn box_taps(c: f64, half: f64, n: usize, flip: bool, taps: &mut Vec<(usize, f32)>) -> Option<bool> {
+    if c + half <= 0.0 || c - half >= 1.0 {
+        return None;
+    }
+    let (lo, hi) = if flip {
+        ((1.0 - (c + half).min(1.0)) * n as f64, (1.0 - (c - half).max(0.0)) * n as f64)
+    } else {
+        ((c - half).max(0.0) * n as f64, (c + half).min(1.0) * n as f64)
+    };
+    if hi <= lo {
+        return None;
+    }
+    let i0 = (lo.floor() as usize).min(n - 1);
+    let i1 = (hi.ceil() as usize).clamp(i0 + 1, n);
+    let step = ((i1 - i0) / 8).max(1);
+    let mut i = i0;
+    while i < i1 {
+        let wgt = if step == 1 { ((i + 1) as f64).min(hi) - (i as f64).max(lo) } else { 1.0 }.max(0.0) as f32;
+        taps.push((i, wgt));
+        i += step;
+    }
+    Some(step == 1)
 }
