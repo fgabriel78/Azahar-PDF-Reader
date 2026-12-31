@@ -3895,9 +3895,11 @@ impl RunMask {
         m.rows.reserve(ch);
         let mut cov = vec![0.0f32; cw];
         let mut xings = Vec::with_capacity(32);
+        let order = ActiveEdges::sorted_order(&edges);
+        let mut active = ActiveEdges::new(&edges, &order, ly0);
         for r in 0..ch {
             cov.fill(0.0);
-            rasterize_row_coverage_buf(&edges, ly0 + r, lx0, lx0 + cw, FillRule::NonZero, &mut cov, &mut xings);
+            rasterize_row_coverage_indexed(&edges, active.advance(ly0 + r), ly0 + r, lx0, lx0 + cw, FillRule::NonZero, &mut cov, &mut xings);
             let mut x = 0;
             while x < cw {
                 let q = |c: f32| (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
