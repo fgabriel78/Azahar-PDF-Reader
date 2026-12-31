@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{BackdropTiles, CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap};
+use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap, TextKnockout};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type4_mesh_parametric, Shading};
 use crate::text::{PageText, TextCollector};
 
@@ -902,7 +902,7 @@ struct Interpreter<'a> {
     text_clip_path: Path,
     text_fill_path: Option<Path>,
     /// Backdrop under the glyphs of the current knockout text object (§9.3.8).
-    text_backdrop: Option<Box<BackdropTiles>>,
+    text_backdrop: Option<Box<TextKnockout>>,
     oc_stack: Vec<bool>,
     type3_d0_mode: bool,
     type3_saw_d0: bool,
@@ -917,11 +917,63 @@ struct Interpreter<'a> {
     text_collector: Option<&'a mut TextCollector>,
 }
 
-fn save_mask_backdrop(tiles: Option<&mut BackdropTiles>, pix: &Pixmap, mask: &CachedGlyphMask, fx: f64, fy: f64) {
-    if let Some(t) = tiles {
+/// Whether a `gs` may run before the `ET` closing the text object that starts at `data[pos..]`
+/// (also when that can't be told cheaply: another `BT`, an inline image, or no `ET` within reach).
+fn text_object_may_set_gstate(data: &[u8], mut pos: usize) -> bool {
+    let end = data.len().min(pos.saturating_add(1 << 20));
+    while pos < end {
+        match data[pos] {
+            b'(' => {
+                let mut depth = 0usize;
+                while pos < end {
+                    match data[pos] {
+                        b'\\' => pos += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                pos += 1;
+            }
+            b'<' if data.get(pos + 1) != Some(&b'<') => {
+                while pos < end && data[pos] != b'>' {
+                    pos += 1;
+                }
+                pos += 1;
+            }
+            b'%' => {
+                while pos < end && data[pos] != b'\n' && data[pos] != b'\r' {
+                    pos += 1;
+                }
+            }
+            c if !is_ws_or_delim(c) => {
+                let start = pos;
+                while pos < end && !is_ws_or_delim(data[pos]) {
+                    pos += 1;
+                }
+                match &data[start..pos] {
+                    b"ET" => return false,
+                    b"gs" | b"BT" | b"BI" => return true,
+                    _ => {}
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    true
+}
+
+fn save_mask_backdrop(ko: Option<&mut TextKnockout>, pix: &Pixmap, mask: &CachedGlyphMask, fx: f64, fy: f64) {
+    if let Some(t) = ko {
         let x0 = fx + f64::from(mask.ox);
         let y0 = fy + f64::from(mask.oy);
-        t.save(pix, [x0, y0, x0 + f64::from(mask.w), y0 + f64::from(mask.h)]);
+        t.tiles_mut().save(pix, [x0, y0, x0 + f64::from(mask.w), y0 + f64::from(mask.h)]);
     }
 }
 
@@ -1067,7 +1119,9 @@ impl<'a> Interpreter<'a> {
         streams: &[(PdfStream, Option<ObjRef>)],
         resources: &Dict,
     ) -> Result<()> {
-        self.execute_page_contents_inner(streams, resources, false)
+        let r = self.execute_page_contents_inner(streams, resources, false);
+        self.flush_text_knockout();
+        r
     }
 
     /// `force_stream`: the contents decode to more than `max_stream_decode_bytes` (e.g. hundreds
@@ -1390,6 +1444,7 @@ impl<'a> Interpreter<'a> {
             }
             self.flush_pending_clip_fill();
             self.flush_text_fill();
+            self.flush_text_knockout();
             return Ok(());
         }
 
@@ -1576,7 +1631,9 @@ impl<'a> Interpreter<'a> {
             return Err(PdfError::LimitExceeded("content stream recursion depth"));
         }
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
-        self.exec_stream_slice(data, &mut operands, resources, true)?;
+        let r = self.exec_stream_slice(data, &mut operands, resources, true);
+        self.flush_text_knockout();
+        r?;
         self.flush_text_fill();
         self.flush_pending_clip_fill();
         Ok(())
@@ -1935,6 +1992,9 @@ impl<'a> Interpreter<'a> {
                             }
                             (b'B', b'T') | (b'E', b'T') if fast_len == 0 => {
                                 self.exec_op(if b == b'B' { "BT" } else { "ET" }, &[], resources)?;
+                                if b == b'B' {
+                                    self.begin_text_knockout(data, pos + 2);
+                                }
                                 true
                             }
                             (b'T', b'd') => {
@@ -2034,6 +2094,7 @@ impl<'a> Interpreter<'a> {
                     }
                     if op_bytes == b"BI" {
                         self.flush_text_fill();
+                        self.flush_text_knockout();
                         self.flush_pending_clip_fill();
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
@@ -2050,6 +2111,9 @@ impl<'a> Interpreter<'a> {
                     }
                     if let Ok(op) = std::str::from_utf8(op_bytes) {
                         self.exec_op(op, operands, resources)?;
+                        if op == "BT" {
+                            self.begin_text_knockout(data, lex.pos);
+                        }
                     }
                     operands.clear();
                     pos = lex.pos;
@@ -2107,6 +2171,9 @@ impl<'a> Interpreter<'a> {
                             fast_int_mask = 0;
                         }
                         self.exec_op(&op, operands, resources)?;
+                        if op == "BT" {
+                            self.begin_text_knockout(data, lex.pos);
+                        }
                         operands.clear();
                         pos = lex.pos;
                         last_safe_pos = pos;
@@ -2181,6 +2248,13 @@ impl<'a> Interpreter<'a> {
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
         if !matches!(op, "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'" | "\"") {
             self.flush_text_fill();
+            // Ops that only set state can't paint between the glyphs of a knockout text object.
+            if !matches!(
+                op,
+                "Tr" | "gs" | "g" | "G" | "rg" | "RG" | "k" | "K" | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "BMC" | "BDC" | "EMC" | "MP" | "DP" | "BX" | "EX" | "cm" | "m" | "l" | "c" | "v" | "y" | "h" | "re"
+            ) {
+                self.flush_text_knockout();
+            }
         }
         match op {
             // Marked content / Optional Content Layers (OCG / OCMD)
@@ -2556,13 +2630,12 @@ impl<'a> Interpreter<'a> {
                 self.text_line_matrix = IDENTITY_MAT;
                 self.text_clip_path.clear();
                 self.text_fill_path = Some(Path::new());
-                match &mut self.text_backdrop {
-                    Some(t) => t.clear(),
-                    None => self.text_backdrop = Some(Box::default()),
-                }
+                self.flush_text_knockout();
+                self.text_backdrop = None;
             }
             "ET" => {
                 self.text_fill_path = None;
+                self.flush_text_knockout();
                 self.text_backdrop = None;
                 if !self.text_clip_path.is_empty() {
                     let cp = std::mem::take(&mut self.text_clip_path);
@@ -2752,6 +2825,7 @@ impl<'a> Interpreter<'a> {
             self.pending_clip = None;
             return Ok(());
         }
+        self.flush_text_knockout();
         let hidden = self.is_hidden();
         let mut path_dev_area: u64 = 0;
         if !hidden && (self.depth > 0 || (do_stroke && !do_fill)) && (do_fill || do_stroke) {
@@ -6083,6 +6157,24 @@ form_pixels: self.form_pixels,
         font
     }
 
+    /// Starts keeping the backdrop of the text object that begins at `data[pos..]` when its glyphs
+    /// may have to knock each other out (§9.3.8): only translucent fills need it, so a text object
+    /// that starts opaque and never runs `gs` paints its glyphs directly.
+    fn begin_text_knockout(&mut self, data: &[u8], pos: usize) {
+        let translucent = self.gstate.text_knockout
+            && self.gstate.blend_mode == BlendMode::Normal
+            && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
+        if translucent || text_object_may_set_gstate(data, pos) {
+            self.text_backdrop = Some(Box::default());
+        }
+    }
+
+    fn flush_text_knockout(&mut self) {
+        if let Some(ko) = self.text_backdrop.as_deref_mut() {
+            ko.flush(self.pixmap);
+        }
+    }
+
     fn flush_text_fill(&mut self) {
         let Some(path) = self.text_fill_path.as_mut().filter(|path| !path.is_empty()) else {
             return;
@@ -6115,6 +6207,7 @@ form_pixels: self.form_pixels,
                 resources: font_res,
             } => {
                 self.flush_text_fill();
+                self.flush_text_knockout();
                 // Type 3 fonts can have arbitrary /FontMatrix scales (e.g. [1 0 0 1 0 0] with
                 // 0.12 Tf), so never apply LoadedFont subpixel culling before dispatching them.
                 return self.draw_type3_text(&dict, bytes, &font_res);
@@ -6242,6 +6335,9 @@ form_pixels: self.form_pixels,
             && self.group_shape.is_none();
         let ko_translucent =
             text_ko && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
+        if !ko_translucent {
+            self.flush_text_knockout();
+        }
         let batch_fill = simple_fill_text
             && !text_ko
             && self.gstate.text_knockout
@@ -6326,23 +6422,21 @@ form_pixels: self.form_pixels,
 
             if !hidden && !skip_tiny && trm_mode != 3 && (on_screen || matches!(trm_mode, 4..=7)) {
                 self.glyph_draws += 1;
-                let mut ko_painted = false;
                 if ko_translucent {
-                    let dev = font.glyph_outline_with_len(code, adv_bytes, ch, self.limits).transform(trm);
-                    if let (Some(b), Some(tiles)) = (dev.bounds(), self.text_backdrop.as_deref()) {
-                        if tiles.touches(self.pixmap, b) {
-                            self.pixmap.fill_path_text_knockout(
-                                &dev,
-                                cached_fill_rgb,
-                                self.gstate.fill_alpha,
-                                eff_clip.as_deref(),
-                                tiles,
-                            );
-                            ko_painted = true;
-                        }
+                    if let Some(ko) = self.text_backdrop.as_deref_mut() {
+                        let lin = [trm[0], trm[1], trm[2], trm[3]];
+                        let key = (font.font_id, code, adv_bytes as u8, lin.map(norm_f32_bits), 0, 0);
+                        ko.push_glyph(
+                            self.pixmap,
+                            key,
+                            || font.glyph_outline_with_len(code, adv_bytes, ch, self.limits),
+                            lin,
+                            (trm[4], trm[5]),
+                            cached_fill_rgb,
+                            self.gstate.fill_alpha,
+                            eff_clip.clone(),
+                        );
                     }
-                }
-                if ko_painted {
                 } else if can_glyph_cache && trm[4].is_finite() && trm[5].is_finite() {
                     let fx = trm[4].floor();
                     let fy = trm[5].floor();
@@ -6405,7 +6499,7 @@ form_pixels: self.form_pixels,
                         } else if !outline.is_empty() {
                             if let Some(b) = outline.transform(trm).bounds().filter(|_| text_ko) {
                                 if let Some(t) = self.text_backdrop.as_deref_mut() {
-                                    t.save(self.pixmap, b);
+                                    t.tiles_mut().save(self.pixmap, b);
                                 }
                             }
                             self.pixmap.fill_path_transformed(
@@ -10093,6 +10187,13 @@ mod image_reduction_tests {
         let out = downsample_rgba_area(3, 1, &src, 2, 1);
         assert_eq!(&out[0..4], &[200, 0, 0, 170]);
         assert_eq!(&out[4..8], &[0, 100, 0, 170]);
+    }
+
+    #[test]
+    fn text_object_gstate_scan_skips_strings_and_stops_at_et() {
+        assert!(!text_object_may_set_gstate(b" /F1 9 Tf (a gs \\) gs) Tj <6773> Tj % gs\nET /A gs", 0));
+        assert!(text_object_may_set_gstate(b" (x) Tj /A gs (y) Tj ET", 0));
+        assert!(text_object_may_set_gstate(b" (x) Tj", 0));
     }
 
     #[test]

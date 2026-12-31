@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 use crate::color::{blend_pixel, BlendMode};
@@ -43,73 +45,11 @@ impl CachedGlyphMask {
     /// Rasterize a path already in local pixel coordinates (e.g. a stroked glyph outline)
     /// into a compact 8-bit coverage mask.
     pub fn rasterize_ctm(outline: &Path, ctm: [f64; 6]) -> Option<Self> {
-        if outline.is_empty() {
+        let Some((edges, ox, oy, gw, gh)) = glyph_edges(outline, ctm) else {
             return Some(Self::empty());
-        }
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut edges = Vec::with_capacity(outline.total_points().min(4096));
-        for (sp_pts, _) in outline.iter_subpaths() {
-            let n = sp_pts.len();
-            if n < 2 {
-                continue;
-            }
-            let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
-            let mut prev = first;
-            for i in 0..n {
-                let next = if i + 1 < n {
-                    mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
-                } else {
-                    first
-                };
-                let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
-                prev = next;
-                if (y1 - y0).abs() < 1e-12 {
-                    continue;
-                }
-                let dir = if y1 > y0 {
-                    1
-                } else {
-                    std::mem::swap(&mut x0, &mut x1);
-                    std::mem::swap(&mut y0, &mut y1);
-                    -1
-                };
-                min_x = min_x.min(x0).min(x1);
-                max_x = max_x.max(x0).max(x1);
-                min_y = min_y.min(y0);
-                max_y = max_y.max(y1);
-                edges.push(Edge {
-                    x0,
-                    y0,
-                    y1,
-                    dir,
-                    inv_slope: (x1 - x0) / (y1 - y0),
-                });
-            }
-        }
-        if edges.is_empty() || !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
-            return Some(Self::empty());
-        }
-        let ox = min_x.floor() as i32;
-        let oy = min_y.floor() as i32;
-        let x1_i = max_x.ceil() as i32;
-        let y1_i = max_y.ceil() as i32;
-        let gw = (x1_i - ox).max(0) as usize;
-        let gh = (y1_i - oy).max(0) as usize;
-        if gw == 0 || gh == 0 {
-            return Some(Self::empty());
-        }
+        };
         if gw > 160 || gh > 160 || gw * gh > 16_384 {
             return None;
-        }
-        let ox_f = ox as f64;
-        let oy_f = oy as f64;
-        for e in &mut edges {
-            e.x0 -= ox_f;
-            e.y0 -= oy_f;
-            e.y1 -= oy_f;
         }
         let mut alpha = vec![0u8; gw * gh];
         let mut cov = vec![0.0f32; gw];
@@ -132,6 +72,77 @@ impl CachedGlyphMask {
             alpha,
         })
     }
+}
+
+/// Edges of `outline` under `ctm`, shifted so the pixel box `(ox, oy, w, h)` they span starts at 0;
+/// `None` when nothing is covered.
+fn glyph_edges(outline: &Path, ctm: [f64; 6]) -> Option<(Vec<Edge>, i32, i32, usize, usize)> {
+    if outline.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut edges = Vec::with_capacity(outline.total_points().min(4096));
+    for (sp_pts, _) in outline.iter_subpaths() {
+        let n = sp_pts.len();
+        if n < 2 {
+            continue;
+        }
+        let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
+        let mut prev = first;
+        for i in 0..n {
+            let next = if i + 1 < n {
+                mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
+            } else {
+                first
+            };
+            let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
+            prev = next;
+            if (y1 - y0).abs() < 1e-12 {
+                continue;
+            }
+            let dir = if y1 > y0 {
+                1
+            } else {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                -1
+            };
+            min_x = min_x.min(x0).min(x1);
+            max_x = max_x.max(x0).max(x1);
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+            edges.push(Edge {
+                x0,
+                y0,
+                y1,
+                dir,
+                inv_slope: (x1 - x0) / (y1 - y0),
+            });
+        }
+    }
+    if edges.is_empty() || !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let ox = min_x.floor() as i32;
+    let oy = min_y.floor() as i32;
+    let x1_i = max_x.ceil() as i32;
+    let y1_i = max_y.ceil() as i32;
+    let gw = (i64::from(x1_i) - i64::from(ox)).max(0) as usize;
+    let gh = (i64::from(y1_i) - i64::from(oy)).max(0) as usize;
+    if gw == 0 || gh == 0 {
+        return None;
+    }
+    let ox_f = ox as f64;
+    let oy_f = oy as f64;
+    for e in &mut edges {
+        e.x0 -= ox_f;
+        e.y0 -= oy_f;
+        e.y1 -= oy_f;
+    }
+    Some((edges, ox, oy, gw, gh))
 }
 
 /// RGBA8 straight-alpha pixmap used for rendering pages and isolated transparency groups.
@@ -1571,77 +1582,6 @@ impl Pixmap {
             group_alpha,
             group_shape,
         );
-    }
-
-    /// Fills a device-space glyph `path` the way a glyph of a knockout text object is painted
-    /// (ISO 32000 §9.3.8, `/TK true`): it is composited over the backdrop the text object started
-    /// with (kept in `tiles` wherever earlier glyphs painted), not over those earlier glyphs.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_path_text_knockout(
-        &mut self,
-        path: &Path,
-        color_rgb: [f32; 3],
-        alpha: f32,
-        clip: Option<&ClipMask>,
-        tiles: &BackdropTiles,
-    ) {
-        let Some(b) = path.bounds() else {
-            return;
-        };
-        let (w, h) = (self.width as usize, self.height as usize);
-        let mut x0 = (b[0].floor().max(0.0) as usize).min(w);
-        let mut y0 = (b[1].floor().max(0.0) as usize).min(h);
-        let mut x1 = (b[2].ceil().max(0.0) as usize).min(w);
-        let mut y1 = (b[3].ceil().max(0.0) as usize).min(h);
-        if let Some(c) = clip {
-            x0 = x0.max(c.bx0);
-            y0 = y0.max(c.by0);
-            x1 = x1.min(c.bx1);
-            y1 = y1.min(c.by1);
-        }
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let (bw, bh) = (x1 - x0, y1 - y0);
-        let Some(mut cov) = Pixmap::new_transparent(bw as u32, bh as u32) else {
-            return;
-        };
-        let local = path.transform([1.0, 0.0, 0.0, 1.0, -(x0 as f64), -(y0 as f64)]);
-        cov.fill_path_ex(&local, FillRule::NonZero, [0.0; 3], 1.0, BlendMode::Normal, None, false, None, None, None);
-        let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x0, y0, x1, y1));
-        let sa = alpha.clamp(0.0, 1.0);
-        for y in y0..y1 {
-            let row_off = y * w;
-            for x in x0..x1 {
-                let g = cov.data[((y - y0) * bw + (x - x0)) * 4 + 3];
-                if g == 0 {
-                    continue;
-                }
-                let ca = clip_ref.at(row_off, x, y);
-                if ca == 0 {
-                    continue;
-                }
-                let m = (g as f32 / 255.0) * (ca as f32 / 255.0);
-                let off = (row_off + x) * 4;
-                let cur = [self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]];
-                let bd = tiles.get(x, y).unwrap_or(cur);
-                let ba = bd[3] as f32 / 255.0;
-                let out_ba = sa + ba * (1.0 - sa);
-                let ca_cur = cur[3] as f32 / 255.0;
-                let out_a = ca_cur + m * (out_ba - ca_cur);
-                if out_a <= 1e-6 {
-                    self.data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    continue;
-                }
-                for k in 0..3 {
-                    let src_p = color_rgb[k] * sa + (bd[k] as f32 / 255.0) * ba * (1.0 - sa);
-                    let cur_p = (cur[k] as f32 / 255.0) * ca_cur;
-                    let v = (cur_p + m * (src_p - cur_p)) / out_a;
-                    self.data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                }
-                self.data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        }
     }
 
     /// Fast fixed-point integer Porter-Duff SrcOver blit for a cached 8-bit glyph coverage mask.
@@ -3966,21 +3906,349 @@ impl BackdropTiles {
         }
     }
 
-    /// Whether any saved tile lies under the device box `b`.
-    pub fn touches(&self, pix: &Pixmap, b: [f64; 4]) -> bool {
-        if self.tiles.is_empty() {
-            return false;
-        }
-        let Some((tx0, ty0, tx1, ty1)) = Self::tile_range(pix, b) else {
-            return false;
+    fn tile(&self, tx: usize, ty: usize) -> Option<&[u8]> {
+        self.tiles.get(&(tx as u32, ty as u32)).map(|t| &t[..])
+    }
+}
+
+pub type GlyphKey = (u64, u32, u8, [u32; 4], u8, u8);
+
+/// Glyph coverage kept as runs of covered pixels per row (no size cap, unlike `CachedGlyphMask`).
+pub struct RunMask {
+    ox: i32,
+    oy: i32,
+    h: u32,
+    w: u32,
+    /// `h + 1` offsets into `runs`.
+    rows: Vec<u32>,
+    /// `(x0, x1, offset into cov)`, `x` relative to `ox`.
+    runs: Vec<(u32, u32, u32)>,
+    cov: Vec<u8>,
+}
+
+impl RunMask {
+    /// Rasterizes `outline` like `CachedGlyphMask::rasterize`, keeping only the part inside
+    /// `window` = `[x0, y0, x1, y1)` (pixels relative to the glyph origin). Also returns whether
+    /// anything was cut away.
+    fn rasterize(outline: &Path, lin: [f64; 4], sub_x: u8, sub_y: u8, window: [i64; 4]) -> (Self, bool) {
+        let ctm = [lin[0], lin[1], lin[2], lin[3], (sub_x as f64 + 0.5) * 0.25, (sub_y as f64 + 0.5) * 0.25];
+        let mut m = RunMask { ox: 0, oy: 0, h: 0, w: 0, rows: vec![0], runs: Vec::new(), cov: Vec::new() };
+        let Some((edges, ox, oy, gw, gh)) = glyph_edges(outline, ctm) else {
+            return (m, false);
         };
-        (ty0..=ty1).any(|ty| (tx0..=tx1).any(|tx| self.tiles.contains_key(&(tx as u32, ty as u32))))
+        let (ox, oy) = (i64::from(ox), i64::from(oy));
+        let cx0 = ox.max(window[0]);
+        let cy0 = oy.max(window[1]);
+        let cx1 = (ox + gw as i64).min(window[2]);
+        let cy1 = (oy + gh as i64).min(window[3]);
+        let clipped = cx0 > ox || cy0 > oy || cx1 < ox + gw as i64 || cy1 < oy + gh as i64;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return (m, clipped);
+        }
+        let (cw, ch) = ((cx1 - cx0) as usize, (cy1 - cy0) as usize);
+        let (lx0, ly0) = ((cx0 - ox) as usize, (cy0 - oy) as usize);
+        m.ox = cx0 as i32;
+        m.oy = cy0 as i32;
+        m.w = cw as u32;
+        m.h = ch as u32;
+        m.rows.reserve(ch);
+        let mut cov = vec![0.0f32; cw];
+        let mut xings = Vec::with_capacity(32);
+        for r in 0..ch {
+            cov.fill(0.0);
+            rasterize_row_coverage_buf(&edges, ly0 + r, lx0, lx0 + cw, FillRule::NonZero, &mut cov, &mut xings);
+            let mut x = 0;
+            while x < cw {
+                let q = |c: f32| (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                if q(cov[x]) == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                let off = m.cov.len() as u32;
+                while x < cw && q(cov[x]) != 0 {
+                    m.cov.push(q(cov[x]));
+                    x += 1;
+                }
+                m.runs.push((start as u32, x as u32, off));
+            }
+            m.rows.push(m.runs.len() as u32);
+        }
+        (m, clipped)
     }
 
-    fn get(&self, x: usize, y: usize) -> Option<[u8; 4]> {
-        let t = self.tiles.get(&((x / Self::SIZE) as u32, (y / Self::SIZE) as u32))?;
-        let o = ((y % Self::SIZE) * Self::SIZE + x % Self::SIZE) * 4;
-        Some([t[o], t[o + 1], t[o + 2], t[o + 3]])
+    fn bytes(&self) -> usize {
+        self.cov.len() + self.runs.len() * 12 + self.rows.len() * 4 + 64
+    }
+}
+
+struct KoGlyph {
+    mask: Arc<RunMask>,
+    x: i32,
+    y: i32,
+    rgb: [f32; 3],
+    alpha: f32,
+}
+
+/// State of a knockout text object (ISO 32000 §9.3.8, `/TK true`): each glyph is composited over
+/// the backdrop the text object started with, not over the glyphs before it. Glyphs painted at
+/// once save that backdrop in `tiles`; translucent fills wait in a layer and are composited
+/// together, last glyph first, so each pixel only costs work until a glyph covers it entirely.
+#[derive(Default)]
+pub struct TextKnockout {
+    tiles: BackdropTiles,
+    layer: Vec<KoGlyph>,
+    layer_clip: Option<Arc<ClipMask>>,
+    masks: std::collections::HashMap<(GlyphKey, Option<(i32, i32)>), Arc<RunMask>>,
+    masks_bytes: usize,
+}
+
+impl TextKnockout {
+    const MASK_BUDGET: usize = 48 << 20;
+    const BAND_PIXELS: usize = 1 << 20;
+
+    pub fn tiles_mut(&mut self) -> &mut BackdropTiles {
+        &mut self.tiles
+    }
+
+    /// Queues the fill of a glyph whose origin falls in pixel `(fx, fy)` at subpixel phase
+    /// `(sub_x, sub_y)`, rasterized under the linear part `lin` of the text rendering matrix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_glyph(
+        &mut self,
+        pix: &mut Pixmap,
+        key: GlyphKey,
+        outline: impl FnOnce() -> Arc<Path>,
+        lin: [f64; 4],
+        origin: (f64, f64),
+        rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<Arc<ClipMask>>,
+    ) {
+        let (fx, fy) = (origin.0.floor(), origin.1.floor());
+        if !fx.is_finite() || !fy.is_finite() || fx.abs() > 1e9 || fy.abs() > 1e9 {
+            return;
+        }
+        let sub_x = ((origin.0 - fx) * 4.0).floor().clamp(0.0, 3.0) as u8;
+        let sub_y = ((origin.1 - fy) * 4.0).floor().clamp(0.0, 3.0) as u8;
+        let (fx, fy) = (fx as i64, fy as i64);
+        let at = (fx as i32, fy as i32);
+        let key: GlyphKey = (key.0, key.1, key.2, key.3, sub_x, sub_y);
+        let found = self.masks.get(&(key, None)).or_else(|| self.masks.get(&(key, Some(at)))).cloned();
+        let mask = match found {
+            Some(m) => m,
+            None => {
+                let window = [-fx, -fy, i64::from(pix.width) - fx, i64::from(pix.height) - fy];
+                let (m, clipped) = RunMask::rasterize(&outline(), lin, sub_x, sub_y, window);
+                let m = Arc::new(m);
+                let bytes = m.bytes();
+                if self.masks_bytes + bytes > Self::MASK_BUDGET {
+                    self.flush(pix);
+                    self.masks.clear();
+                    self.masks_bytes = 0;
+                }
+                self.masks_bytes += bytes;
+                self.masks.insert((key, clipped.then_some(at)), Arc::clone(&m));
+                m
+            }
+        };
+        if mask.runs.is_empty() {
+            return;
+        }
+        let same_clip = match (&self.layer_clip, &clip) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same_clip {
+            self.flush(pix);
+        }
+        if self.layer.is_empty() {
+            self.layer_clip = clip;
+        }
+        self.layer.push(KoGlyph { mask, x: at.0, y: at.1, rgb, alpha: alpha.clamp(0.0, 1.0) });
+    }
+
+    /// Composites the queued glyphs onto `pix`.
+    pub fn flush(&mut self, pix: &mut Pixmap) {
+        if self.layer.is_empty() {
+            return;
+        }
+        let glyphs = std::mem::take(&mut self.layer);
+        let clip = self.layer_clip.take();
+        composite_knockout_layer(pix, &glyphs, clip.as_deref(), &mut self.tiles);
+        self.layer = glyphs;
+        self.layer.clear();
+    }
+}
+
+/// Per pixel, with the glyphs taken last to first: `w` is the weight still left for what lies
+/// below (1 − coverage of the later glyphs), and the result is `cur·w + B·bf + acc`, `B` being
+/// the text object's backdrop and `acc` the premultiplied colour the glyphs bring.
+fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&ClipMask>, tiles: &mut BackdropTiles) {
+    let (pw, ph) = (i64::from(pix.width), i64::from(pix.height));
+    let (mut rx0, mut ry0, mut rx1, mut ry1) = (pw, ph, 0i64, 0i64);
+    for g in glyphs {
+        let m = &g.mask;
+        let gx = i64::from(g.x) + i64::from(m.ox);
+        let gy = i64::from(g.y) + i64::from(m.oy);
+        rx0 = rx0.min(gx);
+        ry0 = ry0.min(gy);
+        rx1 = rx1.max(gx + i64::from(m.w));
+        ry1 = ry1.max(gy + i64::from(m.h));
+    }
+    rx0 = rx0.max(0);
+    ry0 = ry0.max(0);
+    rx1 = rx1.min(pw);
+    ry1 = ry1.min(ph);
+    if let Some(c) = clip {
+        rx0 = rx0.max(c.bx0 as i64);
+        ry0 = ry0.max(c.by0 as i64);
+        rx1 = rx1.min(c.bx1 as i64);
+        ry1 = ry1.min(c.by1 as i64);
+    }
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+    let (rw, rh) = ((rx1 - rx0) as usize, (ry1 - ry0) as usize);
+    let band = (TextKnockout::BAND_PIXELS / rw).clamp(1, rh);
+    let width = pix.width as usize;
+    const INIT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut acc = vec![INIT; band * rw];
+    let mut live: Vec<Vec<(u32, u32)>> = vec![Vec::new(); band];
+    let mut fresh: Vec<(u32, u32)> = Vec::new();
+    let mut by0 = ry0;
+    while by0 < ry1 {
+        let by1 = (by0 + band as i64).min(ry1);
+        let rows = (by1 - by0) as usize;
+        acc[..rows * rw].fill(INIT);
+        for row in &mut live[..rows] {
+            row.clear();
+            row.push((rx0 as u32, rx1 as u32));
+        }
+        {
+            let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(rx0 as usize, by0 as usize, rx1 as usize, by1 as usize));
+            for g in glyphs.iter().rev() {
+                let m = &*g.mask;
+                let gx0 = i64::from(g.x) + i64::from(m.ox);
+                let gy0 = i64::from(g.y) + i64::from(m.oy);
+                let ys = by0.max(gy0);
+                let ye = by1.min(gy0 + i64::from(m.h));
+                let a = g.alpha;
+                let ca = [g.rgb[0] * a, g.rgb[1] * a, g.rgb[2] * a];
+                for y in ys..ye {
+                    let li = (y - by0) as usize;
+                    let row = &mut live[li];
+                    if row.is_empty() {
+                        continue;
+                    }
+                    let mr = (y - gy0) as usize;
+                    let runs = &m.runs[m.rows[mr] as usize..m.rows[mr + 1] as usize];
+                    let (Some(f), Some(l)) = (runs.first(), runs.last()) else {
+                        continue;
+                    };
+                    let ext0 = gx0 + i64::from(f.0);
+                    let ext1 = gx0 + i64::from(l.1);
+                    let first = row.partition_point(|&(_, b)| i64::from(b) <= ext0);
+                    let last = row.partition_point(|&(a, _)| i64::from(a) < ext1);
+                    if first >= last {
+                        continue;
+                    }
+                    fresh.clear();
+                    let row_off = y as usize * width;
+                    let base = li * rw;
+                    let mut ri = 0;
+                    for &(ia, ib) in &row[first..last] {
+                        let (ia, ib) = (i64::from(ia), i64::from(ib));
+                        let mut seg = ia;
+                        while ri < runs.len() && gx0 + i64::from(runs[ri].1) <= ia {
+                            ri += 1;
+                        }
+                        let mut rj = ri;
+                        while rj < runs.len() && gx0 + i64::from(runs[rj].0) < ib {
+                            let (r0, r1, off) = runs[rj];
+                            let run_x0 = gx0 + i64::from(r0);
+                            let run_x1 = gx0 + i64::from(r1);
+                            for x in ia.max(run_x0)..ib.min(run_x1) {
+                                let c = m.cov[off as usize + (x - run_x0) as usize];
+                                let cl = if clip_ref.is_none() { 255 } else { clip_ref.at(row_off, x as usize, y as usize) };
+                                if cl == 0 {
+                                    continue;
+                                }
+                                let p = &mut acc[base + (x - rx0) as usize];
+                                if c == 255 && cl == 255 {
+                                    let wt = p[0];
+                                    p[0] = 0.0;
+                                    p[1] += wt * (1.0 - a);
+                                    p[2] += wt * ca[0];
+                                    p[3] += wt * ca[1];
+                                    p[4] += wt * ca[2];
+                                    p[5] += wt * a;
+                                    if seg < x {
+                                        fresh.push((seg as u32, x as u32));
+                                    }
+                                    seg = x + 1;
+                                } else {
+                                    let mm = f32::from(c) * f32::from(cl) / 65025.0;
+                                    let wt = p[0] * mm;
+                                    p[0] -= wt;
+                                    p[1] += wt * (1.0 - a);
+                                    p[2] += wt * ca[0];
+                                    p[3] += wt * ca[1];
+                                    p[4] += wt * ca[2];
+                                    p[5] += wt * a;
+                                }
+                            }
+                            if run_x1 > ib {
+                                break;
+                            }
+                            rj += 1;
+                        }
+                        ri = rj;
+                        if seg < ib {
+                            fresh.push((seg as u32, ib as u32));
+                        }
+                    }
+                    row.splice(first..last, fresh.drain(..));
+                }
+            }
+        }
+        tiles.save(pix, [rx0 as f64, by0 as f64, rx1 as f64, by1 as f64]);
+        const T: usize = BackdropTiles::SIZE;
+        for y in by0 as usize..by1 as usize {
+            let base = (y - by0 as usize) * rw;
+            let mut x = rx0 as usize;
+            while x < rx1 as usize {
+                let chunk_end = ((x / T + 1) * T).min(rx1 as usize);
+                let tile = tiles.tile(x / T, y / T);
+                for x in x..chunk_end {
+                    let p = acc[base + x - rx0 as usize];
+                    if p[0] == 1.0 && p[1] == 0.0 && p[5] == 0.0 {
+                        continue;
+                    }
+                    let off = (y * width + x) * 4;
+                    let cur = [pix.data[off], pix.data[off + 1], pix.data[off + 2], pix.data[off + 3]];
+                    let bd = tile.map_or(cur, |t| {
+                        let o = ((y % T) * T + x % T) * 4;
+                        [t[o], t[o + 1], t[o + 2], t[o + 3]]
+                    });
+                    let cur_a = f32::from(cur[3]) / 255.0;
+                    let bd_a = f32::from(bd[3]) / 255.0;
+                    let out_a = cur_a * p[0] + bd_a * p[1] + p[5];
+                    if out_a <= 1e-6 {
+                        pix.data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
+                    for k in 0..3 {
+                        let v = (f32::from(cur[k]) / 255.0 * cur_a * p[0] + f32::from(bd[k]) / 255.0 * bd_a * p[1] + p[2 + k]) / out_a;
+                        pix.data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                    pix.data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                x = chunk_end;
+            }
+        }
+        by0 = by1;
     }
 }
 
@@ -6990,5 +7258,30 @@ fn accumulate_xings(
             }
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod text_knockout_tests {
+    use super::*;
+
+    #[test]
+    fn knockout_layer_composites_each_pixel_over_the_backdrop_with_the_last_glyph() {
+        let mut pix = Pixmap::new_white(20, 20).unwrap();
+        let mut square = Path::new();
+        square.rect(0.0, 0.0, 10.0, 10.0, &crate::limits::Limits::default()).unwrap();
+        let square = Arc::new(square);
+        let lin = [1.0, 0.0, 0.0, 1.0];
+        let mut ko = TextKnockout::default();
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        for (origin, rgb) in [((2.0, 2.0), red), ((2.0, 2.0), blue), ((6.0, 6.0), red)] {
+            ko.push_glyph(&mut pix, (1, 7, 1, [0; 4], 0, 0), || Arc::clone(&square), lin, origin, rgb, 0.5, None);
+        }
+        ko.flush(&mut pix);
+        let px = |x: usize, y: usize| pix.data[(y * 20 + x) * 4..][..4].to_vec();
+        assert_eq!(px(3, 3), [128, 128, 255, 255]);
+        assert_eq!(px(8, 8), [255, 128, 128, 255]);
+        assert_eq!(px(14, 14), [255, 128, 128, 255]);
+        assert_eq!(px(0, 0), [255, 255, 255, 255]);
     }
 }
