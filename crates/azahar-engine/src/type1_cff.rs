@@ -327,8 +327,8 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
         ..Default::default()
     };
 
-    let mut seac_fixups: Vec<(usize, SeacReq)> = Vec::new();
-    for (gid, cs) in charstrings.iter().enumerate() {
+    // Charstrings are independent, so large fonts run them in parallel.
+    let run = |(gid, cs): (usize, &&[u8])| -> Option<(Path, Option<f64>, Option<SeacReq>)> {
         let (lsubrs, scale) = if is_cid && !fd_infos.is_empty() {
             let fd_idx = gid_to_fd.get(gid).copied().unwrap_or(0);
             if let Some(info) = fd_infos.get(fd_idx) {
@@ -358,31 +358,41 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
             local_subrs: lsubrs,
             global_subrs: &gsubrs,
         };
-        if runner.exec_type2(cs, 0).is_none() {
+        runner.exec_type2(cs, 0)?;
+        Some((runner.path, runner.glyph_width, runner.seac))
+    };
+    let glyphs: Vec<_> = if charstrings.len() >= 64 {
+        use rayon::prelude::*;
+        charstrings.par_iter().enumerate().map(run).collect()
+    } else {
+        charstrings.iter().enumerate().map(run).collect()
+    };
+    let mut seac_fixups: Vec<(usize, SeacReq)> = Vec::new();
+    for (gid, glyph) in glyphs.into_iter().enumerate() {
+        let Some((path, glyph_width, seac)) = glyph else {
             font.glyphs_by_gid.push(Path::new());
             continue;
-        }
-        if let Some(req) = runner.seac {
+        };
+        if let Some(req) = seac {
             seac_fixups.push((gid, req));
         }
         if is_cid {
             let cid = gid_to_sid.get(gid).copied().unwrap_or(gid as u16);
-            font.glyphs_by_cid.insert(cid, runner.path.clone());
+            font.glyphs_by_cid.insert(cid, path.clone());
         } else if let Some(&sid) = gid_to_sid.get(gid) {
             let name = get_str(sid);
             if !name.is_empty() {
-                let wx = runner
-                    .glyph_width
+                let wx = glyph_width
                     .map(|d| nominal_wx + d)
                     .unwrap_or(default_wx);
                 if wx > 0.0 || default_wx > 0.0 || nominal_wx > 0.0 {
                     font.glyph_widths_by_name
-                        .insert(name.clone(), wx * scale * 1000.0);
+                        .insert(name.clone(), wx * matrix_scale * 1000.0);
                 }
-                font.glyphs_by_name.insert(name, runner.path.clone());
+                font.glyphs_by_name.insert(name, path.clone());
             }
         }
-        font.glyphs_by_gid.push(runner.path);
+        font.glyphs_by_gid.push(path);
     }
 
     // Parse built-in encoding for non-CID CFF fonts.

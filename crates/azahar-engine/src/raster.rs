@@ -76,6 +76,76 @@ impl CachedGlyphMask {
     }
 }
 
+fn fill_uses_fine(n_edges: usize, rows: usize) -> bool {
+    n_edges >= 2048 && rows >= 8
+}
+
+fn fill_is_big(rows: usize, cols: usize) -> bool {
+    rows >= 48 && rows.saturating_mul(cols) >= 32_768
+}
+
+/// Coverage of a small path fill computed by [`Pixmap::prepare_small_fill`], possibly on another
+/// thread, to be composited later in painting order.
+pub enum PreparedFill {
+    /// Nothing to paint.
+    Skip,
+    /// Not a small fill: paint it with [`Pixmap::fill_path_transformed`].
+    Direct,
+    Coverage { x_min: usize, y_min: usize, cols: usize, cov: Vec<f32> },
+}
+
+/// Device-space edges of `user_path` under `ctm` that reach the rows `clip_y0..clip_y1`, with their
+/// bounding box `[min_x, min_y, max_x, max_y]`.
+fn transformed_edges(user_path: &Path, ctm: [f64; 6], clip_y0: f64, clip_y1: f64) -> (Vec<Edge>, [f64; 4]) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut edges = Vec::with_capacity(user_path.total_points().min(8_000_000));
+    for (sp_pts, _) in user_path.iter_subpaths() {
+        let n = sp_pts.len();
+        if n < 2 {
+            continue;
+        }
+        let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
+        let mut prev = first;
+        for i in 0..n {
+            let next = if i + 1 < n {
+                mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
+            } else {
+                first
+            };
+            let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
+            prev = next;
+            if (y1 - y0).abs() < 1e-12 {
+                continue;
+            }
+            let dir = if y1 > y0 {
+                1
+            } else {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                -1
+            };
+            if y1 <= clip_y0 || y0 >= clip_y1 {
+                continue;
+            }
+            min_x = min_x.min(x0).min(x1);
+            max_x = max_x.max(x0).max(x1);
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+            edges.push(Edge {
+                x0,
+                y0,
+                y1,
+                dir,
+                inv_slope: (x1 - x0) / (y1 - y0),
+            });
+        }
+    }
+    (edges, [min_x, min_y, max_x, max_y])
+}
+
 /// Edges of `outline` under `ctm`, shifted so the pixel box `(ox, oy, w, h)` they span starts at 0;
 /// `None` when nothing is covered.
 fn glyph_edges(outline: &Path, ctm: [f64; 6]) -> Option<(Vec<Edge>, i32, i32, usize, usize)> {
@@ -1741,6 +1811,92 @@ impl Pixmap {
         }
     }
 
+    /// Computes the coverage of a nonzero/even-odd fill of `user_path` under `ctm` exactly as
+    /// [`Self::fill_path_transformed`] does for a small shape with Normal blending and no
+    /// knockout or group tracking, so [`Self::composite_prepared`] paints the same pixels.
+    pub fn prepare_small_fill(
+        &self,
+        user_path: &Path,
+        ctm: [f64; 6],
+        rule: FillRule,
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) -> PreparedFill {
+        if user_path.is_empty() || alpha <= 0.0 {
+            return PreparedFill::Skip;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (mut x_min, mut y_min, mut x_max, mut y_max) =
+            clip.map_or((0, 0, w, h), |c| (c.bx0, c.by0, c.bx1, c.by1));
+        if x_min >= x_max || y_min >= y_max {
+            return PreparedFill::Skip;
+        }
+        if path_as_axis_rect_mat(user_path, ctm).is_some() {
+            return PreparedFill::Direct;
+        }
+        let (edges, [min_x, min_y, max_x, max_y]) =
+            transformed_edges(user_path, ctm, y_min as f64, y_max as f64);
+        if edges.is_empty() {
+            return PreparedFill::Skip;
+        }
+        x_min = x_min.max((min_x.floor() as isize).clamp(0, w as isize) as usize);
+        x_max = x_max.min((max_x.ceil() as isize).clamp(0, w as isize) as usize);
+        y_min = y_min.max((min_y.floor() as isize).clamp(0, h as isize) as usize);
+        y_max = y_max.min((max_y.ceil() as isize).clamp(0, h as isize) as usize);
+        if x_min >= x_max || y_min >= y_max {
+            return PreparedFill::Skip;
+        }
+        let (rows, cols) = (y_max - y_min, x_max - x_min);
+        if fill_uses_fine(edges.len(), rows) || fill_is_big(rows, cols) {
+            return PreparedFill::Direct;
+        }
+        let order = ActiveEdges::sorted_order(&edges);
+        let mut active = ActiveEdges::new(&edges, &order, y_min);
+        let mut xings = Vec::with_capacity(32);
+        let mut cov = vec![0.0f32; rows * cols];
+        for (dy, row) in cov.chunks_exact_mut(cols).enumerate() {
+            let y = y_min + dy;
+            rasterize_row_coverage_indexed(&edges, active.advance(y), y, x_min, x_max, rule, row, &mut xings);
+        }
+        PreparedFill::Coverage { x_min, y_min, cols, cov }
+    }
+
+    /// Paints coverage from [`Self::prepare_small_fill`] with Normal blending.
+    pub fn composite_prepared(
+        &mut self,
+        fill: &PreparedFill,
+        color_rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) {
+        let PreparedFill::Coverage { x_min, y_min, cols, cov } = fill else {
+            return;
+        };
+        let (x_min, y_min, cols) = (*x_min, *y_min, *cols);
+        let rows = cov.len() / cols;
+        let w = self.width as usize;
+        let clip_slice = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_min + cols, y_min + rows));
+        for (dy, row_cov) in cov.chunks_exact(cols).enumerate() {
+            let y = y_min + dy;
+            composite_row_cov(
+                y,
+                w,
+                x_min,
+                row_cov,
+                &mut self.data[y * w * 4..(y + 1) * w * 4],
+                clip_slice,
+                color_rgb,
+                alpha,
+                BlendMode::Normal,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
     /// Zero-`dev_path`-alloc transformed fill: builds clipped device-space edges directly
     /// from `user_path` + `ctm` and rasterizes via the strip-bucketed parallel rasterizer.
     #[allow(clippy::too_many_arguments)]
@@ -1778,54 +1934,8 @@ impl Pixmap {
                 return;
             }
         }
-        let clip_y0 = y_min as f64;
-        let clip_y1 = y_max as f64;
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut edges = Vec::with_capacity(user_path.total_points().min(8_000_000));
-        for (sp_pts, _) in user_path.iter_subpaths() {
-            let n = sp_pts.len();
-            if n < 2 {
-                continue;
-            }
-            let first = mat_transform_point(ctm, sp_pts[0].0, sp_pts[0].1);
-            let mut prev = first;
-            for i in 0..n {
-                let next = if i + 1 < n {
-                    mat_transform_point(ctm, sp_pts[i + 1].0, sp_pts[i + 1].1)
-                } else {
-                    first
-                };
-                let (mut x0, mut y0, mut x1, mut y1) = (prev.0, prev.1, next.0, next.1);
-                prev = next;
-                if (y1 - y0).abs() < 1e-12 {
-                    continue;
-                }
-                let dir = if y1 > y0 {
-                    1
-                } else {
-                    std::mem::swap(&mut x0, &mut x1);
-                    std::mem::swap(&mut y0, &mut y1);
-                    -1
-                };
-                if y1 <= clip_y0 || y0 >= clip_y1 {
-                    continue;
-                }
-                min_x = min_x.min(x0).min(x1);
-                max_x = max_x.max(x0).max(x1);
-                min_y = min_y.min(y0);
-                max_y = max_y.max(y1);
-                edges.push(Edge {
-                    x0,
-                    y0,
-                    y1,
-                    dir,
-                    inv_slope: (x1 - x0) / (y1 - y0),
-                });
-            }
-        }
+        let (edges, [min_x, min_y, max_x, max_y]) =
+            transformed_edges(user_path, ctm, y_min as f64, y_max as f64);
         if edges.is_empty() {
             return;
         }
@@ -1994,7 +2104,7 @@ impl Pixmap {
 
         // Massive paths (e.g. millions of sub-pixel slivers): bucket edges into strips once and count the exact
         // winding at many samples per pixel, so overlapping or repeated subpaths still follow the fill rule.
-        if !track_group && edges.len() >= 2048 && row_count >= 8 {
+        if !track_group && fill_uses_fine(edges.len(), row_count) {
             self.fill_edges_fine(
                 edges, x_min, x_max, y_min, y_max, rule, color_rgb, alpha, blend_mode, clip_slice, knockout,
                 backdrop,
@@ -2010,7 +2120,7 @@ impl Pixmap {
         let slice = &mut self.data[start_byte..end_byte];
         // With the active-edge list a row costs about its width plus the edges crossing it, so
         // small shapes (glyphs, stroked glyph outlines) finish faster than a thread-pool round trip.
-        let big_enough = row_count >= 48 && row_count.saturating_mul(x_max - x_min) >= 32_768;
+        let big_enough = fill_is_big(row_count, x_max - x_min);
         let parallel = !track_group && big_enough;
         let parallel_ga = group_alpha.is_some() && group_shape.is_none() && big_enough;
         if parallel {

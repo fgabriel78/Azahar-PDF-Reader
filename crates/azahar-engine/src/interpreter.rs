@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap, TextKnockout};
+use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap, PreparedFill, TextKnockout};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type4_mesh_parametric, Shading};
 use crate::text::{PageText, TextCollector};
 
@@ -103,6 +103,21 @@ type PendingJpeg = std::sync::mpsc::Receiver<Option<crate::filter::DecodedJpeg>>
 
 type GlyphMaskKey = (u64, u32, u8, [u32; 4], u8, u8);
 type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
+
+/// A deferred glyph paint of [`Interpreter::draw_text_bytes`]: a coverage mask blitted at a
+/// pixel origin, or a nonzero path fill under a matrix; both with colour and alpha.
+enum TextOp {
+    Blit(CachedGlyphMask, i32, i32, [f32; 3], f32),
+    Fill(Arc<Path>, [f64; 6], [f32; 3], f32),
+    /// A glyph outline under its text rendering matrix whose mask is not cached yet.
+    NewMask(GlyphMaskKey, Arc<Path>, [f64; 6], [f32; 3], f32),
+}
+
+enum PreparedTextOp {
+    None,
+    Fill(PreparedFill),
+    Mask(Option<CachedGlyphMask>),
+}
 
 #[derive(Default)]
 pub(crate) struct RenderCache {
@@ -6803,6 +6818,9 @@ form_pixels: self.form_pixels,
             None
         };
 
+        // Glyph paints of the cached stroke path, kept in painting order so the coverage of a
+        // run of small fills can be computed in parallel before compositing.
+        let mut text_ops: Vec<TextOp> = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
             self.text_steps += 1;
@@ -6858,7 +6876,39 @@ form_pixels: self.form_pixels,
                         sub_x,
                         sub_y,
                     );
-                    if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
+                    if !text_ko {
+                        if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
+                            if text_ops.is_empty() {
+                                self.pixmap.blit_glyph_mask(
+                                    mask,
+                                    fx as i32,
+                                    fy as i32,
+                                    cached_fill_rgb,
+                                    self.gstate.fill_alpha,
+                                    eff_clip.as_deref(),
+                                );
+                            } else {
+                                text_ops.push(TextOp::Blit(
+                                    mask.clone(),
+                                    fx as i32,
+                                    fy as i32,
+                                    cached_fill_rgb,
+                                    self.gstate.fill_alpha,
+                                ));
+                            }
+                        } else {
+                            text_ops.push(TextOp::NewMask(
+                                gkey,
+                                font.glyph_outline_with_len(code, adv_bytes, ch, self.limits),
+                                trm,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                            ));
+                            if text_ops.len() >= 256 {
+                                self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
+                            }
+                        }
+                    } else if let Some(mask) = self.form_cache.glyph_masks.get(&gkey) {
                         if text_ko {
                             save_mask_backdrop(self.text_backdrop.as_deref_mut(), self.pixmap, mask, fx, fy);
                         }
@@ -6936,56 +6986,23 @@ form_pixels: self.form_pixels,
                         let fkey: GlyphMaskKey =
                             (font.font_id, code, adv_bytes as u8, lin_bits, sub_x, sub_y);
                         if let Some(mask) = self.form_cache.glyph_masks.get(&fkey) {
-                            self.pixmap.blit_glyph_mask(
-                                mask,
+                            text_ops.push(TextOp::Blit(
+                                mask.clone(),
                                 fx as i32,
                                 fy as i32,
                                 cached_fill_rgb,
                                 self.gstate.fill_alpha,
-                                eff_clip.as_deref(),
-                            );
+                            ));
                         } else {
                             let outline =
                                 font.glyph_outline_with_len(code, adv_bytes, ch, self.limits);
-                            if let Some(mask) = CachedGlyphMask::rasterize(
-                                &outline,
-                                [trm[0], trm[1], trm[2], trm[3]],
-                                sub_x,
-                                sub_y,
-                            ) {
-                                self.pixmap.blit_glyph_mask(
-                                    &mask,
-                                    fx as i32,
-                                    fy as i32,
-                                    cached_fill_rgb,
-                                    self.gstate.fill_alpha,
-                                    eff_clip.as_deref(),
-                                );
-                                let entry_bytes = mask.alpha.len() + 64;
-                                if self.form_cache.glyph_masks.len() >= 8192
-                                    || self.form_cache.glyph_masks_bytes + entry_bytes
-                                        > 12 * 1024 * 1024
-                                {
-                                    self.form_cache.glyph_masks.clear();
-                                    self.form_cache.glyph_masks_bytes = 0;
-                                }
-                                self.form_cache.glyph_masks_bytes += entry_bytes;
-                                self.form_cache.glyph_masks.insert(fkey, mask);
-                            } else if !outline.is_empty() {
-                                self.pixmap.fill_path_transformed(
-                                    &outline,
-                                    trm,
-                                    FillRule::NonZero,
-                                    cached_fill_rgb,
-                                    self.gstate.fill_alpha,
-                                    self.gstate.blend_mode,
-                                    eff_clip.as_deref(),
-                                    self.knockout,
-                                    self.group_backdrop.as_deref(),
-                                    self.group_alpha.as_deref_mut(),
-                                    self.group_shape.as_deref_mut(),
-                                );
-                            }
+                            text_ops.push(TextOp::NewMask(
+                                fkey,
+                                Arc::clone(&outline),
+                                trm,
+                                cached_fill_rgb,
+                                self.gstate.fill_alpha,
+                            ));
                             outline_opt = Some(outline);
                         }
                     }
@@ -7034,23 +7051,20 @@ form_pixels: self.form_pixels,
                         if let Some((st_arc, da)) = stroked_opt {
                             if !st_arc.is_empty() {
                                 let shift = [1.0, 0.0, 0.0, 1.0, trm[4], trm[5]];
-                                self.pixmap.fill_path_transformed(
-                                    &st_arc,
+                                text_ops.push(TextOp::Fill(
+                                    st_arc,
                                     shift,
-                                    FillRule::NonZero,
                                     cached_stroke_rgb,
                                     self.gstate.stroke_alpha * da,
-                                    self.gstate.blend_mode,
-                                    eff_clip.as_deref(),
-                                    self.knockout,
-                                    self.group_backdrop.as_deref(),
-                                    self.group_alpha.as_deref_mut(),
-                                    self.group_shape.as_deref_mut(),
-                                );
+                                ));
                             }
                         }
                     }
+                    if text_ops.len() >= 256 {
+                        self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
+                    }
                 } else {
+                    self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
                     let giant_skip = if glyph_px_est > 256.0 {
                         let px_est = ((self.pixmap.width as u64) * (self.pixmap.height as u64))
                             .min((glyph_px_est * glyph_px_est) as u64);
@@ -7192,7 +7206,84 @@ form_pixels: self.form_pixels,
             };
             self.text_matrix = mat_mul(advance, self.text_matrix);
         }
+        self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
         Ok(())
+    }
+
+    /// Paints `ops` in order; glyph masks and the coverage of small path fills are computed in
+    /// parallel first.
+    fn flush_text_ops(&mut self, ops: &mut Vec<TextOp>, clip: Option<&ClipMask>) {
+        use rayon::prelude::*;
+        if ops.is_empty() {
+            return;
+        }
+        let pixmap: &Pixmap = self.pixmap;
+        let work = ops.iter().filter(|op| !matches!(op, TextOp::Blit(..))).count();
+        let prepare = |op: &TextOp| match op {
+            TextOp::Fill(path, ctm, _, alpha) => PreparedTextOp::Fill(
+                pixmap.prepare_small_fill(path, *ctm, FillRule::NonZero, *alpha, clip),
+            ),
+            TextOp::NewMask(key, outline, trm, _, _) => PreparedTextOp::Mask(
+                CachedGlyphMask::rasterize(outline, [trm[0], trm[1], trm[2], trm[3]], key.4, key.5),
+            ),
+            TextOp::Blit(..) => PreparedTextOp::None,
+        };
+        let prepared: Vec<PreparedTextOp> = if work >= 2 {
+            ops.par_iter().map(prepare).collect()
+        } else {
+            ops.iter().map(prepare).collect()
+        };
+        for (op, prep) in ops.drain(..).zip(prepared) {
+            let (path, ctm, rgb, alpha) = match (op, prep) {
+                (TextOp::Blit(mask, fx, fy, rgb, alpha), _) => {
+                    self.pixmap.blit_glyph_mask(&mask, fx, fy, rgb, alpha, clip);
+                    continue;
+                }
+                (TextOp::Fill(_, _, rgb, alpha), PreparedTextOp::Fill(prep))
+                    if !matches!(prep, PreparedFill::Direct) =>
+                {
+                    self.pixmap.composite_prepared(&prep, rgb, alpha, clip);
+                    continue;
+                }
+                (TextOp::Fill(path, ctm, rgb, alpha), _) => (path, ctm, rgb, alpha),
+                (TextOp::NewMask(key, _, trm, rgb, alpha), PreparedTextOp::Mask(Some(mask))) => {
+                    self.pixmap.blit_glyph_mask(
+                        &mask,
+                        trm[4].floor() as i32,
+                        trm[5].floor() as i32,
+                        rgb,
+                        alpha,
+                        clip,
+                    );
+                    let entry_bytes = mask.alpha.len() + 64;
+                    if self.form_cache.glyph_masks.len() >= 8192
+                        || self.form_cache.glyph_masks_bytes + entry_bytes > 12 * 1024 * 1024
+                    {
+                        self.form_cache.glyph_masks.clear();
+                        self.form_cache.glyph_masks_bytes = 0;
+                    }
+                    self.form_cache.glyph_masks_bytes += entry_bytes;
+                    self.form_cache.glyph_masks.insert(key, mask);
+                    continue;
+                }
+                (TextOp::NewMask(_, outline, trm, rgb, alpha), _) => (outline, trm, rgb, alpha),
+            };
+            if !path.is_empty() {
+                self.pixmap.fill_path_transformed(
+                    &path,
+                    ctm,
+                    FillRule::NonZero,
+                    rgb,
+                    alpha,
+                    self.gstate.blend_mode,
+                    clip,
+                    self.knockout,
+                    self.group_backdrop.as_deref(),
+                    self.group_alpha.as_deref_mut(),
+                    self.group_shape.as_deref_mut(),
+                );
+            }
+        }
     }
 
     fn type3_font(&mut self, fdict: &Dict, obj: Option<ObjRef>) -> Option<Arc<Type3Font>> {
