@@ -23,7 +23,7 @@ use crate::text::{PageText, TextCollector};
 
 const MAX_FORM_CALLS: usize = 250_000;
 const MAX_FORM_DEPTH: usize = 512;
-const MAX_FORM_PIXELS: u64 = 50_000_000;
+const MAX_FORM_PIXELS: u64 = 2_000_000_000;
 /// Isolated groups that only place other groups (and everything nested in them) are cached at
 /// this many texture pixels per device pixel (per axis), and at least `FORM_GROUP_MIN_TEX`
 /// pixels on their long side, so nested group levels keep sub-pixel detail instead of
@@ -35,7 +35,7 @@ const FORM_GROUP_MAX_DIM: f64 = 2048.0;
 const MAX_FORM_PIX_ENTRIES: usize = 512;
 const MAX_FORM_PIX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
-const MAX_SMASK_CALLS: usize = 512;
+const MAX_SMASK_CALLS: usize = 4096;
 const MAX_GLYPH_DRAWS: usize = 100_000;
 
 struct CachedForm {
@@ -118,33 +118,36 @@ impl Default for SessionRenderCache {
     }
 }
 
-/// Multiplies the first/last rows and columns of `pix` by their coverage factors.
+/// Limits each texel of `pix` to the coverage of its column times that of its row. A texel whose
+/// content already has partial coverage there (content that ends at the clip edge, or is smaller
+/// than a texel) keeps it, instead of having its coverage counted twice.
 fn fade_pixmap_border(pix: &mut Pixmap, col: impl Fn(u32) -> f64, row: impl Fn(u32) -> f64) {
     let (w, h) = (pix.width, pix.height);
     if w == 0 || h == 0 {
         return;
     }
-    let mut scale = |x: u32, y: u32, f: f64| {
-        if f < 1.0 {
-            let i = (y as usize * w as usize + x as usize) * 4;
+    let cols: Vec<f64> = (0..w).map(col).collect();
+    let partial_cols: Vec<u32> = (0..w).filter(|&x| cols[x as usize] < 1.0).collect();
+    let mut limit = |x: u32, y: u32, f: f64| {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        let a = pix.data[i + 3] as f64;
+        let max_a = (f.clamp(0.0, 1.0) * 255.0).round();
+        if a > max_a {
+            let k = max_a / a;
             for c in &mut pix.data[i..i + 4] {
-                *c = (*c as f64 * f).round() as u8;
+                *c = (*c as f64 * k).round() as u8;
             }
         }
     };
-    let (c0, c1) = (col(0), col(w - 1));
-    let (r0, r1) = (row(0), row(h - 1));
     for y in 0..h {
-        let ry = if y == 0 { r0 } else if y == h - 1 { r1 } else { 1.0 };
+        let ry = row(y);
         if ry < 1.0 {
             for x in 0..w {
-                let cx = if x == 0 { c0 } else if x == w - 1 { c1 } else { 1.0 };
-                scale(x, y, ry * cx);
+                limit(x, y, ry * cols[x as usize]);
             }
         } else {
-            scale(0, y, c0);
-            if w > 1 {
-                scale(w - 1, y, c1);
+            for &x in &partial_cols {
+                limit(x, y, cols[x as usize]);
             }
         }
     }
@@ -1039,8 +1042,20 @@ impl<'a> Interpreter<'a> {
         streams: &[(PdfStream, Option<ObjRef>)],
         resources: &Dict,
     ) -> Result<()> {
+        self.execute_page_contents_inner(streams, resources, false)
+    }
+
+    /// `force_stream`: the contents decode to more than `max_stream_decode_bytes` (e.g. hundreds
+    /// of MiB of comments from a tiny compressed stream), so they are streamed through the lexer
+    /// in O(1) RAM instead, up to 2 GiB decoded.
+    fn execute_page_contents_inner(
+        &mut self,
+        streams: &[(PdfStream, Option<ObjRef>)],
+        resources: &Dict,
+        force_stream: bool,
+    ) -> Result<()> {
         let total_raw: usize = streams.iter().map(|(s, _)| s.data_len).sum();
-        let can_stream_direct = total_raw >= 16 * 1024 * 1024
+        let can_stream_direct = (force_stream || total_raw >= 16 * 1024 * 1024)
             && streams.iter().all(|(s, _)| self.is_streamable_content(s));
 
         if can_stream_direct {
@@ -1049,9 +1064,11 @@ impl<'a> Interpreter<'a> {
             let mut total_decoded = 0usize;
             let mut target_fill = 4 * 1024 * 1024usize;
             // Bomb protection: genuinely large compressed PDFs (>= 16 MiB) allow up to 20× expansion capped at 2 GiB.
-            let decode_cap = total_raw
-                .saturating_mul(20)
-                .min(2 * 1024 * 1024 * 1024);
+            let decode_cap = if force_stream {
+                2 * 1024 * 1024 * 1024
+            } else {
+                total_raw.saturating_mul(20).min(2 * 1024 * 1024 * 1024)
+            };
 
             for (idx, (stm, obj_ref)) in streams.iter().enumerate() {
                 let rd = self.doc.resolve_stream_filter_dict(&stm.dict);
@@ -1359,6 +1376,9 @@ impl<'a> Interpreter<'a> {
                     if combined.len().saturating_add(decoded.len())
                         > self.limits.max_stream_decode_bytes
                     {
+                        if !force_stream && streams.iter().all(|(s, _)| self.is_streamable_content(s)) {
+                            return self.execute_page_contents_inner(streams, resources, true);
+                        }
                         return Err(PdfError::LimitExceeded("combined page contents"));
                     }
                     if streams.len() == 1 {
@@ -1368,6 +1388,11 @@ impl<'a> Interpreter<'a> {
                     combined.push(b'\n');
                 }
                 Err(PdfError::FilterError(_)) => {}
+                Err(PdfError::LimitExceeded(_))
+                    if !force_stream && streams.iter().all(|(s, _)| self.is_streamable_content(s)) =>
+                {
+                    return self.execute_page_contents_inner(streams, resources, true);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -2757,7 +2782,7 @@ impl<'a> Interpreter<'a> {
                 self.form_cache.wide_stroke_draws = self.form_cache.wide_stroke_draws.saturating_add(1);
                 self.form_cache.wide_stroke_pixels = self.form_cache.wide_stroke_pixels.saturating_add(path_dev_area);
                 if self.form_cache.wide_stroke_draws >= 500
-                    && self.form_cache.wide_stroke_pixels >= 400_000_000
+                    && self.form_cache.wide_stroke_pixels >= 4_000_000_000
                 {
                     self.current_path.clear();
                     return Ok(());
@@ -6824,9 +6849,10 @@ form_pixels: self.form_pixels,
         let Some(dict) = resolved.as_dict() else {
             return;
         };
-        let Some(sh) = self.parse_shading(dict, sh_ref, resources) else {
+        let Some(mut sh) = self.parse_shading(dict, sh_ref, resources) else {
             return;
         };
+        sh.clear_background();
         let eff_clip = self.effective_clip();
         if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
             if let Some(mut tmp) = Pixmap::new_transparent(self.pixmap.width, self.pixmap.height) {
@@ -6950,7 +6976,7 @@ form_pixels: self.form_pixels,
                 && (func.is_some()
                     || matches!(
                         cs,
-                        ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. }
+                        ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. } | ColorSpace::Lab { .. }
                     ))
             {
                 let n_comp = if func.is_some() { 1 } else { cs.n_components() };
@@ -7597,11 +7623,15 @@ form_pixels: self.form_pixels,
                                 let ty0 = sub_px[1];
                                 let tx1 = tx0 + ctm[0] * (orig_bbox[2] - orig_bbox[0]);
                                 let ty1 = ty0 - ctm[3] * (orig_bbox[3] - orig_bbox[1]);
-                                let cov = |i: u32, a: f64, b: f64| -> f64 {
-                                    ((i as f64 + 1.0).min(b) - (i as f64).max(a)).clamp(0.0, 1.0)
+                                // Texels per device pixel: tiny groups get at least 2 texels.
+                                let kx = tw as f64 / (ctm[0] * bw).max(1e-9);
+                                let ky = th as f64 / (-ctm[3] * bh).max(1e-9);
+                                let cov = |i: u32, k: f64, a: f64, b: f64| -> f64 {
+                                    let (lo, hi) = (i as f64 / k, (i as f64 + 1.0) / k);
+                                    ((hi.min(b) - lo.max(a)) * k).clamp(0.0, 1.0)
                                 };
-                                fade_pixmap_border(&mut form_pix, |x| cov(x, tx0, tx1), |y| {
-                                    cov(y, ty0, ty1)
+                                fade_pixmap_border(&mut form_pix, |x| cov(x, kx, tx0, tx1), |y| {
+                                    cov(y, ky, ty0, ty1)
                                 });
                             }
                             let mut nx0 = tw;
@@ -8147,7 +8177,22 @@ form_pixels: self.form_pixels,
             }
         }
 
-        if !oversized_streaming {
+        // Large 1-bit image masks drawn well below their resolution are area-averaged straight
+        // from their packed bits to about twice their device size, so they never need a full
+        // 4-bytes-per-sample buffer (a 576-megapixel mask is 72 MB packed).
+        let big_mask_size = (is_mask
+            && bpc == 1
+            && px_count > 16_777_216
+            && !filters.iter().any(|f| matches!(*f, "JBIG2Decode" | "DCTDecode" | "DCT" | "JPXDecode")))
+        .then(|| image_target_size(w, h, ctm, 2.0))
+        .flatten()
+        .map(|(tw, th)| {
+            let cap = (2 * canvas_w.max(canvas_h)).clamp(1, 8192);
+            (tw.min(cap).max(1), th.min(cap).max(1))
+        })
+        .filter(|&(tw, th)| (tw as u64) * (th as u64) * 4 <= px_count);
+
+        if !oversized_streaming && big_mask_size.is_none() {
             if px_count > self.limits.max_image_pixels {
                 return Err(PdfError::LimitExceeded("image XObject pixel count"));
             }
@@ -8222,7 +8267,28 @@ form_pixels: self.form_pixels,
         let is_jbig2 = filters.iter().any(|&f| f == "JBIG2Decode");
 
         let (mut w, mut h) = (w, h);
-        let rgba = if let Some((tw, th)) = streaming_size {
+        let rgba = if let Some((tw, th)) = big_mask_size {
+            let Ok(packed) = self.doc.decode_stream(stm, obj_ref) else {
+                return Ok(());
+            };
+            let invert = decode_arr.as_deref().is_some_and(|d| d.len() >= 2 && d[0] > d[1]);
+            let fill_rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+            let cov = downsample_mask_bits(&packed, w, h, invert, tw, th);
+            w = tw;
+            h = th;
+            let fr = (fill_rgb[0] * 255.0 + 0.5) as u8;
+            let fg = (fill_rgb[1] * 255.0 + 0.5) as u8;
+            let fb = (fill_rgb[2] * 255.0 + 0.5) as u8;
+            let mut out = Vec::with_capacity(cov.len() * 4);
+            for a in cov {
+                if a == 0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    out.extend_from_slice(&[fr, fg, fb, a]);
+                }
+            }
+            out
+        } else if let Some((tw, th)) = streaming_size {
             let bounded = bounded_streaming.is_some();
             let cs = bounded_streaming.map(|(_, cs)| cs).unwrap_or_else(|| {
                 stm.dict.get("ColorSpace")
@@ -9393,6 +9459,65 @@ fn jpeg_to_rgba(
 fn reduced_image_size(w: u32, h: u32, ctm: [f64; 6], margin: f64) -> Option<(u32, u32)> {
     let (tw, th) = image_target_size(w, h, ctm, margin)?;
     ((tw as u64) * (th as u64) * 2 <= (w as u64) * (h as u64)).then_some((tw, th))
+}
+
+/// Area-averaged coverage (0-255) of a packed 1-bit image mask at `tw`x`th`: a sample paints when
+/// it is 0 (1 with an inverted /Decode); missing data paints nothing.
+fn downsample_mask_bits(packed: &[u8], w: u32, h: u32, invert: bool, tw: u32, th: u32) -> Vec<u8> {
+    use rayon::prelude::*;
+    let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
+    let row_bytes = w.div_ceil(8);
+    let tx_of: Vec<u32> = (0..w).map(|x| (x * tw / w) as u32).collect();
+    let mut cnt_x = vec![0u32; tw];
+    for &t in &tx_of {
+        cnt_x[t as usize] += 1;
+    }
+    // Per packed byte: the target column when all its valid bits fall in one, and those bits.
+    let byte_info: Vec<(u32, u8, bool)> = (0..row_bytes)
+        .map(|b| {
+            let x0 = b * 8;
+            let x1 = (x0 + 8).min(w);
+            let valid = (0xFFu16 << (8 - (x1 - x0))) as u8;
+            (tx_of[x0], valid, tx_of[x0] == tx_of[x1 - 1])
+        })
+        .collect();
+    let mut out = vec![0u8; tw * th];
+    out.par_chunks_mut(tw).enumerate().for_each(|(ty, row_out)| {
+        let y0 = (ty * h).div_ceil(th);
+        let y1 = ((ty + 1) * h).div_ceil(th).min(h);
+        if y1 <= y0 {
+            return;
+        }
+        let mut acc = vec![0u32; tw];
+        for y in y0..y1 {
+            let base = y * row_bytes;
+            let row = packed.get(base..(base + row_bytes).min(packed.len())).unwrap_or(&[]);
+            for (b, &(tx, valid, single)) in byte_info.iter().enumerate() {
+                let Some(&byte) = row.get(b) else { break };
+                let paint = (if invert { byte } else { !byte }) & valid;
+                if paint == 0 {
+                    continue;
+                }
+                if single {
+                    acc[tx as usize] += paint.count_ones();
+                } else {
+                    for bit in 0..8 {
+                        if paint & (0x80 >> bit) != 0 {
+                            acc[tx_of[b * 8 + bit] as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let rows = (y1 - y0) as u64;
+        for (tx, o) in row_out.iter_mut().enumerate() {
+            let total = rows * cnt_x[tx] as u64;
+            if total > 0 {
+                *o = ((acc[tx] as u64 * 255 + total / 2) / total) as u8;
+            }
+        }
+    });
+    out
 }
 
 /// `margin` times the device size of the image on each axis, clamped to its source size.
