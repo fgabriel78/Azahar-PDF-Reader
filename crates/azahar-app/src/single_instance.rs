@@ -67,6 +67,22 @@ fn tokens_equal(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// True when the instance advertised by the lock file accepts connections.
+#[cfg(target_os = "macos")]
+pub fn existing_instance_alive() -> bool {
+    let Some(raw) = default_lock_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return false;
+    };
+    let Some(port) = raw
+        .split_once('\t')
+        .and_then(|(port, _)| port.parse::<u16>().ok())
+        .filter(|&p| p != 0)
+    else {
+        return false;
+    };
+    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), CONNECT_TIMEOUT).is_ok()
+}
+
 pub fn try_forward_to_existing(pdf: Option<&Path>) -> bool {
     let Some(lock_path) = default_lock_path() else {
         return false;

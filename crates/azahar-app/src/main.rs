@@ -6,6 +6,8 @@ mod document_tab;
 mod file_watch;
 mod home;
 mod icons;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod os_integration;
 mod outline;
 mod password_dialog;
@@ -134,6 +136,10 @@ fn compute_initial_window_geometry() -> ([f32; 2], Option<[f32; 2]>) {
     ([DEFAULT_INNER_W, DEFAULT_INNER_H], None)
 }
 
+/// Set on a relaunched child so it never collects Apple Events (and cannot loop).
+#[cfg(target_os = "macos")]
+const MACOS_NO_COLLECT_ENV: &str = "AZAHAR_SKIP_LAUNCH_DOCUMENTS";
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--register") {
@@ -156,15 +162,56 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    let initial_pdf = args
+    let pdfs: Vec<PathBuf> = args
         .into_iter()
-        .find(|a| !a.starts_with("--"))
-        .map(PathBuf::from);
-    if single_instance::try_forward_to_existing(initial_pdf.as_deref()) {
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+    // Finder sends documents as an Apple Event instead of arguments. If another instance is
+    // running, this process exits without starting winit, so receive them here first.
+    #[cfg(target_os = "macos")]
+    if pdfs.is_empty()
+        && std::env::var_os(MACOS_NO_COLLECT_ENV).is_none()
+        && single_instance::existing_instance_alive()
+    {
+        let docs = macos_open::collect_launch_documents(std::time::Duration::from_secs(2));
+        let forwarded = if docs.is_empty() {
+            single_instance::try_forward_to_existing(None)
+        } else {
+            docs.iter()
+                .all(|p| single_instance::try_forward_to_existing(Some(p)))
+        };
+        if forwarded {
+            return Ok(());
+        }
+        // AppKit has already finished launching in this process, so winit cannot start
+        // here; open the documents in a fresh copy instead.
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args(&docs)
+                .env(MACOS_NO_COLLECT_ENV, "1")
+                .spawn();
+        }
         return Ok(());
     }
+    let forwarded = if pdfs.is_empty() {
+        single_instance::try_forward_to_existing(None)
+    } else {
+        pdfs.iter()
+            .all(|p| single_instance::try_forward_to_existing(Some(p)))
+    };
+    if forwarded {
+        return Ok(());
+    }
+    let mut pdfs = pdfs.into_iter();
+    let initial_pdf = pdfs.next();
     let (ipc_tx, ipc_rx) = mpsc::channel::<Option<PathBuf>>();
+    for extra in pdfs {
+        let _ = ipc_tx.send(Some(extra));
+    }
     let wake_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "macos")]
+    macos_open::install(ipc_tx.clone(), Arc::clone(&wake_ctx));
     let _single_instance = single_instance::SingleInstanceServer::start(ipc_tx, Arc::clone(&wake_ctx));
 
     let (inner_size, initial_pos) = compute_initial_window_geometry();
