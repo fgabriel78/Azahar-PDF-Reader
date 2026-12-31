@@ -5491,10 +5491,15 @@ fn paint_strip_partials(
     strip_pix: &mut [u8],
     strip_partials: &mut Vec<u32>,
     rgba: [u8; 4],
+    prev: Option<[u8; 4]>,
 ) {
     if strip_partials.is_empty() {
         return;
     }
+    // The clip only shrinks between fills of a batch, so this fill's samples are a subset of
+    // those the previous fill painted: replace that colour on them instead of compositing over
+    // the pixel, which would let the colours outside the clip leak back in at every edge.
+    let prev = prev.filter(|p| p[3] == 255 && rgba[3] == 255);
     let sr = rgba[0] as u32;
     let sg = rgba[1] as u32;
     let sb = rgba[2] as u32;
@@ -5507,7 +5512,14 @@ fn paint_strip_partials(
         }
         let off = idx as usize * 4;
         let da = strip_pix[off + 3] as u32;
-        if da == 255 {
+        if let (255, Some(p)) = (da, prev) {
+            let a = ca as i32;
+            for k in 0..3 {
+                let d = a * (rgba[k] as i32 - p[k] as i32);
+                let d = if d >= 0 { (d + 127) / 255 } else { (d - 127) / 255 };
+                strip_pix[off + k] = (strip_pix[off + k] as i32 + d).clamp(0, 255) as u8;
+            }
+        } else         if da == 255 {
             let a = ca as u32;
             let inv = 255 - a;
             strip_pix[off] = ((sr * a + strip_pix[off] as u32 * inv + 127) / 255) as u8;
@@ -5660,7 +5672,7 @@ fn process_clip_strip(
                     }
                     partials_built = true;
                 }
-                paint_strip_partials(strip_alpha, strip_pix, &mut strip_partials, *rgba);
+                paint_strip_partials(strip_alpha, strip_pix, &mut strip_partials, *rgba, pending);
                 pending = Some(*rgba);
             }
             ClipBatchOp::Intersect {
