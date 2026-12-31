@@ -10,7 +10,7 @@ use crate::font::{
     zapf_dingbats_name, LoadedFont,
 };
 use crate::function::PdfFunction;
-use crate::lexer::{is_whitespace, is_ws_or_delim, ContentToken, Lexer, Token, POW10};
+use crate::lexer::{is_whitespace, is_ws_or_delim, skip_whitespace, ContentToken, Lexer, Token, POW10};
 use crate::limits::{Limits, PdfError, Result};
 use crate::object::{
     mat_invert, mat_mul, mat_transform_point, parse_matrix, parse_rect, Dict, ObjRef, PdfObject,
@@ -23,7 +23,10 @@ use crate::text::{PageText, TextCollector};
 
 const MAX_FORM_CALLS: usize = 250_000;
 const MAX_FORM_DEPTH: usize = 512;
+/// Budget of device pixels painted inside Form XObjects, in units of cheap (opaque, Normal-blend)
+/// pixels; costly ones weigh `COSTLY_FORM_PIXEL_WEIGHT`, so 50M blended pixels at most.
 const MAX_FORM_PIXELS: u64 = 2_000_000_000;
+const COSTLY_FORM_PIXEL_WEIGHT: u64 = 40;
 /// Isolated groups that only place other groups (and everything nested in them) are cached at
 /// this many texture pixels per device pixel (per axis), and at least `FORM_GROUP_MIN_TEX`
 /// pixels on their long side, so nested group levels keep sub-pixel detail instead of
@@ -37,9 +40,44 @@ const MAX_FORM_PIX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
 const MAX_SMASK_CALLS: usize = 4096;
 const MAX_GLYPH_DRAWS: usize = 100_000;
+const SMALL_FORM_BYTES: usize = 256 * 1024;
+const MAX_CACHED_FORM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_FORMS_BIG_BYTES: usize = 128 * 1024 * 1024;
+
+/// Decoded Form XObject content shared by all its uses, with lazily memoised scans.
+struct FormBody {
+    bytes: Vec<u8>,
+    builtin_only: std::sync::OnceLock<bool>,
+    only_places_forms: std::sync::OnceLock<bool>,
+}
+
+impl FormBody {
+    fn new(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            builtin_only: std::sync::OnceLock::new(),
+            only_places_forms: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn uses_only_builtin_names(&self) -> bool {
+        *self.builtin_only.get_or_init(|| form_uses_only_builtin_names(&self.bytes))
+    }
+
+    fn only_places_forms(&self) -> bool {
+        *self.only_places_forms.get_or_init(|| content_only_places_forms(&self.bytes))
+    }
+}
+
+impl std::ops::Deref for FormBody {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 struct CachedForm {
-    data: Vec<u8>,
+    data: Arc<FormBody>,
     bbox: Option<[f64; 4]>,
     matrix: [f64; 6],
     resources: Option<Arc<Dict>>,
@@ -64,6 +102,8 @@ type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
 #[derive(Default)]
 pub(crate) struct RenderCache {
     forms: HashMap<ObjRef, CachedForm>,
+    /// Decoded bytes held by `forms` entries larger than `SMALL_FORM_BYTES`.
+    forms_big_bytes: usize,
     form_pix: HashMap<(ObjRef, u32, u32, bool, u64), (Arc<Pixmap>, [f64; 4])>,
     pattern_mean: HashMap<(ObjRef, u64), [f32; 4]>,
     pattern_tile: HashMap<(ObjRef, u32, u32, u64), (Arc<Pixmap>, Option<Arc<Vec<u8>>>)>,
@@ -1659,9 +1699,7 @@ impl<'a> Interpreter<'a> {
         let mut fast_len = 0usize;
 
         while pos < limit_pos {
-            while pos < limit_pos && is_whitespace(data[pos]) {
-                pos += 1;
-            }
+            pos = skip_whitespace(data, pos, limit_pos);
             if pos >= limit_pos {
                 last_safe_pos = pos;
                 break;
@@ -2872,7 +2910,18 @@ impl<'a> Interpreter<'a> {
                         };
                         let over = self.form_cache.form_over.max(1.0);
                         let device_area = (clipped_area as f64 / (over * over)).ceil() as u64;
-                        self.form_pixels = self.form_pixels.saturating_add(device_area.max(1));
+                        // Opaque Normal-blend paint is a cheap overwrite; blending, translucency,
+                        // soft masks and group compositing cost far more per pixel.
+                        let opaque = (!do_fill || self.gstate.fill_alpha >= 0.999)
+                            && (!do_stroke || self.gstate.stroke_alpha >= 0.999);
+                        let cheap = opaque
+                            && self.gstate.blend_mode == BlendMode::Normal
+                            && self.gstate.smask.is_none()
+                            && self.group_alpha.is_none()
+                            && !self.knockout;
+                        let weight = if cheap { 1 } else { COSTLY_FORM_PIXEL_WEIGHT };
+                        self.form_pixels =
+                            self.form_pixels.saturating_add(device_area.max(1).saturating_mul(weight));
                     }
                 }
             }
@@ -2881,7 +2930,15 @@ impl<'a> Interpreter<'a> {
             let scale = self.gstate.ctm[0].hypot(self.gstate.ctm[1]).max(self.gstate.ctm[2].hypot(self.gstate.ctm[3]));
             if self.gstate.stroke.width * scale > 64.0 && path_dev_area > 0 {
                 self.form_cache.wide_stroke_draws = self.form_cache.wide_stroke_draws.saturating_add(1);
-                self.form_cache.wide_stroke_pixels = self.form_cache.wide_stroke_pixels.saturating_add(path_dev_area);
+                // Solid opaque Normal-blend strokes overwrite; translucent, blended or dashed
+                // ones cost ~10x.
+                let cheap = self.gstate.stroke_alpha >= 0.999
+                    && self.gstate.stroke.dash_array.is_empty()
+                    && self.gstate.blend_mode == BlendMode::Normal
+                    && self.gstate.smask.is_none();
+                let weighted = path_dev_area.saturating_mul(if cheap { 1 } else { 10 });
+                self.form_cache.wide_stroke_pixels =
+                    self.form_cache.wide_stroke_pixels.saturating_add(weighted);
                 if self.form_cache.wide_stroke_draws >= 500
                     && self.form_cache.wide_stroke_pixels >= 4_000_000_000
                 {
@@ -7418,14 +7475,21 @@ form_pixels: self.form_pixels,
         let saved_pending_clip = self.pending_clip.take();
         let saved_initial_ctm = self.initial_ctm;
         let saved_scope = self.res_scope;
-        let stream_large_form = stm
-            .is_some_and(|s| s.data_len >= 16 * 1024 * 1024 && self.is_streamable_content(s));
+        // Large compressed forms are streamed in O(1) RAM; uncompressed ones up to
+        // `MAX_CACHED_FORM_BYTES` are read once and cached for reuse.
+        let stream_large_form = stm.is_some_and(|s| {
+            s.data_len >= 16 * 1024 * 1024
+                && self.is_streamable_content(s)
+                && !(obj_ref.is_some()
+                    && s.data_len <= MAX_CACHED_FORM_BYTES
+                    && extract_filters(&self.doc.resolve_stream_filter_dict(&s.dict)).0.is_empty())
+        });
         let (form_mat, bbox_opt, form_res_opt, group_dict, data, form_scope): (
             [f64; 6],
             Option<[f64; 4]>,
             Option<Arc<Dict>>,
             Option<Dict>,
-            Option<Vec<u8>>,
+            Option<Arc<FormBody>>,
             u64,
         ) = if let Some(r) = obj_ref {
             if let Some(cached) = self.form_cache.forms.get(&r) {
@@ -7471,12 +7535,23 @@ form_pixels: self.form_pixels,
                 if stream_large_form {
                     (fm, bb, fr, gd, None, fs)
                 } else {
-                    let decoded = self.doc.decode_stream(stm, Some(r))?;
-                    if self.form_cache.forms.len() < 1024 && decoded.len() <= 256 * 1024 {
+                    let decoded = FormBody::new(self.doc.decode_stream(stm, Some(r))?);
+                    // Repeated uses share one decoded copy instead of re-reading (and
+                    // re-inflating) the stream each time; large bodies count against a budget.
+                    let big = decoded.len() > SMALL_FORM_BYTES;
+                    if self.form_cache.forms.len() < 1024
+                        && (!big
+                            || (decoded.len() <= MAX_CACHED_FORM_BYTES
+                                && self.form_cache.forms_big_bytes + decoded.len()
+                                    <= MAX_CACHED_FORMS_BIG_BYTES))
+                    {
+                        if big {
+                            self.form_cache.forms_big_bytes += decoded.len();
+                        }
                         self.form_cache.forms.insert(
                             r,
                             CachedForm {
-                                data: decoded.clone(),
+                                data: Arc::clone(&decoded),
                                 bbox: bb,
                                 matrix: fm,
                                 resources: fr.clone(),
@@ -7523,7 +7598,7 @@ form_pixels: self.form_pixels,
             if stream_large_form {
                 (fm, bb, fr, gd, None, fs)
             } else {
-                let decoded = self.doc.decode_stream(stm, None)?;
+                let decoded = FormBody::new(self.doc.decode_stream(stm, None)?);
                 (fm, bb, fr, gd, Some(decoded), fs)
             }
         };
@@ -7624,14 +7699,14 @@ form_pixels: self.form_pixels,
             && saved.smask.is_none()
             && data
                 .as_ref()
-                .is_some_and(|b| b.len() >= 1024 && form_uses_only_builtin_names(b))
+                .is_some_and(|b| b.len() >= 1024 && b.uses_only_builtin_names())
             && form_res_owned.is_none();
         let can_cache_form = ((has_group
             && is_isolated
             && (form_res_owned.is_some()
                 || data
                     .as_ref()
-                    .is_some_and(|b| form_uses_only_builtin_names(b))))
+                    .is_some_and(|b| b.uses_only_builtin_names())))
             || non_group_cacheable)
             && !self.knockout
             && self.group_alpha.is_none()
@@ -7649,7 +7724,7 @@ form_pixels: self.form_pixels,
                     let cur_over = self.form_cache.form_over.max(1.0);
                     let oversample = !non_group_cacheable
                         && (self.form_cache.in_oversampled_group
-                            || (data.as_deref().is_some_and(content_only_places_forms)
+                            || (data.as_deref().is_some_and(|d| d.only_places_forms())
                                 && self.places_only_group_forms(form_res_owned.as_deref())));
                     let ctm = self.gstate.ctm;
                     let axis_aligned_pos =
