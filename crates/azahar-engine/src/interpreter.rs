@@ -23,7 +23,7 @@ use crate::text::{PageText, TextCollector};
 
 const MAX_FORM_CALLS: usize = 250_000;
 const MAX_FORM_DEPTH: usize = 512;
-const MAX_FORM_PIXELS: u64 = 50_000_000;
+const MAX_FORM_PIXELS: u64 = 2_000_000_000;
 /// Isolated groups that only place other groups (and everything nested in them) are cached at
 /// this many texture pixels per device pixel (per axis), and at least `FORM_GROUP_MIN_TEX`
 /// pixels on their long side, so nested group levels keep sub-pixel detail instead of
@@ -35,7 +35,7 @@ const FORM_GROUP_MAX_DIM: f64 = 2048.0;
 const MAX_FORM_PIX_ENTRIES: usize = 512;
 const MAX_FORM_PIX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
-const MAX_SMASK_CALLS: usize = 512;
+const MAX_SMASK_CALLS: usize = 4096;
 const MAX_GLYPH_DRAWS: usize = 100_000;
 
 struct CachedForm {
@@ -2731,7 +2731,7 @@ impl<'a> Interpreter<'a> {
                 self.form_cache.wide_stroke_draws = self.form_cache.wide_stroke_draws.saturating_add(1);
                 self.form_cache.wide_stroke_pixels = self.form_cache.wide_stroke_pixels.saturating_add(path_dev_area);
                 if self.form_cache.wide_stroke_draws >= 500
-                    && self.form_cache.wide_stroke_pixels >= 400_000_000
+                    && self.form_cache.wide_stroke_pixels >= 4_000_000_000
                 {
                     self.current_path.clear();
                     return Ok(());
