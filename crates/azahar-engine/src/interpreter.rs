@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, Pixmap};
+use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, CoverageLayer, Pixmap};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type4_mesh_parametric, Shading};
 use crate::text::{PageText, TextCollector};
 
@@ -400,8 +400,10 @@ pub(crate) fn render_page_internal(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: None,
+            cov_layer: None,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
+        interp.flush_cov_layer();
     }
 
     render_annotations(
@@ -487,6 +489,7 @@ pub(crate) fn extract_page_text_internal(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: Some(&mut collector),
+            cov_layer: None,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
@@ -738,6 +741,7 @@ fn render_annotations(
                         active_patterns: Vec::new(),
                         active_type3: Vec::new(),
             text_collector: None,
+            cov_layer: None,
                     };
                     let _ = interp.execute_stream(&bytes, &res);
                     pixmap.composite_over_at(
@@ -805,6 +809,7 @@ fn render_annotations(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: None,
+            cov_layer: None,
         };
         let _ = interp.execute_stream(&bytes, &res);
     }
@@ -873,6 +878,19 @@ struct Interpreter<'a> {
     active_patterns: Vec<ObjRef>,
     active_type3: Vec<String>,
     text_collector: Option<&'a mut TextCollector>,
+    cov_layer: Option<Box<CoverageLayer>>,
+}
+
+/// Operators that cannot paint or read the page behind a pending coverage layer.
+fn op_keeps_cov_layer(op: &str) -> bool {
+    matches!(
+        op,
+        "m" | "l" | "c" | "v" | "y" | "h" | "re" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "q" | "Q" | "cm"
+            | "CS" | "cs" | "SC" | "SCN" | "sc" | "scn" | "G" | "g" | "RG" | "rg" | "K" | "k" | "W" | "W*"
+            | "n" | "gs" | "BMC" | "BDC" | "EMC" | "MP" | "DP" | "BX" | "EX"
+            // Painting operators decide in `paint_path`.
+            | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+    )
 }
 
 impl<'a> Interpreter<'a> {
@@ -1307,6 +1325,7 @@ impl<'a> Interpreter<'a> {
             }
             self.flush_pending_clip_fill();
             self.flush_text_fill();
+            self.flush_cov_layer();
             return Ok(());
         }
 
@@ -1487,6 +1506,7 @@ impl<'a> Interpreter<'a> {
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
         self.exec_stream_slice(data, &mut operands, resources, true)?;
         self.flush_text_fill();
+        self.flush_cov_layer();
         self.flush_pending_clip_fill();
         Ok(())
     }
@@ -1943,6 +1963,7 @@ impl<'a> Interpreter<'a> {
                     }
                     if op_bytes == b"BI" {
                         self.flush_text_fill();
+                        self.flush_cov_layer();
                         self.flush_pending_clip_fill();
                         self.handle_inline_image(&mut lex, resources)?;
                         operands.clear();
@@ -2088,6 +2109,9 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
+        if self.cov_layer.is_some() && !op_keeps_cov_layer(op) {
+            self.flush_cov_layer();
+        }
         if !matches!(op, "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'" | "\"") {
             self.flush_text_fill();
         }
@@ -2655,6 +2679,12 @@ impl<'a> Interpreter<'a> {
             return Ok(());
         }
         let hidden = self.is_hidden();
+        if self.cov_layer.is_some()
+            && (do_fill || do_stroke)
+            && (do_fill || self.gstate.stroke_pattern.is_some() || self.gstate.stroke.dash_array.is_empty())
+        {
+            self.flush_cov_layer();
+        }
         let mut path_dev_area: u64 = 0;
         if !hidden && (self.depth > 0 || (do_stroke && !do_fill)) && (do_fill || do_stroke) {
             if let Some(bb) = self.current_path.bounds() {
@@ -2963,6 +2993,21 @@ impl<'a> Interpreter<'a> {
                             let ry1 = q0.1.max(q1.1).max(q2.1).max(q3.1);
                             self.flush_pending_clip_fill();
                             let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                            let a = self.gstate.stroke_alpha * subpx_alpha * da;
+                            if da < 0.999 && self.gstate.blend_mode == BlendMode::Normal {
+                                let mut rp = Path::new();
+                                rp.move_to(rx0, ry0);
+                                let _ = rp.line_to(rx1, ry0, self.limits);
+                                let _ = rp.line_to(rx1, ry1, self.limits);
+                                let _ = rp.line_to(rx0, ry1, self.limits);
+                                rp.close();
+                                let clip = self.gstate.clip.clone();
+                                if self.try_cov_layer_stroke(&rp, rgb, a, clip.as_deref()) {
+                                    self.current_path.clear();
+                                    return Ok(());
+                                }
+                            }
+                            self.flush_cov_layer();
                             self.pixmap.splat_rect(
                                 rx0,
                                 ry0,
@@ -3044,6 +3089,7 @@ impl<'a> Interpreter<'a> {
             if let Some(da) = dash_alpha_opt {
                 if user_w * scale <= 2.5 {
                     self.flush_pending_clip_fill();
+                    self.flush_cov_layer();
                     let eff_clip = self.effective_clip();
                     let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
                     self.pixmap.stroke_thin_path_direct(
@@ -3346,6 +3392,17 @@ impl<'a> Interpreter<'a> {
                         }
                     } else {
                         let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                        let clip = eff_clip.clone();
+                        if dash_alpha < 0.999
+                            && self.try_cov_layer_stroke(&outline, rgb, self.gstate.stroke_alpha * dash_alpha, clip.as_deref())
+                        {
+                            self.current_path.clear();
+                            if let Some(clip_rule) = self.pending_clip.take() {
+                                self.apply_clip_path(&dev_path, clip_rule);
+                            }
+                            return Ok(());
+                        }
+                        self.flush_cov_layer();
                         self.pixmap.fill_path_ex(
                             &outline,
                             FillRule::NonZero,
@@ -3895,6 +3952,7 @@ impl<'a> Interpreter<'a> {
             active_patterns: self.active_patterns.clone(),
             active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
         };
         sub.smask_depth += 1;
         let _ = sub.execute_stream(&g_data, &g_res);
@@ -4237,6 +4295,7 @@ impl<'a> Interpreter<'a> {
                                                 active_patterns: self.active_patterns.clone(),
                                                 active_type3: self.active_type3.clone(),
                                                 text_collector: None,
+                                                cov_layer: None,
                                             };
                                             let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                             self.op_count = sub.op_count;
@@ -4441,6 +4500,7 @@ form_pixels: self.form_pixels,
                                         active_patterns: self.active_patterns.clone(),
                                         active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                                     };
                                     let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                     self.op_count = sub.op_count;
@@ -4749,6 +4809,7 @@ form_pixels: self.form_pixels,
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                                 };
                                 let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                 sub.form_cache.form_over = saved_over;
@@ -5019,6 +5080,7 @@ form_pixels: self.form_pixels,
                                             active_patterns: self.active_patterns.clone(),
                                             active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                                         };
                                         let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                         self.op_count = sub.op_count;
@@ -5993,6 +6055,46 @@ form_pixels: self.form_pixels,
         font
     }
 
+    fn flush_cov_layer(&mut self) {
+        if let Some(layer) = self.cov_layer.as_mut() {
+            layer.flush_into(self.pixmap);
+        }
+    }
+
+    /// Sub-pixel dashed strokes are translucent strips that typically tile an area; summing them
+    /// in a coverage layer keeps the seams between abutting strips from showing the backdrop.
+    fn try_cov_layer_stroke(
+        &mut self,
+        outline: &Path,
+        rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) -> bool {
+        if self.gstate.blend_mode != BlendMode::Normal
+            || self.knockout
+            || self.group_backdrop.is_some()
+            || self.group_alpha.is_some()
+            || self.group_shape.is_some()
+            || outline.total_points() > CoverageLayer::MAX_EDGES
+        {
+            return false;
+        }
+        if self.cov_layer.is_none() {
+            match CoverageLayer::new(self.pixmap.width, self.pixmap.height) {
+                Some(l) => self.cov_layer = Some(Box::new(l)),
+                None => return false,
+            }
+        }
+        let Some(layer) = self.cov_layer.as_mut() else {
+            return false;
+        };
+        if layer.add_path(outline, FillRule::NonZero, rgb, alpha, clip) {
+            return true;
+        }
+        layer.flush_into(self.pixmap);
+        layer.add_path(outline, FillRule::NonZero, rgb, alpha, clip)
+    }
+
     fn flush_text_fill(&mut self) {
         let Some(path) = self.text_fill_path.as_mut().filter(|path| !path.is_empty()) else {
             return;
@@ -6736,6 +6838,7 @@ form_pixels: self.form_pixels,
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                                 };
                                 let _ = sub.execute_stream(&data, &font_res);
                                 proc_wx = sub.type3_wx;
@@ -7528,6 +7631,7 @@ form_pixels: self.form_pixels,
                                 active_patterns: self.active_patterns.clone(),
                                 active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                             });
                             let saved_over = group_interp.form_cache.form_over;
                             let saved_in = group_interp.form_cache.in_oversampled_group;
@@ -7824,6 +7928,7 @@ form_pixels: self.form_pixels,
                         active_patterns: self.active_patterns.clone(),
                         active_type3: self.active_type3.clone(),
             text_collector: None,
+            cov_layer: None,
                     });
                     if let Some(ref bytes) = data {
                         let _ = group_interp.execute_stream(bytes, form_res);

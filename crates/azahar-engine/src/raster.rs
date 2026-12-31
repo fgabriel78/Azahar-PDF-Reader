@@ -6934,6 +6934,180 @@ fn accumulate_xings(
     }
 }
 
+/// Conflation-free accumulation of non-overlapping translucent shapes.
+///
+/// Shapes that tile an area (abutting strips, a mesh of cells) are summed by coverage in a
+/// premultiplied layer and composited once, so their shared anti-aliased edges add up to full
+/// coverage instead of letting the backdrop leak through the seam. A shape that would push the
+/// summed coverage of any pixel above 1 overlaps earlier ones: the caller must flush first.
+pub struct CoverageLayer {
+    w: usize,
+    h: usize,
+    cov: Vec<f32>,
+    acc: Vec<[f32; 4]>,
+    dirty: [usize; 4],
+    rows: Vec<(usize, usize, usize, usize)>,
+    scratch: Vec<f32>,
+    xings: Vec<(f64, i32)>,
+}
+
+impl CoverageLayer {
+    pub const MAX_PIXELS: usize = 1 << 22;
+    pub const MAX_EDGES: usize = 256;
+
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let (w, h) = (width as usize, height as usize);
+        let n = w.checked_mul(h)?;
+        if n == 0 || n > Self::MAX_PIXELS {
+            return None;
+        }
+        Some(Self {
+            w,
+            h,
+            cov: vec![0.0; n],
+            acc: vec![[0.0; 4]; n],
+            dirty: [w, h, 0, 0],
+            rows: Vec::new(),
+            scratch: Vec::new(),
+            xings: Vec::with_capacity(16),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dirty[0] >= self.dirty[2]
+    }
+
+    /// Adds `path` painted with `rgb`·`alpha` (clipped by `clip`). Returns `false`, leaving the
+    /// layer untouched, when the shape overlaps what the layer already holds.
+    pub fn add_path(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        rgb: [f32; 3],
+        alpha: f32,
+        clip: Option<&ClipMask>,
+    ) -> bool {
+        let edges = build_edges_clipped(path, 0.0, self.h as f64);
+        if edges.is_empty() {
+            return true;
+        }
+        let y_lo = edges.iter().map(|e| e.y0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let y_hi = (edges.iter().map(|e| e.y1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize)
+            .min(self.h);
+        self.rows.clear();
+        self.scratch.clear();
+        let clip_ref = clip.map(|c| c.clip_ref_all()).unwrap_or(ClipRef::None);
+        let mut xings = std::mem::take(&mut self.xings);
+        for y in y_lo..y_hi {
+            let (fy0, fy1) = (y as f64, y as f64 + 1.0);
+            let mut xa = f64::INFINITY;
+            let mut xb = f64::NEG_INFINITY;
+            for e in &edges {
+                if e.y1 <= fy0 || e.y0 >= fy1 {
+                    continue;
+                }
+                for yy in [e.y0.max(fy0), e.y1.min(fy1)] {
+                    let x = e.x0 + (yy - e.y0) * e.inv_slope;
+                    xa = xa.min(x);
+                    xb = xb.max(x);
+                }
+            }
+            if xa > xb {
+                continue;
+            }
+            let x0 = xa.floor().max(0.0) as usize;
+            let x1 = ((xb.ceil().max(0.0) as usize) + 1).min(self.w);
+            if x0 >= x1 {
+                continue;
+            }
+            let off = self.scratch.len();
+            self.scratch.resize(off + (x1 - x0), 0.0);
+            rasterize_row_coverage_buf(&edges, y, x0, x1, rule, &mut self.scratch[off..], &mut xings);
+            let row_off = y * self.w;
+            for (i, c) in self.scratch[off..].iter_mut().enumerate() {
+                if *c <= 0.0 {
+                    continue;
+                }
+                let ca = clip_ref.at(row_off, x0 + i, y);
+                if ca < 255 {
+                    *c *= ca as f32 * (1.0 / 255.0);
+                }
+                if self.cov[row_off + x0 + i] + *c > 1.0 + 1.0 / 64.0 {
+                    self.xings = xings;
+                    return false;
+                }
+            }
+            self.rows.push((y, x0, x1, off));
+        }
+        self.xings = xings;
+        let a = alpha.clamp(0.0, 1.0);
+        for &(y, x0, x1, off) in &self.rows {
+            let row_off = y * self.w;
+            let mut any = false;
+            for (i, &c) in self.scratch[off..off + (x1 - x0)].iter().enumerate() {
+                if c <= 0.0 {
+                    continue;
+                }
+                any = true;
+                let p = row_off + x0 + i;
+                self.cov[p] += c;
+                let ca = c * a;
+                let s = &mut self.acc[p];
+                s[0] += rgb[0] * ca;
+                s[1] += rgb[1] * ca;
+                s[2] += rgb[2] * ca;
+                s[3] += ca;
+            }
+            if any {
+                self.dirty[0] = self.dirty[0].min(x0);
+                self.dirty[1] = self.dirty[1].min(y);
+                self.dirty[2] = self.dirty[2].max(x1);
+                self.dirty[3] = self.dirty[3].max(y + 1);
+            }
+        }
+        true
+    }
+
+    /// Composites the accumulated layer over `pm` (Normal blend) and empties it.
+    pub fn flush_into(&mut self, pm: &mut Pixmap) {
+        if self.is_empty() {
+            return;
+        }
+        let [x0, y0, x1, y1] = self.dirty;
+        let pw = pm.width as usize;
+        if pw == self.w && pm.height as usize == self.h {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = y * self.w + x;
+                    let s = self.acc[p];
+                    if s[3] <= 0.0 {
+                        continue;
+                    }
+                    let sa = s[3].min(1.0);
+                    let d = &mut pm.data[p * 4..p * 4 + 4];
+                    let da = d[3] as f32 * (1.0 / 255.0);
+                    let dw = da * (1.0 - sa);
+                    let out_a = sa + dw;
+                    if out_a <= 0.0 {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        let v = (s[k] + d[k] as f32 * (1.0 / 255.0) * dw) / out_a;
+                        d[k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                    d[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        for y in y0..y1 {
+            let r = y * self.w + x0..y * self.w + x1;
+            self.cov[r.clone()].fill(0.0);
+            self.acc[r].fill([0.0; 4]);
+        }
+        self.dirty = [self.w, self.h, 0, 0];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Pixmap;
@@ -6961,5 +7135,30 @@ mod tests {
         assert_eq!(p.data[3 * 4 + 3], 85);
         assert_eq!(p.data[2 * 4 + 3], 0);
         assert_eq!(&p.data[3 * 4..3 * 4 + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn coverage_layer_joins_abutting_translucent_shapes_without_seam() {
+        let limits = crate::limits::Limits::default();
+        let rect = |x0: f64, x1: f64| {
+            let mut p = super::Path::new();
+            p.move_to(x0, 0.0);
+            p.line_to(x1, 0.0, &limits).unwrap();
+            p.line_to(x1, 4.0, &limits).unwrap();
+            p.line_to(x0, 4.0, &limits).unwrap();
+            p.close();
+            p
+        };
+        let mut pm = Pixmap::new_white(4, 4).unwrap();
+        let mut layer = super::CoverageLayer::new(4, 4).unwrap();
+        let black = [0.0, 0.0, 0.0];
+        assert!(layer.add_path(&rect(0.0, 1.3), super::FillRule::NonZero, black, 0.5, None));
+        assert!(layer.add_path(&rect(1.3, 4.0), super::FillRule::NonZero, black, 0.5, None));
+        assert!(!layer.add_path(&rect(0.5, 1.0), super::FillRule::NonZero, black, 0.5, None));
+        layer.flush_into(&mut pm);
+        assert!(layer.is_empty());
+        for px in pm.data.chunks_exact(4) {
+            assert!((127..=128).contains(&px[0]) && px[3] == 255, "{px:?}");
+        }
     }
 }
