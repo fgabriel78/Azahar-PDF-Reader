@@ -77,6 +77,8 @@ pub(crate) struct RenderCache {
     oc_cache: HashMap<(u64, String), bool>,
     default_cs_scope: Option<u64>,
     default_cs: Option<Arc<[Option<ColorSpace>; 3]>>,
+    /// Set while the default colour spaces themselves are being resolved (no substitution there).
+    default_cs_loading: bool,
     glyph_pixels: u64,
     wide_stroke_draws: usize,
     wide_stroke_pixels: u64,
@@ -319,6 +321,14 @@ impl Default for GraphicsState {
     }
 }
 
+/// Resource scope of a page's own resources. Scope-keyed caches (default colour spaces, optional
+/// content, decoded images, ...) persist across pages, so each page needs its own scope.
+fn page_res_scope(page: &PageEntry) -> u64 {
+    page.obj_ref.map_or(0, |r| {
+        0x4000_0000_0000_0000 | (u64::from(r.num) << 16) | u64::from(r.gen)
+    })
+}
+
 pub(crate) fn render_page_internal(
     doc: &Document,
     page: &PageEntry,
@@ -366,7 +376,7 @@ pub(crate) fn render_page_internal(
             text_line_matrix: IDENTITY_MAT,
             font_cache,
             named_font_cache: &mut named_font_cache,
-            res_scope: 0,
+            res_scope: page_res_scope(page),
             next_scope,
             form_cache,
             smask_img_cache,
@@ -453,7 +463,7 @@ pub(crate) fn extract_page_text_internal(
             text_line_matrix: IDENTITY_MAT,
             font_cache: &mut session.font_cache,
             named_font_cache: &mut named_font_cache,
-            res_scope: 0,
+            res_scope: page_res_scope(page),
             next_scope: &mut session.next_scope,
             form_cache: &mut session.form_cache,
             smask_img_cache: &mut session.smask_img_cache,
@@ -654,7 +664,7 @@ fn render_annotations(
             *next_scope = next_scope.wrapping_add(1);
             s
         } else {
-            0
+            page_res_scope(page)
         };
         let res = own_res.unwrap_or_else(|| page.resources.clone());
         let Ok(bytes) = doc.decode_stream(&form_stm, form_ref) else {
@@ -905,13 +915,32 @@ impl<'a> Interpreter<'a> {
         let d = csd.as_dict()?;
         let mut out: [Option<ColorSpace>; 3] = [None, None, None];
         let mut any = false;
+        let was_loading = std::mem::replace(&mut self.form_cache.default_cs_loading, true);
         for (i, k) in ["DefaultGray", "DefaultRGB", "DefaultCMYK"].iter().enumerate() {
             if let Some(o) = d.get(*k) {
                 out[i] = Some(self.resolve_colorspace(o, resources, 0));
                 any = true;
             }
         }
+        self.form_cache.default_cs_loading = was_loading;
         any.then(|| Arc::new(out))
+    }
+
+    /// Base of an `/Indexed` space or alternate of `/Separation` / `/DeviceN`: a device space
+    /// there is also replaced by its default colour space (ISO 32000 §8.6.5.6).
+    fn resolve_base_colorspace(&mut self, obj: &PdfObject, resources: &Dict, depth: usize) -> ColorSpace {
+        if !self.form_cache.default_cs_loading {
+            let kind = match self.doc.resolve(obj).ok().as_ref().and_then(|o| o.as_name()) {
+                Some("DeviceGray" | "G") => Some(0),
+                Some("DeviceRGB" | "RGB") => Some(1),
+                Some("DeviceCMYK" | "CMYK") => Some(2),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return self.device_cs(kind, resources);
+            }
+        }
+        self.resolve_colorspace(obj, resources, depth)
     }
 
     fn clip_only(&mut self) -> Option<Arc<ClipMask>> {
@@ -5186,7 +5215,7 @@ form_pixels: self.form_pixels,
                 }
                 "Indexed" | "I" => {
                     if arr.len() >= 4 {
-                        let base = Box::new(self.resolve_colorspace(&arr[1], resources, depth + 1));
+                        let base = Box::new(self.resolve_base_colorspace(&arr[1], resources, depth + 1));
                         let hival = arr[2].as_int().unwrap_or(255).clamp(0, 255) as usize;
                         let lookup = match self.doc.resolve(&arr[3]) {
                             Ok(PdfObject::Str(b)) => b,
@@ -5212,7 +5241,7 @@ form_pixels: self.form_pixels,
                             .and_then(|o| o.as_name().map(|s| s == "None"))
                             .unwrap_or(false);
                         let alternate =
-                            Box::new(self.resolve_colorspace(&arr[2], resources, depth + 1));
+                            Box::new(self.resolve_base_colorspace(&arr[2], resources, depth + 1));
                         let tint = self.load_function(&arr[3]);
                         return ColorSpace::Separation {
                             is_none,
@@ -5233,7 +5262,7 @@ form_pixels: self.form_pixels,
                         let all_none = !names.is_empty()
                             && names.iter().all(|o| o.as_name() == Some("None"));
                         let alternate =
-                            Box::new(self.resolve_colorspace(&arr[2], resources, depth + 1));
+                            Box::new(self.resolve_base_colorspace(&arr[2], resources, depth + 1));
                         let tint = self.load_function(&arr[3]);
                         return ColorSpace::DeviceN {
                             n_components,
@@ -6564,17 +6593,23 @@ form_pixels: self.form_pixels,
 
         for &b in bytes {
             let mut proc_wx: Option<f64> = None;
-            // ISO 32000 §9.3.6: Text rendering modes (including 3 = invisible) do not apply to Type 3 fonts.
-            if !self.is_hidden() {
+            // ISO 32000 §9.3.6: only rendering mode 3 (invisible) has any effect on Type 3 text.
+            if !self.is_hidden() && self.gstate.text_render_mode != 3 {
                 if let Some(gname) = code_names.get(&b) {
-                    if self.active_type3.contains(gname) {
-                        continue; // Cycle protection (`type3_propia`)
+                    // Cycle protection (`type3_propia`): key on the glyph procedure itself so that
+                    // a glyph of the same name in another Type 3 font can still be drawn from here.
+                    let proc_key = match char_procs.get(gname).and_then(|o| o.as_ref()) {
+                        Some(r) => format!("{} {} R", r.num, r.gen),
+                        None => gname.clone(),
+                    };
+                    if self.active_type3.contains(&proc_key) {
+                        continue;
                     }
                     if let Some(proc_obj) = char_procs.get(gname) {
                         let proc_ref = proc_obj.as_ref();
                         if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(proc_obj) {
                             if let Ok(data) = self.doc.decode_stream(&stm, proc_ref) {
-                                self.active_type3.push(gname.clone());
+                                self.active_type3.push(proc_key);
                                 let t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
                                 let glyph_to_user =
                                     mat_mul(mat_mul(font_mat, t_state), self.text_matrix);
