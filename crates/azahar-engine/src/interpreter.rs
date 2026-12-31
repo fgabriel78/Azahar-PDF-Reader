@@ -269,6 +269,27 @@ enum ActiveFont {
     },
 }
 
+/// A pattern selected with `scn`/`SCN`, captured where it was selected: ISO 32000 §8.7.3.1 —
+/// the pattern is looked up in the resources of the stream executing `scn`, and its matrix maps
+/// to that stream's default space, even when the colour is later inherited by a Form XObject.
+struct PatternCtx {
+    /// The `/Pattern` resource entry, or `None` when it was not found at selection time.
+    obj: Option<PdfObject>,
+    /// Pattern anchor relative to the current stream's `initial_ctm`
+    /// (anchor = `anchor_rel` × `initial_ctm`).
+    anchor_rel: [f64; 6],
+}
+
+impl PatternCtx {
+    fn rebased(&self, old_initial: [f64; 6], new_initial: [f64; 6]) -> Option<Arc<Self>> {
+        let inv = mat_invert(new_initial)?;
+        Some(Arc::new(Self {
+            obj: self.obj.clone(),
+            anchor_rel: mat_mul(mat_mul(self.anchor_rel, old_initial), inv),
+        }))
+    }
+}
+
 #[derive(Clone)]
 struct GraphicsState {
     ctm: [f64; 6],
@@ -280,6 +301,8 @@ struct GraphicsState {
     fill_color: Vec<f64>,
     stroke_pattern: Option<String>,
     fill_pattern: Option<String>,
+    stroke_pattern_ctx: Option<Arc<PatternCtx>>,
+    fill_pattern_ctx: Option<Arc<PatternCtx>>,
     stroke_alpha: f32,
     fill_alpha: f32,
     blend_mode: BlendMode,
@@ -307,6 +330,8 @@ impl Default for GraphicsState {
             fill_color: vec![0.0],
             stroke_pattern: None,
             fill_pattern: None,
+            stroke_pattern_ctx: None,
+            fill_pattern_ctx: None,
             stroke_alpha: 1.0,
             fill_alpha: 1.0,
             blend_mode: BlendMode::Normal,
@@ -2502,6 +2527,7 @@ impl<'a> Interpreter<'a> {
                         self.gstate.stroke_color = vals;
                     }
                     if let Some(pat) = args.last().and_then(|o| o.as_name()) {
+                        self.gstate.stroke_pattern_ctx = Some(self.capture_pattern(pat, resources));
                         self.gstate.stroke_pattern = Some(pat.to_owned());
                     } else {
                         self.gstate.stroke_pattern = None;
@@ -2515,6 +2541,7 @@ impl<'a> Interpreter<'a> {
                         self.gstate.fill_color = vals;
                     }
                     if let Some(pat) = args.last().and_then(|o| o.as_name()) {
+                        self.gstate.fill_pattern_ctx = Some(self.capture_pattern(pat, resources));
                         self.gstate.fill_pattern = Some(pat.to_owned());
                     } else {
                         self.gstate.fill_pattern = None;
@@ -4024,6 +4051,17 @@ impl<'a> Interpreter<'a> {
         Some(clip_arc)
     }
 
+    fn capture_pattern(&self, name: &str, resources: &Dict) -> Arc<PatternCtx> {
+        let obj = resources
+            .get("Pattern")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|m| m.dict_get(name).cloned());
+        Arc::new(PatternCtx {
+            obj,
+            anchor_rel: IDENTITY_MAT,
+        })
+    }
+
     fn paint_pattern(
         &mut self,
         name: &str,
@@ -4035,11 +4073,20 @@ impl<'a> Interpreter<'a> {
         if self.pattern_depth >= MAX_PATTERN_DEPTH {
             return;
         }
-        let Some(pat_obj) = resources
-            .get("Pattern")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|m| m.dict_get(name).cloned())
-        else {
+        let ctx = if is_stroke {
+            self.gstate.stroke_pattern_ctx.clone()
+        } else {
+            self.gstate.fill_pattern_ctx.clone()
+        };
+        let anchor_ctm = ctx
+            .as_ref()
+            .map_or(self.initial_ctm, |c| mat_mul(c.anchor_rel, self.initial_ctm));
+        let Some(pat_obj) = ctx.and_then(|c| c.obj.clone()).or_else(|| {
+            resources
+                .get("Pattern")
+                .and_then(|o| self.doc.resolve(o).ok())
+                .and_then(|m| m.dict_get(name).cloned())
+        }) else {
             return;
         };
         let pat_ref = pat_obj.as_ref();
@@ -4075,7 +4122,7 @@ impl<'a> Interpreter<'a> {
                 if let Ok(sh_res) = self.doc.resolve(sh_obj) {
                     if let Some(sh_dict) = sh_res.as_dict() {
                         if let Some(sh) = self.parse_shading(sh_dict, sh_obj.as_ref(), resources) {
-                            let eff_ctm = mat_mul(pmat, self.initial_ctm);
+                            let eff_ctm = mat_mul(pmat, anchor_ctm);
                             if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
                                 if let Some(mut tmp) =
                                     Pixmap::new_transparent(self.pixmap.width, self.pixmap.height)
@@ -4167,7 +4214,7 @@ impl<'a> Interpreter<'a> {
                     let roi_w = mx1 - mx0;
                     let roi_h = my1 - my0;
                     // ISO 32000 §8.7.3.1: tiling pattern /Matrix maps to initial user space.
-                    let base_ctm = mat_mul(pmat, self.initial_ctm);
+                    let base_ctm = mat_mul(pmat, anchor_ctm);
                     if let Some(inv) = mat_invert(base_ctm) {
                         let corners = [
                             mat_transform_point(inv, mx0 as f64, my0 as f64),
@@ -4665,11 +4712,22 @@ form_pixels: self.form_pixels,
                         // pattern-aligned coordinates (supersampled when small) and sample modulo
                         // (XStep, YStep) across `mask`. Avoids O(nx*ny) cell rasterizations (`babel`,
                         // `7384872` 4K fractional-step background tiles).
+                        // When the BBox is larger than the step the copies overlap, so the tile
+                        // spans one period and accumulates every copy that reaches into it, in
+                        // painting order (ISO 32000 §8.7.3.1: each copy shows its whole BBox).
+                        let wrap_x = bb_w > x_step + 1e-4;
+                        let wrap_y = bb_h > y_step + 1e-4;
+                        let dom_w = if wrap_x { x_step } else { bb_w };
+                        let dom_h = if wrap_y { y_step } else { bb_h };
+                        let mut copies_x = if wrap_x { (bb_w / x_step - 1e-9).ceil() as i64 } else { 1 };
+                        let mut copies_y = if wrap_y { (bb_h / y_step - 1e-9).ceil() as i64 } else { 1 };
+                        // Past this many copies only the topmost (last painted) ones are kept.
+                        const MAX_WRAP_COPIES: i64 = 16_384;
+                        copies_x = copies_x.clamp(1, MAX_WRAP_COPIES);
+                        copies_y = copies_y.clamp(1, (MAX_WRAP_COPIES / copies_x).max(1));
                         if max_step >= 0.45
                             && max_step <= 2048.0
                             && nx.saturating_mul(ny) >= 4
-                            && bb_w <= x_step + 1e-4
-                            && bb_h <= y_step + 1e-4
                         {
                             let ss = if max_step < 4.0 {
                                 8.0
@@ -4681,9 +4739,9 @@ form_pixels: self.form_pixels,
                                 1.0
                             };
                             let max_dim = if ss <= 1.0 { 1536 } else { 512 };
-                            let tw = ((base_ctm[0].hypot(base_ctm[1]) * bb_w * ss).ceil() as u32)
+                            let tw = ((base_ctm[0].hypot(base_ctm[1]) * dom_w * ss).ceil() as u32)
                                 .clamp(64, max_dim);
-                            let th = ((base_ctm[2].hypot(base_ctm[3]) * bb_h * ss).ceil() as u32)
+                            let th = ((base_ctm[2].hypot(base_ctm[3]) * dom_h * ss).ceil() as u32)
                                 .clamp(64, max_dim);
                             let need_tile_shape = self.knockout || self.group_shape.is_some();
                             let tile_cached = pat_ref.and_then(|r| {
@@ -4697,16 +4755,43 @@ form_pixels: self.form_pixels,
                                 Some(t)
                             } else if let Some(mut tile_pix) = Pixmap::new_transparent(tw, th) {
                                 let tile_ctm = [
-                                    tw as f64 / bb_w,
+                                    tw as f64 / dom_w,
                                     0.0,
                                     0.0,
-                                    -(th as f64 / bb_h),
-                                    -bb_x0 * (tw as f64 / bb_w),
-                                    bb_y1 * (th as f64 / bb_h),
+                                    -(th as f64 / dom_h),
+                                    -bb_x0 * (tw as f64 / dom_w),
+                                    (bb_y0 + dom_h) * (th as f64 / dom_h),
                                 ];
+                                let mut tile_shape_acc = if need_tile_shape {
+                                    Some(vec![0u8; (tw as usize) * (th as usize)])
+                                } else {
+                                    None
+                                };
+                                for cy in (1 - copies_y)..=0 {
+                                for cx in (1 - copies_x)..=0 {
+                                let copy_ctm = mat_mul(
+                                    [1.0, 0.0, 0.0, 1.0, cx as f64 * x_step, cy as f64 * y_step],
+                                    tile_ctm,
+                                );
+                                let copy_clip = if wrap_x || wrap_y {
+                                    let (ax, ay) = mat_transform_point(copy_ctm, bb_x0, bb_y0);
+                                    let (bx, by) = mat_transform_point(copy_ctm, bb_x1, bb_y1);
+                                    let (rx0, rx1) = (ax.min(bx), ax.max(bx));
+                                    let (ry0, ry1) = (ay.min(by), ay.max(by));
+                                    if rx1 <= 0.0 || ry1 <= 0.0 || rx0 >= tw as f64 || ry0 >= th as f64 {
+                                        continue;
+                                    }
+                                    if rx0 <= 0.0 && ry0 <= 0.0 && rx1 >= tw as f64 && ry1 >= th as f64 {
+                                        None
+                                    } else {
+                                        Some(Arc::new(ClipMask::from_rect(tw, th, rx0, ry0, rx1, ry1)))
+                                    }
+                                } else {
+                                    None
+                                };
                                 let mut gs = GraphicsState {
-                                    ctm: tile_ctm,
-                                    clip: None,
+                                    ctm: copy_ctm,
+                                    clip: copy_clip,
                                     fill_alpha: 1.0,
                                     stroke_alpha: 1.0,
                                     blend_mode: BlendMode::Normal,
@@ -4726,7 +4811,7 @@ form_pixels: self.form_pixels,
                                 let mut sub = Interpreter {
                                     doc: self.doc,
                                     pixmap: &mut tile_pix,
-                                    initial_ctm: tile_ctm,
+                                    initial_ctm: copy_ctm,
                                     gstate: gs,
                                     gstate_stack: Vec::new(),
                                     current_path: Path::new(),
@@ -4766,11 +4851,7 @@ form_pixels: self.form_pixels,
                                     knockout: false,
                                     group_backdrop: None,
                                     group_alpha: None,
-                                    group_shape: if need_tile_shape {
-                                        Some(vec![0u8; (tw as usize) * (th as usize)])
-                                    } else {
-                                        None
-                                    },
+                                    group_shape: tile_shape_acc.take(),
                                     active_forms: self.active_forms.clone(),
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
@@ -4783,7 +4864,16 @@ form_pixels: self.form_pixels,
         self.form_pixels = sub.form_pixels;
                                 self.smask_calls = sub.smask_calls;
                                 self.glyph_draws = sub.glyph_draws;
-                                let sh_arc = sub.group_shape.map(Arc::new);
+                                tile_shape_acc = sub.group_shape;
+                                if self.op_count > self.limits.max_content_ops {
+                                    break;
+                                }
+                                }
+                                if self.op_count > self.limits.max_content_ops {
+                                    break;
+                                }
+                                }
+                                let sh_arc = tile_shape_acc.map(Arc::new);
                                 let arc = Arc::new(tile_pix);
                                 if let Some(r) = pat_ref {
                                     if self.form_cache.pattern_tile.len() < 128 {
@@ -4808,7 +4898,7 @@ form_pixels: self.form_pixels,
                                     ) {
                                         tmp.draw_tiled_pixmap(
                                             &tile_pix,
-                                            [bb_x0, bb_y0, bb_x1, bb_y1],
+                                            [bb_x0, bb_y0, bb_x0 + dom_w, bb_y0 + dom_h],
                                             x_step,
                                             y_step,
                                             base_ctm,
@@ -4839,7 +4929,7 @@ form_pixels: self.form_pixels,
                                                 ) {
                                                     sh_pix.draw_tiled_pixmap(
                                                         &sh_tile,
-                                                        [bb_x0, bb_y0, bb_x1, bb_y1],
+                                                        [bb_x0, bb_y0, bb_x0 + dom_w, bb_y0 + dom_h],
                                                         x_step,
                                                         y_step,
                                                         base_ctm,
@@ -4878,7 +4968,7 @@ form_pixels: self.form_pixels,
                                 } else {
                                     self.pixmap.draw_tiled_pixmap(
                                         &tile_pix,
-                                        [bb_x0, bb_y0, bb_x1, bb_y1],
+                                        [bb_x0, bb_y0, bb_x0 + dom_w, bb_y0 + dom_h],
                                         x_step,
                                         y_step,
                                         base_ctm,
@@ -7346,6 +7436,14 @@ form_pixels: self.form_pixels,
 
         self.gstate.ctm = mat_mul(form_mat, self.gstate.ctm);
         let form_initial_ctm = self.gstate.ctm;
+        // Inherited pattern colours stay anchored where they were selected (§8.7.3.1).
+        for ctx in [&mut self.gstate.fill_pattern_ctx, &mut self.gstate.stroke_pattern_ctx] {
+            if let Some(c) = ctx.as_ref() {
+                if let Some(r) = c.rebased(saved_initial_ctm, form_initial_ctm) {
+                    *ctx = Some(r);
+                }
+            }
+        }
         self.initial_ctm = form_initial_ctm;
         self.res_scope = form_scope;
 
@@ -7524,6 +7622,18 @@ form_pixels: self.form_pixels,
                         let mut sh = hash_f64_slice(&saved.fill_color, 0x1234_5678);
                         sh = hash_f64_slice(&saved.stroke_color, sh);
                         sh = hash_f64_slice(&[saved.stroke.width], sh);
+                        for (pat, ctx) in [
+                            (&saved.fill_pattern, &self.gstate.fill_pattern_ctx),
+                            (&saved.stroke_pattern, &self.gstate.stroke_pattern_ctx),
+                        ] {
+                            if let (Some(name), Some(c)) = (pat, ctx) {
+                                let mut nb: Vec<f64> = name.bytes().map(f64::from).collect();
+                                if let Some(r) = c.obj.as_ref().and_then(|o| o.as_ref()) {
+                                    nb.extend([f64::from(r.num), f64::from(r.gen)]);
+                                }
+                                sh = hash_f64_slice(&c.anchor_rel, hash_f64_slice(&nb, sh ^ 0x9A77));
+                            }
+                        }
                         if align {
                             sh = hash_f64_slice(
                                 &[(sub_px[0] * 16.0).round(), (sub_px[1] * 16.0).round()],
@@ -7543,6 +7653,8 @@ form_pixels: self.form_pixels,
                                 by1 * (th as f64 / bh),
                             ];
                             let mut inherited = saved.clone();
+                            inherited.fill_pattern_ctx = self.gstate.fill_pattern_ctx.clone();
+                            inherited.stroke_pattern_ctx = self.gstate.stroke_pattern_ctx.clone();
                             inherited.ctm = render_ctm;
                             inherited.clip = None;
                             inherited.smask = None;
@@ -7834,6 +7946,8 @@ form_pixels: self.form_pixels,
                     let shifted_ctm = mat_mul(self.gstate.ctm, shift);
                     let shifted_initial = mat_mul(form_initial_ctm, shift);
                     let mut inherited = saved.clone();
+                    inherited.fill_pattern_ctx = self.gstate.fill_pattern_ctx.clone();
+                    inherited.stroke_pattern_ctx = self.gstate.stroke_pattern_ctx.clone();
                     inherited.ctm = shifted_ctm;
                     inherited.clip = None;
                     inherited.smask = None;
