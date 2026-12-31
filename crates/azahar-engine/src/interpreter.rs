@@ -35,8 +35,13 @@ const FORM_GROUP_OVERSAMPLE: f64 = 4.0;
 const FORM_GROUP_MIN_TEX: f64 = 512.0;
 const FORM_GROUP_MAX_OVER: f64 = 32.0;
 const FORM_GROUP_MAX_DIM: f64 = 2048.0;
+/// The same for groups whose resources blend non-linearly (blend modes, soft masks): a blend
+/// of resampled averages is not the average of the blend, so they keep finer textures.
+const FORM_GROUP_BLEND_OVERSAMPLE: f64 = 8.0;
+const FORM_GROUP_BLEND_MIN_TEX: f64 = 4096.0;
+const FORM_GROUP_BLEND_MAX_DIM: f64 = 4096.0;
 const MAX_FORM_PIX_ENTRIES: usize = 512;
-const MAX_FORM_PIX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FORM_PIX_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
 const MAX_SMASK_CALLS: usize = 4096;
 const MAX_GLYPH_DRAWS: usize = 100_000;
@@ -7769,6 +7774,34 @@ form_pixels: self.form_pixels,
 
     /// True when every XObject in `res` is a transparency-group form, i.e. the group's
     /// content is built by placing other groups (nested-group DAGs such as fractals).
+    /// Whether `res` has an ExtGState with a non-Normal blend mode or a soft mask: blending
+    /// a group's resampled average is then not the average of the blended group (§11.3.5).
+    fn res_blends_nonlinearly(&self, res: Option<&Dict>) -> bool {
+        let Some(gs) = res
+            .and_then(|r| r.get("ExtGState"))
+            .and_then(|o| self.doc.resolve(o).ok())
+        else {
+            return false;
+        };
+        let Some(gs) = gs.as_dict() else {
+            return false;
+        };
+        gs.len() <= 64
+            && gs.values().any(|v| {
+                self.doc.resolve(v).ok().is_some_and(|o| {
+                    o.as_dict().is_some_and(|d| {
+                        d.get("BM").is_some_and(|bm| {
+                            let name = match bm {
+                                PdfObject::Array(a) => a.first().and_then(|n| n.as_name()),
+                                other => other.as_name(),
+                            };
+                            !matches!(name, Some("Normal") | Some("Compatible") | None)
+                        }) || d.get("SMask").is_some_and(|m| m.as_name() != Some("None"))
+                    })
+                })
+            })
+    }
+
     fn places_only_group_forms(&self, res: Option<&Dict>) -> bool {
         let Some(xo) = res
             .and_then(|r| r.get("XObject"))
@@ -8168,22 +8201,34 @@ form_pixels: self.form_pixels,
                     let bh = by1 - by0;
                     let px = ctm[0].hypot(ctm[1]) * bw;
                     let py = ctm[2].hypot(ctm[3]) * bh;
+                    let blends = oversample && self.res_blends_nonlinearly(form_res_owned.as_deref());
+                    let (over_k, min_tex, group_max_dim) = if blends {
+                        (FORM_GROUP_BLEND_OVERSAMPLE, FORM_GROUP_BLEND_MIN_TEX, FORM_GROUP_BLEND_MAX_DIM)
+                    } else {
+                        (FORM_GROUP_OVERSAMPLE, FORM_GROUP_MIN_TEX, FORM_GROUP_MAX_DIM)
+                    };
                     let over = if oversample {
-                        (FORM_GROUP_OVERSAMPLE / cur_over)
-                            .max(FORM_GROUP_MIN_TEX / px.max(py).max(1e-9))
+                        (over_k / cur_over)
+                            .max(min_tex / px.max(py).max(1e-9))
                             .clamp(1.0, FORM_GROUP_MAX_OVER)
                     } else {
                         1.0
                     };
-                    let sx = px * over;
-                    let sy = py * over;
                     let max_dim = if non_group_cacheable {
                         1536.0
                     } else if oversample {
-                        FORM_GROUP_MAX_DIM
+                        group_max_dim
                     } else {
                         1024.0
                     };
+                    // A group too big for full oversampling still gets as much as fits.
+                    let over = if oversample && px.max(py) * over > max_dim {
+                        (max_dim / px.max(py).max(1e-9)).min(over).max(1.0)
+                    } else {
+                        over
+                    };
+                    let sx = px * over;
+                    let sy = py * over;
                     if sx <= max_dim && sy <= max_dim {
                         let quant = |v: f64| -> u32 {
                             if (non_group_cacheable && axis_aligned_pos) || align {

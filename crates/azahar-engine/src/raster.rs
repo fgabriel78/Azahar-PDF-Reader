@@ -3318,6 +3318,17 @@ impl Pixmap {
         let downscale = (src_dx > 1.35 || src_dy > 1.35) && iw > 1 && ih > 1;
         let half_du = 0.5 * (inv[0].abs() + inv[2].abs());
         let half_dv = 0.5 * (inv[1].abs() + inv[3].abs());
+        // A rotated/skewed pixel's source footprint is not a box: its bounding box would blur
+        // (twice the area at 45°). Average point samples over the device pixel square instead.
+        let rot_ss = if downscale
+            && (inv[1].abs() + inv[2].abs()) > 1e-3 * (inv[0].abs() + inv[3].abs())
+        {
+            let tx = (inv[0] * iw as f64).hypot(inv[1] * ih as f64);
+            let ty = (inv[2] * iw as f64).hypot(inv[3] * ih as f64);
+            (tx.max(ty).ceil() as usize).clamp(2, 16)
+        } else {
+            0
+        };
 
         let paint_row = |y: usize, row_data: &mut [u8]| {
             let row_off = y * w;
@@ -3330,7 +3341,76 @@ impl Pixmap {
                 let ca = ca_u8 as f32 / 255.0;
                 let px = x as f64 + 0.5;
                 let (u, v) = mat_transform_point(inv, px, py);
-                let (sr, sg, sb, sa_img) = if downscale {
+                let (sr, sg, sb, sa_img) = if rot_ss > 0 {
+                    let n = rot_ss;
+                    let off = x * 4;
+                    let bd = [
+                        row_data[off] as f32 / 255.0,
+                        row_data[off + 1] as f32 / 255.0,
+                        row_data[off + 2] as f32 / 255.0,
+                        row_data[off + 3] as f32 / 255.0,
+                    ];
+                    let blend_each = mode != BlendMode::Normal;
+                    let mut acc = [0.0f32; 4];
+                    let mut hits = 0usize;
+                    for j in 0..n {
+                        let sy = y as f64 + (j as f64 + 0.5) / n as f64;
+                        for i in 0..n {
+                            let sx = x as f64 + (i as f64 + 0.5) / n as f64;
+                            let (su, sv) = mat_transform_point(inv, sx, sy);
+                            if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
+                                continue;
+                            }
+                            let tx = ((su * iw as f64) as usize).min(iw - 1);
+                            let ty = (((1.0 - sv) * ih as f64) as usize).min(ih - 1);
+                            let ioff = (ty * iw + tx) * 4;
+                            let a_s = src_data[ioff + 3] as f32 / 255.0;
+                            let src = [
+                                src_data[ioff] as f32 / 255.0,
+                                src_data[ioff + 1] as f32 / 255.0,
+                                src_data[ioff + 2] as f32 / 255.0,
+                            ];
+                            hits += 1;
+                            if blend_each {
+                                let o = blend_pixel(bd, src, a_s * alpha * ca, mode);
+                                acc[0] += o[0] * o[3];
+                                acc[1] += o[1] * o[3];
+                                acc[2] += o[2] * o[3];
+                                acc[3] += o[3];
+                            } else {
+                                acc[0] += src[0] * a_s;
+                                acc[1] += src[1] * a_s;
+                                acc[2] += src[2] * a_s;
+                                acc[3] += a_s;
+                            }
+                        }
+                    }
+                    if hits == 0 {
+                        continue;
+                    }
+                    let total = (n * n) as f32;
+                    if blend_each {
+                        // Samples outside the image keep the backdrop (§11.3.5: blend, then average).
+                        let rest = total - hits as f32;
+                        for k in 0..3 {
+                            acc[k] += bd[k] * bd[3] * rest;
+                        }
+                        acc[3] += bd[3] * rest;
+                        let out_a = acc[3] / total;
+                        if out_a > 0.0 {
+                            for k in 0..3 {
+                                row_data[off + k] =
+                                    (acc[k] / acc[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        row_data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        continue;
+                    }
+                    if acc[3] <= 0.0005 {
+                        continue;
+                    }
+                    (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], acc[3] / total)
+                } else if downscale {
                     if u + half_du <= 0.0
                         || u - half_du >= 1.0
                         || v + half_dv <= 0.0
@@ -3351,6 +3431,79 @@ impl Pixmap {
                     let v1 = (v_hi.ceil() as usize).clamp(v0 + 1, ih);
                     let step_x = ((u1 - u0) / 8).max(1);
                     let step_y = ((v1 - v0) / 8).max(1);
+                    if mode != BlendMode::Normal {
+                        // A non-linear blend of the footprint's mean colour is not the mean of
+                        // the blended texels (ISO 32000 §11.3.5): blend each texel with the
+                        // backdrop and average the results.
+                        let off = x * 4;
+                        let bd = [
+                            row_data[off] as f32 / 255.0,
+                            row_data[off + 1] as f32 / 255.0,
+                            row_data[off + 2] as f32 / 255.0,
+                            row_data[off + 3] as f32 / 255.0,
+                        ];
+                        let mut acc = [0.0f32; 4];
+                        let mut total_w = 0.0f32;
+                        let mut sy = v0;
+                        while sy < v1 {
+                            let wy = if step_y == 1 {
+                                ((sy + 1) as f64).min(v_hi) - (sy as f64).max(v_lo)
+                            } else {
+                                1.0
+                            }
+                            .max(0.0) as f32;
+                            let rb = sy * iw;
+                            let mut sx = u0;
+                            while sx < u1 {
+                                let wx = if step_x == 1 {
+                                    ((sx + 1) as f64).min(u_hi) - (sx as f64).max(u_lo)
+                                } else {
+                                    1.0
+                                }
+                                .max(0.0) as f32;
+                                let wt = wx * wy;
+                                let ioff = (rb + sx) * 4;
+                                let src = [
+                                    src_data[ioff] as f32 / 255.0,
+                                    src_data[ioff + 1] as f32 / 255.0,
+                                    src_data[ioff + 2] as f32 / 255.0,
+                                ];
+                                let a_s = src_data[ioff + 3] as f32 / 255.0 * alpha * ca;
+                                let o = blend_pixel(bd, src, a_s, mode);
+                                acc[0] += o[0] * o[3] * wt;
+                                acc[1] += o[1] * o[3] * wt;
+                                acc[2] += o[2] * o[3] * wt;
+                                acc[3] += o[3] * wt;
+                                total_w += wt;
+                                sx += step_x;
+                            }
+                            sy += step_y;
+                        }
+                        if total_w <= 0.0 {
+                            continue;
+                        }
+                        let foot_area = if step_x == 1 && step_y == 1 {
+                            ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                        } else {
+                            total_w
+                        }
+                        .max(total_w);
+                        // The part of the footprint outside the image keeps the backdrop.
+                        let rest = foot_area - total_w;
+                        for (k, a) in acc.iter_mut().enumerate().take(3) {
+                            *a += bd[k] * bd[3] * rest;
+                        }
+                        acc[3] += bd[3] * rest;
+                        let out_a = acc[3] / foot_area;
+                        if out_a > 0.0 {
+                            for k in 0..3 {
+                                row_data[off + k] =
+                                    (acc[k] / acc[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        row_data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        continue;
+                    }
                     let mut acc_r = 0.0f32;
                     let mut acc_g = 0.0f32;
                     let mut acc_b = 0.0f32;
