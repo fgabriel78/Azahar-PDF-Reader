@@ -28,6 +28,26 @@ pub fn is_whitespace(b: u8) -> bool {
     CHAR_CLASS[b as usize] == 1
 }
 
+/// Index of the first non-whitespace byte in `data[pos..end]` (or `end`). Long runs of
+/// whitespace (megabytes of padding in hostile streams) are skipped 32 bytes at a time with a
+/// branchless test the compiler can vectorise.
+#[inline]
+pub fn skip_whitespace(data: &[u8], mut pos: usize, end: usize) -> usize {
+    #[inline(always)]
+    fn ws(c: u8) -> bool {
+        // NUL, TAB, LF, FF, CR (bits 0, 9, 10, 12, 13) or space.
+        (c == b' ') | ((c <= 13) & ((0x3601u16 >> (c & 15)) & 1 != 0))
+    }
+    let end = end.min(data.len());
+    while pos < end && is_whitespace(data[pos]) {
+        pos += 1;
+        while pos + 32 <= end && data[pos..pos + 32].iter().fold(true, |a, &c| a & ws(c)) {
+            pos += 32;
+        }
+    }
+    pos
+}
+
 #[inline(always)]
 pub fn is_delimiter(b: u8) -> bool {
     CHAR_CLASS[b as usize] == 2
@@ -741,4 +761,29 @@ fn parse_number(raw: &[u8]) -> Option<Token> {
         return Some(Token::Real(f64::MAX / 2.0));
     }
     None
+}
+
+#[cfg(test)]
+mod skip_whitespace_tests {
+    use super::skip_whitespace;
+
+    #[test]
+    fn skips_long_mixed_runs_and_respects_bounds() {
+        let mut data = b" \t\r\n\x0c\0".repeat(20);
+        data.extend_from_slice(b"q");
+        let q = data.len() - 1;
+        assert_eq!(skip_whitespace(&data, 0, data.len()), q);
+        assert_eq!(skip_whitespace(&data, 0, 50), 50);
+        assert_eq!(skip_whitespace(&data, q, data.len()), q);
+        // A non-whitespace byte inside a 32-byte chunk stops the skip exactly there.
+        let mut d2 = vec![b' '; 100];
+        d2[70] = b'/';
+        assert_eq!(skip_whitespace(&d2, 0, d2.len()), 70);
+        // Bytes the chunk test must not mistake for whitespace (11 = VT, 29 = 13 + 16).
+        let mut d3 = vec![b' '; 64];
+        d3[40] = 11;
+        assert_eq!(skip_whitespace(&d3, 0, d3.len()), 40);
+        d3[40] = 29;
+        assert_eq!(skip_whitespace(&d3, 0, d3.len()), 40);
+    }
 }
