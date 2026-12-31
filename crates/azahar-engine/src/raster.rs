@@ -114,9 +114,11 @@ impl CachedGlyphMask {
         let mut alpha = vec![0u8; gw * gh];
         let mut cov = vec![0.0f32; gw];
         let mut xings = Vec::with_capacity(32);
+        let order = ActiveEdges::sorted_order(&edges);
+        let mut active = ActiveEdges::new(&edges, &order, 0);
         for y in 0..gh {
             cov.fill(0.0);
-            rasterize_row_coverage_buf(&edges, y, 0, gw, FillRule::NonZero, &mut cov, &mut xings);
+            rasterize_row_coverage_indexed(&edges, active.advance(y), y, 0, gw, FillRule::NonZero, &mut cov, &mut xings);
             let row = &mut alpha[y * gw..(y + 1) * gw];
             for (dst, &c) in row.iter_mut().zip(cov.iter()) {
                 if c > 0.0 {
@@ -1989,78 +1991,29 @@ impl Pixmap {
             return;
         }
 
-        // Bucket edges into vertical bands when edge count is moderate (1024..2048).
         const BAND_H: usize = 16;
-        let use_buckets = edges.len() >= 1024 && row_count >= BAND_H;
-        let n_bands = (row_count + BAND_H - 1) / BAND_H;
-        let band_buckets: Vec<Vec<usize>> = if use_buckets {
-            let mut b = vec![Vec::new(); n_bands];
-            for (ei, e) in edges.iter().enumerate() {
-                let b0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / BAND_H;
-                let b1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / BAND_H)
-                    .min(n_bands - 1);
-                for slot in &mut b[b0.min(n_bands - 1)..=b1] {
-                    slot.push(ei);
-                }
-            }
-            b
-        } else {
-            Vec::new()
-        };
+        let order = ActiveEdges::sorted_order(edges);
 
         let start_byte = y_min * w * 4;
         let end_byte = y_max * w * 4;
         let slice = &mut self.data[start_byte..end_byte];
-        let parallel = !track_group
-            && row_count >= 48
-            && (edges.len() >= 48 || row_count.saturating_mul(x_max - x_min) >= 32_768);
-        let parallel_ga = group_alpha.is_some()
-            && group_shape.is_none()
-            && row_count >= 48
-            && (edges.len() >= 48 || row_count.saturating_mul(x_max - x_min) >= 32_768);
-        if use_buckets && !track_group {
-            slice
-                .par_chunks_mut(w * 4 * BAND_H)
-                .enumerate()
-                .for_each(|(bi, band_data)| {
-                    let idxs = &band_buckets[bi];
-                    if idxs.is_empty() {
-                        return;
-                    }
-                    let mut cov = vec![0.0f32; x_max - x_min];
-                    let mut xings = Vec::with_capacity(64);
-                    for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
-                        let y = y_min + bi * BAND_H + dy;
-                        cov.fill(0.0);
-                        rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
-                        composite_row_cov(
-                            y,
-                            w,
-                            x_min,
-                            &cov,
-                            row_data,
-                            clip_slice,
-                            color_rgb,
-                            alpha,
-                            blend_mode,
-                            knockout,
-                            backdrop,
-                            None,
-                            None,
-                        );
-                    }
-                });
-        } else if parallel {
+        // With the active-edge list a row costs about its width plus the edges crossing it, so
+        // small shapes (glyphs, stroked glyph outlines) finish faster than a thread-pool round trip.
+        let big_enough = row_count >= 48 && row_count.saturating_mul(x_max - x_min) >= 32_768;
+        let parallel = !track_group && big_enough;
+        let parallel_ga = group_alpha.is_some() && group_shape.is_none() && big_enough;
+        if parallel {
             slice
                 .par_chunks_mut(w * 4 * BAND_H)
                 .enumerate()
                 .for_each(|(bi, band_data)| {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
+                    let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
                     for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
                         let y = y_min + bi * BAND_H + dy;
                         cov.fill(0.0);
-                        rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
+                        rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
                         composite_row_cov(
                             y,
                             w,
@@ -2088,6 +2041,7 @@ impl Pixmap {
                 .for_each(|(bi, (band_data, ga_band))| {
                     let mut cov = vec![0.0f32; x_max - x_min];
                     let mut xings = Vec::with_capacity(64);
+                    let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
                     for (dy, (row_data, ga_row)) in band_data
                         .chunks_mut(w * 4)
                         .zip(ga_band.chunks_mut(w))
@@ -2095,14 +2049,7 @@ impl Pixmap {
                     {
                         let y = y_min + bi * BAND_H + dy;
                         cov.fill(0.0);
-                        if use_buckets {
-                            let idxs = &band_buckets[bi];
-                            if !idxs.is_empty() {
-                                rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
-                            }
-                        } else {
-                            rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
-                        }
+                        rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
                         composite_row_cov(
                             y,
                             w,
@@ -2123,18 +2070,12 @@ impl Pixmap {
         } else {
             let mut cov = vec![0.0f32; x_max - x_min];
             let mut xings = Vec::with_capacity(32);
+            let mut active = ActiveEdges::new(edges, &order, y_min);
             for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
                 let y = y_min + dy;
                 let row_off = y * w;
                 cov.fill(0.0);
-                if use_buckets {
-                    let idxs = &band_buckets[dy / BAND_H];
-                    if !idxs.is_empty() {
-                        rasterize_row_coverage_indexed(&edges, idxs, y, x_min, x_max, rule, &mut cov, &mut xings);
-                    }
-                } else {
-                    rasterize_row_coverage_buf(&edges, y, x_min, x_max, rule, &mut cov, &mut xings);
-                }
+                rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
                 let ga_row = group_alpha
                     .as_deref_mut()
                     .and_then(|s| s.get_mut(row_off..row_off + w));
@@ -6782,31 +6723,42 @@ fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {
 }
 
 /// 4× vertical supersampled analytic scanline rasterizer (reusing caller buffers).
-fn rasterize_row_coverage_buf(
-    edges: &[Edge],
-    y: usize,
-    x_min: usize,
-    x_max: usize,
-    rule: FillRule,
-    out_cov: &mut [f32],
-    xings: &mut Vec<(f64, i32)>,
-) {
-    const SAMPLES_Y: usize = 4;
-    for sy in 0..SAMPLES_Y {
-        let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES_Y as f64;
-        xings.clear();
-        for e in edges {
-            if fy >= e.y0 && fy < e.y1 {
-                let x = e.x0 + (fy - e.y0) * e.inv_slope;
-                xings.push((x, e.dir));
-            }
-        }
-        accumulate_xings(xings, x_min, x_max, rule, out_cov, 1.0 / SAMPLES_Y as f32);
+/// Scanline active-edge list: the edges that can cross row `y` (`y0 < y + 1` and `y1 > y`), so
+/// each row only tests nearby edges instead of the whole path.
+struct ActiveEdges<'a> {
+    edges: &'a [Edge],
+    order: &'a [usize],
+    next: usize,
+    active: Vec<usize>,
+}
+
+impl<'a> ActiveEdges<'a> {
+    /// Indices of the edges sorted by top `y0`; edges with a NaN bound can never be hit and are dropped.
+    fn sorted_order(edges: &[Edge]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..edges.len()).filter(|&i| !edges[i].y0.is_nan() && !edges[i].y1.is_nan()).collect();
+        order.sort_by(|&a, &b| edges[a].y0.total_cmp(&edges[b].y0));
+        order
     }
-    for c in out_cov.iter_mut() {
-        if *c > 1.0 {
-            *c = 1.0;
+
+    fn new(edges: &'a [Edge], order: &'a [usize], y_start: usize) -> Self {
+        let next = order.partition_point(|&i| edges[i].y0 < y_start as f64);
+        let active = order[..next].iter().copied().filter(|&i| edges[i].y1 > y_start as f64).collect();
+        Self { edges, order, next, active }
+    }
+
+    /// Edges overlapping row `y`; rows must be visited in increasing order.
+    fn advance(&mut self, y: usize) -> &[usize] {
+        let (top, bottom) = ((y + 1) as f64, y as f64);
+        while let Some(&i) = self.order.get(self.next) {
+            if self.edges[i].y0 >= top {
+                break;
+            }
+            self.active.push(i);
+            self.next += 1;
         }
+        let edges = self.edges;
+        self.active.retain(|&i| edges[i].y1 > bottom);
+        &self.active
     }
 }
 
