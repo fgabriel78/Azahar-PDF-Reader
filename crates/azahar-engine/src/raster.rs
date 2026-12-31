@@ -4160,6 +4160,14 @@ struct KoGlyph {
     alpha: f32,
 }
 
+/// A glyph mask still to be rasterized, with the layer glyphs (index, origin, window) using it.
+struct KoPending {
+    key: GlyphKey,
+    outline: Arc<Path>,
+    lin: [f64; 4],
+    uses: Vec<(usize, (i32, i32), [i64; 4])>,
+}
+
 /// State of a knockout text object (ISO 32000 §9.3.8, `/TK true`): each glyph is composited over
 /// the backdrop the text object started with, not over the glyphs before it. Glyphs painted at
 /// once save that backdrop in `tiles`; translucent fills wait in a layer and are composited
@@ -4171,11 +4179,25 @@ pub struct TextKnockout {
     layer_clip: Option<Arc<ClipMask>>,
     masks: std::collections::HashMap<(GlyphKey, Option<(i32, i32)>), Arc<RunMask>>,
     masks_bytes: usize,
+    /// Masks the layer needs that are rasterized together, in parallel, before compositing.
+    pending: Vec<KoPending>,
+    pending_index: std::collections::HashMap<GlyphKey, usize>,
+    placeholder: Option<Arc<RunMask>>,
 }
 
 impl TextKnockout {
     const MASK_BUDGET: usize = 48 << 20;
-    const BAND_PIXELS: usize = 1 << 20;
+    const BAND_PIXELS: usize = 1 << 16;
+    const MAX_PENDING: usize = 256;
+
+    /// Prepares a finished text object's state for the next one, keeping the glyph masks.
+    pub fn reset(&mut self) {
+        self.tiles.tiles.clear();
+        self.layer.clear();
+        self.layer_clip = None;
+        self.pending.clear();
+        self.pending_index.clear();
+    }
 
     pub fn tiles_mut(&mut self) -> &mut BackdropTiles {
         &mut self.tiles
@@ -4205,24 +4227,19 @@ impl TextKnockout {
         let at = (fx as i32, fy as i32);
         let key: GlyphKey = (key.0, key.1, key.2, key.3, sub_x, sub_y);
         let found = self.masks.get(&(key, None)).or_else(|| self.masks.get(&(key, Some(at)))).cloned();
-        let mask = match found {
-            Some(m) => m,
+        let window = [-fx, -fy, i64::from(pix.width) - fx, i64::from(pix.height) - fy];
+        let (mask, pending_outline) = match found {
+            Some(m) => (m, None),
+            None if self.pending_index.contains_key(&key) => (self.placeholder(), None),
             None => {
-                let window = [-fx, -fy, i64::from(pix.width) - fx, i64::from(pix.height) - fy];
-                let (m, clipped) = RunMask::rasterize(&outline(), lin, sub_x, sub_y, window);
-                let m = Arc::new(m);
-                let bytes = m.bytes();
-                if self.masks_bytes + bytes > Self::MASK_BUDGET {
-                    self.flush(pix);
-                    self.masks.clear();
-                    self.masks_bytes = 0;
+                let outline = outline();
+                if outline.is_empty() {
+                    return;
                 }
-                self.masks_bytes += bytes;
-                self.masks.insert((key, clipped.then_some(at)), Arc::clone(&m));
-                m
+                (self.placeholder(), Some(outline))
             }
         };
-        if mask.runs.is_empty() {
+        if mask.runs.is_empty() && !Arc::ptr_eq(&mask, &self.placeholder()) {
             return;
         }
         let same_clip = match (&self.layer_clip, &clip) {
@@ -4236,7 +4253,73 @@ impl TextKnockout {
         if self.layer.is_empty() {
             self.layer_clip = clip;
         }
+        let gi = self.layer.len();
+        let is_pending = Arc::ptr_eq(&mask, &self.placeholder());
         self.layer.push(KoGlyph { mask, x: at.0, y: at.1, rgb, alpha: alpha.clamp(0.0, 1.0) });
+        if is_pending {
+            match (pending_outline, self.pending_index.get(&key)) {
+                (_, Some(&pi)) => self.pending[pi].uses.push((gi, at, window)),
+                (Some(outline), None) => {
+                    self.pending_index.insert(key, self.pending.len());
+                    self.pending.push(KoPending { key, outline, lin, uses: vec![(gi, at, window)] });
+                }
+                (None, None) => {}
+            }
+            if self.pending.len() >= Self::MAX_PENDING {
+                self.resolve_pending();
+            }
+        }
+    }
+
+    fn placeholder(&mut self) -> Arc<RunMask> {
+        Arc::clone(self.placeholder.get_or_insert_with(|| {
+            Arc::new(RunMask { ox: 0, oy: 0, h: 0, w: 0, rows: vec![0], runs: Vec::new(), cov: Vec::new() })
+        }))
+    }
+
+    /// Rasterizes the pending masks in parallel and hands them to their layer glyphs.
+    fn resolve_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_index.clear();
+        let raster = |p: &KoPending, window: [i64; 4]| {
+            RunMask::rasterize(&p.outline, p.lin, p.key.4, p.key.5, window)
+        };
+        let first: Vec<(RunMask, bool)> = if pending.len() >= 2 {
+            pending.par_iter().map(|p| raster(p, p.uses[0].2)).collect()
+        } else {
+            pending.iter().map(|p| raster(p, p.uses[0].2)).collect()
+        };
+        for (p, (m, clipped)) in pending.iter().zip(first) {
+            let first_at = p.uses[0].1;
+            let m = Arc::new(m);
+            self.cache_mask(p.key, clipped.then_some(first_at), &m);
+            for &(gi, at, window) in &p.uses {
+                let mask = if !clipped || at == first_at {
+                    Arc::clone(&m)
+                } else if let Some(c) = self.masks.get(&(p.key, Some(at))) {
+                    Arc::clone(c)
+                } else {
+                    let (m2, clipped2) = raster(p, window);
+                    let m2 = Arc::new(m2);
+                    self.cache_mask(p.key, clipped2.then_some(at), &m2);
+                    m2
+                };
+                self.layer[gi].mask = mask;
+            }
+        }
+    }
+
+    fn cache_mask(&mut self, key: GlyphKey, at: Option<(i32, i32)>, m: &Arc<RunMask>) {
+        let bytes = m.bytes();
+        if self.masks_bytes + bytes > Self::MASK_BUDGET {
+            self.masks.clear();
+            self.masks_bytes = 0;
+        }
+        self.masks_bytes += bytes;
+        self.masks.insert((key, at), Arc::clone(m));
     }
 
     /// Composites the queued glyphs onto `pix`.
@@ -4244,7 +4327,9 @@ impl TextKnockout {
         if self.layer.is_empty() {
             return;
         }
-        let glyphs = std::mem::take(&mut self.layer);
+        self.resolve_pending();
+        let mut glyphs = std::mem::take(&mut self.layer);
+        glyphs.retain(|g| !g.mask.runs.is_empty());
         let clip = self.layer_clip.take();
         composite_knockout_layer(pix, &glyphs, clip.as_deref(), &mut self.tiles);
         self.layer = glyphs;
@@ -4281,21 +4366,18 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
         return;
     }
     let (rw, rh) = ((rx1 - rx0) as usize, (ry1 - ry0) as usize);
-    let band = (TextKnockout::BAND_PIXELS / rw).clamp(1, rh);
     let width = pix.width as usize;
+    // Every pixel's result only depends on its own row, so bands are independent once the
+    // backdrop of the whole region is saved.
+    tiles.save(pix, [rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]);
+    let tiles: &BackdropTiles = tiles;
     const INIT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let mut acc = vec![INIT; band * rw];
-    let mut live: Vec<Vec<(u32, u32)>> = vec![Vec::new(); band];
-    let mut fresh: Vec<(u32, u32)> = Vec::new();
-    let mut by0 = ry0;
-    while by0 < ry1 {
-        let by1 = (by0 + band as i64).min(ry1);
+    let band_rows = |by0: i64, data: &mut [u8]| {
+        let by1 = by0 + (data.len() / (width * 4)) as i64;
         let rows = (by1 - by0) as usize;
-        acc[..rows * rw].fill(INIT);
-        for row in &mut live[..rows] {
-            row.clear();
-            row.push((rx0 as u32, rx1 as u32));
-        }
+        let mut acc = vec![INIT; rows * rw];
+        let mut live: Vec<Vec<(u32, u32)>> = vec![vec![(rx0 as u32, rx1 as u32)]; rows];
+        let mut fresh: Vec<(u32, u32)> = Vec::new();
         {
             let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(rx0 as usize, by0 as usize, rx1 as usize, by1 as usize));
             for g in glyphs.iter().rev() {
@@ -4383,7 +4465,6 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                 }
             }
         }
-        tiles.save(pix, [rx0 as f64, by0 as f64, rx1 as f64, by1 as f64]);
         const T: usize = BackdropTiles::SIZE;
         for y in by0 as usize..by1 as usize {
             let base = (y - by0 as usize) * rw;
@@ -4396,8 +4477,8 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                     if p[0] == 1.0 && p[1] == 0.0 && p[5] == 0.0 {
                         continue;
                     }
-                    let off = (y * width + x) * 4;
-                    let cur = [pix.data[off], pix.data[off + 1], pix.data[off + 2], pix.data[off + 3]];
+                    let off = ((y - by0 as usize) * width + x) * 4;
+                    let cur = [data[off], data[off + 1], data[off + 2], data[off + 3]];
                     let bd = tile.map_or(cur, |t| {
                         let o = ((y % T) * T + x % T) * 4;
                         [t[o], t[o + 1], t[o + 2], t[o + 3]]
@@ -4406,19 +4487,28 @@ fn composite_knockout_layer(pix: &mut Pixmap, glyphs: &[KoGlyph], clip: Option<&
                     let bd_a = f32::from(bd[3]) / 255.0;
                     let out_a = cur_a * p[0] + bd_a * p[1] + p[5];
                     if out_a <= 1e-6 {
-                        pix.data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        data[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
                         continue;
                     }
                     for k in 0..3 {
                         let v = (f32::from(cur[k]) / 255.0 * cur_a * p[0] + f32::from(bd[k]) / 255.0 * bd_a * p[1] + p[2 + k]) / out_a;
-                        pix.data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        data[off + k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
-                    pix.data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    data[off + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
                 x = chunk_end;
             }
         }
-        by0 = by1;
+    };
+    let region = &mut pix.data[ry0 as usize * width * 4..ry1 as usize * width * 4];
+    if rw * rh >= TextKnockout::BAND_PIXELS {
+        let band = (TextKnockout::BAND_PIXELS / rw).clamp(4, rh);
+        region
+            .par_chunks_mut(band * width * 4)
+            .enumerate()
+            .for_each(|(i, data)| band_rows(ry0 + (i * band) as i64, data));
+    } else {
+        band_rows(ry0, region);
     }
 }
 

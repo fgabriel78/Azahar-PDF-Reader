@@ -138,6 +138,9 @@ pub(crate) struct RenderCache {
     /// thread, keyed by image and reduced decode size, with the decoded bytes each will hold.
     jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), (PendingJpeg, usize)>,
     jpeg_prefetch_bytes: usize,
+    /// Fonts of the page being loaded on a helper thread by [`render_page_internal`]; whichever of
+    /// it and `resolve_font_object` gets to a font first loads it.
+    font_prefetch: HashMap<ObjRef, Arc<FontSlot>>,
     type3_fonts: HashMap<ObjRef, Arc<Type3Font>>,
     /// Decoded Type 3 glyph procedures, up to `TYPE3_PROC_BYTES` in total.
     type3_procs: HashMap<ObjRef, Arc<Vec<u8>>>,
@@ -440,6 +443,140 @@ fn page_res_scope(page: &PageEntry) -> u64 {
     })
 }
 
+/// A font loaded by whichever of the page's font helper and the interpreter gets to it first.
+/// Helpers (rayon workers) never wait on a slot, so a worker cannot block the jobs the
+/// interpreting thread waits for; only the interpreting thread waits for a helper's load.
+#[derive(Default)]
+pub(crate) struct FontSlot {
+    state: std::sync::Mutex<FontSlotState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+enum FontSlotState {
+    #[default]
+    Empty,
+    Loading,
+    Done(Arc<LoadedFont>),
+}
+
+/// Puts a slot claimed for loading back to `Empty` if the load unwinds.
+struct FontSlotClaim<'a>(&'a FontSlot);
+
+impl Drop for FontSlotClaim<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, FontSlotState::Loading) {
+            *st = FontSlotState::Empty;
+        }
+        self.0.ready.notify_all();
+    }
+}
+
+impl FontSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FontSlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self, font: &Arc<LoadedFont>) {
+        *self.lock() = FontSlotState::Done(Arc::clone(font));
+    }
+
+    /// Loads the font unless it is loaded or being loaded already; never waits.
+    fn try_load(&self, load: impl FnOnce() -> Arc<LoadedFont>) {
+        {
+            let mut st = self.lock();
+            if !matches!(*st, FontSlotState::Empty) {
+                return;
+            }
+            *st = FontSlotState::Loading;
+        }
+        let claim = FontSlotClaim(self);
+        let font = load();
+        self.finish(&font);
+        drop(claim);
+    }
+
+    /// The font, loading it here unless a helper already is (then waiting for it).
+    fn get_or_load(&self, load: impl FnOnce() -> Arc<LoadedFont>) -> Arc<LoadedFont> {
+        {
+            let mut st = self.lock();
+            loop {
+                match &*st {
+                    FontSlotState::Done(f) => return Arc::clone(f),
+                    // A rayon worker must not wait (the loading worker may need it); it loads its own copy.
+                    FontSlotState::Loading if rayon::current_thread_index().is_some() => {
+                        drop(st);
+                        return load();
+                    }
+                    FontSlotState::Loading => st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner()),
+                    FontSlotState::Empty => break,
+                }
+            }
+            *st = FontSlotState::Loading;
+        }
+        let claim = FontSlotClaim(self);
+        let font = load();
+        self.finish(&font);
+        drop(claim);
+        font
+    }
+
+    fn get(&self) -> Option<Arc<LoadedFont>> {
+        match &*self.lock() {
+            FontSlotState::Done(f) => Some(Arc::clone(f)),
+            _ => None,
+        }
+    }
+}
+
+/// Fonts (non-Type 3, by reference, not loaded yet) of the page's resources and of the forms it
+/// names directly, to be loaded while the content stream is interpreted.
+#[allow(clippy::type_complexity)]
+fn page_fonts_to_prefetch(
+    doc: &Document,
+    resources: &Dict,
+    loaded: &HashMap<ObjRef, Arc<LoadedFont>>,
+) -> Vec<(ObjRef, Dict, Arc<FontSlot>)> {
+    const MAX_FONTS: usize = 64;
+    let mut out: Vec<(ObjRef, Dict, Arc<FontSlot>)> = Vec::new();
+    let add_fonts = |res: &Dict, out: &mut Vec<_>| {
+        let Some(fonts) = res.get("Font").and_then(|o| doc.resolve(o).ok()) else { return };
+        let Some(fonts) = fonts.as_dict() else { return };
+        for (_, v) in fonts.iter() {
+            if out.len() >= MAX_FONTS {
+                return;
+            }
+            let Some(r) = v.as_ref() else { continue };
+            if loaded.contains_key(&r) || out.iter().any(|(o, _, _)| *o == r) {
+                continue;
+            }
+            let Ok(PdfObject::Dict(d)) = doc.resolve(v) else { continue };
+            if d.get("Subtype").and_then(|o| o.as_name()) == Some("Type3") {
+                continue;
+            }
+            out.push((r, d, Arc::new(FontSlot::default())));
+        }
+    };
+    add_fonts(resources, &mut out);
+    if let Some(xobjects) = resources.get("XObject").and_then(|o| doc.resolve(o).ok()) {
+        if let Some(xobjects) = xobjects.as_dict() {
+            for (_, v) in xobjects.iter().take(64) {
+                let Ok(PdfObject::Stream(stm)) = doc.resolve(v) else { continue };
+                if stm.dict.get("Subtype").and_then(|o| o.as_name()) != Some("Form") {
+                    continue;
+                }
+                if let Some(res) = stm.dict.get("Resources").and_then(|o| doc.resolve(o).ok()) {
+                    if let Some(res) = res.as_dict() {
+                        add_fonts(res, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn render_page_internal(
     doc: &Document,
     page: &PageEntry,
@@ -470,66 +607,99 @@ pub(crate) fn render_page_internal(
     form_cache.jpeg_prefetch.clear();
     form_cache.jpeg_prefetch_bytes = 0;
     let smask_img_cache = &mut session.smask_img_cache;
+    let fonts_ahead = if contents_sources.is_empty() {
+        Vec::new()
+    } else {
+        page_fonts_to_prefetch(doc, &page.resources, font_cache)
+    };
+    form_cache.font_prefetch = fonts_ahead.iter().map(|(r, _, cell)| (*r, Arc::clone(cell))).collect();
+    let stop_prefetch = std::sync::atomic::AtomicBool::new(false);
 
-    if !contents_sources.is_empty() {
-        let mut interp = Interpreter {
-            doc,
-            pixmap: &mut pixmap,
-            initial_ctm: base_ctm,
-            gstate: GraphicsState {
-                ctm: base_ctm,
-                ..Default::default()
-            },
-            gstate_stack: Vec::new(),
-            current_path: Path::new(),
-            pending_clip: None,
-            pending_clip_fill: None,
-            clip_batch: Vec::new(),
-            clip_batch_bbox: [0; 4],
-            text_matrix: IDENTITY_MAT,
-            text_line_matrix: IDENTITY_MAT,
-            font_cache,
-            named_font_cache: &mut named_font_cache,
-            res_scope: page_res_scope(page),
-            next_scope,
-            form_cache,
-            smask_img_cache,
-            limits: &doc.limits,
-            op_count: 0,
-            form_op_count: 0,
-            form_calls: 0,
-            form_pixels: 0,
-            smask_calls: 0,
-            smask_depth: 0,
-            glyph_draws: 0,
-            text_steps: 0,
-            image_pixels_decoded: 0,
-            depth: 0,
-            pattern_depth: 0,
-            in_pattern_mean: false,
-            in_compat: false,
-            text_clip_path: Path::new(),
-            text_fill_path: None,
-            text_backdrop: None,
-            text_ko_scan: None,
-            text_width_table: None,
-            oc_stack: Vec::new(),
-            type3_d0_mode: false,
-            type3_saw_d0: false,
-            type3_wx: None,
-            knockout: false,
-            group_backdrop: None,
-            group_alpha: None,
-            group_shape: None,
-            active_forms: Vec::new(),
-            active_patterns: Vec::new(),
-            active_type3: Vec::new(),
-            text_collector: None,
-            pending_text: Vec::new(),
-            pending_text_clip: None,
-            pending_text_ko: false,
-        };
-        let _ = interp.execute_page_contents(&contents_sources, &page.resources);
+    std::thread::scope(|scope| {
+        if !fonts_ahead.is_empty() {
+            let stop = &stop_prefetch;
+            let jobs = &fonts_ahead;
+            let spawned = std::thread::Builder::new().name("azahar-fonts".into()).spawn_scoped(scope, move || {
+                use rayon::prelude::*;
+                let fl = FontLoad { doc, limits: &doc.limits };
+                jobs.par_iter().for_each(|(_, fdict, cell)| {
+                    if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        cell.try_load(|| Arc::new(fl.load_font_dict(fdict)));
+                    }
+                });
+            });
+            if spawned.is_err() {
+                form_cache.font_prefetch.clear();
+            }
+        }
+        if !contents_sources.is_empty() {
+            let mut interp = Interpreter {
+                doc,
+                pixmap: &mut pixmap,
+                initial_ctm: base_ctm,
+                gstate: GraphicsState {
+                    ctm: base_ctm,
+                    ..Default::default()
+                },
+                gstate_stack: Vec::new(),
+                current_path: Path::new(),
+                pending_clip: None,
+                pending_clip_fill: None,
+                clip_batch: Vec::new(),
+                clip_batch_bbox: [0; 4],
+                text_matrix: IDENTITY_MAT,
+                text_line_matrix: IDENTITY_MAT,
+                font_cache,
+                named_font_cache: &mut named_font_cache,
+                res_scope: page_res_scope(page),
+                next_scope,
+                form_cache,
+                smask_img_cache,
+                limits: &doc.limits,
+                op_count: 0,
+                form_op_count: 0,
+                form_calls: 0,
+                form_pixels: 0,
+                smask_calls: 0,
+                smask_depth: 0,
+                glyph_draws: 0,
+                text_steps: 0,
+                image_pixels_decoded: 0,
+                depth: 0,
+                pattern_depth: 0,
+                in_pattern_mean: false,
+                in_compat: false,
+                text_clip_path: Path::new(),
+                text_fill_path: None,
+                text_backdrop: None,
+                ko_spare: None,
+                text_ko_scan: None,
+                text_width_table: None,
+                oc_stack: Vec::new(),
+                type3_d0_mode: false,
+                type3_saw_d0: false,
+                type3_wx: None,
+                knockout: false,
+                group_backdrop: None,
+                group_alpha: None,
+                group_shape: None,
+                active_forms: Vec::new(),
+                active_patterns: Vec::new(),
+                active_type3: Vec::new(),
+                text_collector: None,
+                pending_text: Vec::new(),
+                pending_text_clip: None,
+                pending_text_ko: false,
+            };
+            let _ = interp.execute_page_contents(&contents_sources, &page.resources);
+        }
+        stop_prefetch.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    form_cache.font_prefetch.clear();
+    for (r, _, cell) in fonts_ahead {
+        if let Some(font) = cell.get() {
+            font_cache.entry(r).or_insert(font);
+        }
     }
 
     render_annotations(
@@ -604,6 +774,7 @@ pub(crate) fn extract_page_text_internal(
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            ko_spare: None,
             text_ko_scan: None,
             text_width_table: None,
             oc_stack: Vec::new(),
@@ -861,6 +1032,7 @@ fn render_annotations(
                         text_clip_path: Path::new(),
                         text_fill_path: None,
                         text_backdrop: None,
+                        ko_spare: None,
                         text_ko_scan: None,
                         text_width_table: None,
                         oc_stack: Vec::new(),
@@ -934,6 +1106,7 @@ fn render_annotations(
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            ko_spare: None,
             text_ko_scan: None,
             text_width_table: None,
             oc_stack: Vec::new(),
@@ -1009,6 +1182,8 @@ struct Interpreter<'a> {
     text_fill_path: Option<Path>,
     /// Backdrop under the glyphs of the current knockout text object (§9.3.8).
     text_backdrop: Option<Box<TextKnockout>>,
+    /// The last text object's knockout state, kept so its glyph masks serve the next one.
+    ko_spare: Option<Box<TextKnockout>>,
     /// Where the current text object starts in the content slice (its address, length and
     /// offset), until a glyph is about to paint and decides whether it needs `text_backdrop`.
     text_ko_scan: Option<(usize, usize, usize)>,
@@ -1105,6 +1280,583 @@ fn save_mask_backdrop(ko: Option<&mut TextKnockout>, pix: &Pixmap, mask: &Cached
         let x0 = fx + f64::from(mask.ox);
         let y0 = fy + f64::from(mask.oy);
         t.tiles_mut().save(pix, [x0, y0, x0 + f64::from(mask.w), y0 + f64::from(mask.h)]);
+    }
+}
+
+/// Font loading needs only the document, so fonts can also be loaded off the interpreting thread.
+#[derive(Clone, Copy)]
+struct FontLoad<'a> {
+    doc: &'a Document,
+    limits: &'a Limits,
+}
+
+impl<'a> FontLoad<'a> {
+    fn load_simple_font(&self, fdict: &Dict, base_font: &str) -> LoadedFont {
+        let mut loaded = None;
+        let mut is_symbolic = false;
+        let mut missing_width: Option<f64> = None;
+        if let Some(desc_obj) = fdict.get("FontDescriptor") {
+            if let Ok(desc) = self.doc.resolve(desc_obj) {
+                if let Some(ddict) = desc.as_dict() {
+                    let flags = ddict.get("Flags").and_then(|o| o.as_int()).unwrap_or(0);
+                    is_symbolic = (flags & 4) != 0;
+                    missing_width = ddict.get("MissingWidth").and_then(|o| o.as_f64());
+                    if let Some(ff2) = ddict.get("FontFile2") {
+                        let ff_ref = ff2.as_ref();
+                        if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2) {
+                            if let Ok(data) =
+                                self.doc
+                                    .decode_stream_with_limit(&stm, ff_ref, 64 * 1024 * 1024)
+                            {
+                                let data = crate::font::sanitize_ttf(data);
+                                if ttf_parser::Face::parse(&data, 0).is_ok() {
+                                    loaded = Some(LoadedFont::from_embedded(data));
+                                }
+                            }
+                        }
+                    }
+                    if loaded.is_none() {
+                        if let Some(ff3) = ddict.get("FontFile3") {
+                            let ff_ref = ff3.as_ref();
+                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3) {
+                                if let Ok(data) = self.doc.decode_stream_with_limit(
+                                    &stm,
+                                    ff_ref,
+                                    64 * 1024 * 1024,
+                                ) {
+                                    let mut f = LoadedFont::default();
+                                    if let Some(cff) = crate::type1_cff::parse_cff(&data, self.limits) {
+                                        f.cff_or_t1 = Some(Arc::new(cff));
+                                        f.is_embedded = true;
+                                        loaded = Some(f);
+                                    } else if ttf_parser::Face::parse(&data, 0).is_ok() {
+                                        loaded = Some(LoadedFont::from_embedded(data));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if loaded.is_none() {
+                        if let Some(ff1) = ddict.get("FontFile") {
+                            let ff_ref = ff1.as_ref();
+                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff1) {
+                                let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
+                                let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
+                                if let Ok(data) = self.doc.decode_stream_with_limit(
+                                    &stm,
+                                    ff_ref,
+                                    64 * 1024 * 1024,
+                                ) {
+                                    let parsed = if data.starts_with(&[1, 0]) {
+                                        crate::type1_cff::parse_cff(&data, self.limits)
+                                            .or_else(|| crate::type1_cff::parse_type1(&data, len1, len2, self.limits))
+                                    } else {
+                                        crate::type1_cff::parse_type1(&data, len1, len2, self.limits)
+                                    };
+                                    if let Some(t1) = parsed {
+                                        let mut f = LoadedFont::default();
+                                        f.cff_or_t1 = Some(Arc::new(t1));
+                                        f.is_embedded = true;
+                                        loaded = Some(f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut font = loaded.unwrap_or_else(|| LoadedFont::from_standard_name(base_font));
+        font.is_symbolic = is_symbolic;
+        font.has_explicit_encoding = fdict.get("Encoding").is_some();
+        let lower_base = base_font.to_ascii_lowercase();
+        let is_dingbats = lower_base.contains("zapfdingbat") || lower_base.contains("dingbat");
+        let symbol = (!font.is_embedded && lower_base == "symbol")
+            .then_some(pdf_standard_fonts::StandardFont::Symbol);
+
+        // Determine base encoding name from /Encoding (or /BaseEncoding in an Encoding dict).
+        let enc_resolved = fdict.get("Encoding").and_then(|o| self.doc.resolve(o).ok());
+        let base_enc_name = match enc_resolved.as_ref() {
+            Some(PdfObject::Name(n)) => Some(n.as_str()),
+            Some(PdfObject::Dict(d)) => d.get("BaseEncoding").and_then(|o| o.as_name()),
+            _ => None,
+        }
+        .or_else(|| {
+            (!font.is_embedded
+                && !is_symbolic
+                && fdict.get("Subtype").and_then(|o| o.as_name()) == Some("TrueType"))
+            .then_some("StandardEncoding")
+        });
+
+        // 1. Seed base encoding names & Unicode chars.
+        if is_dingbats {
+            for b in 0..=255u8 {
+                if let Some(n) = zapf_dingbats_name(b) {
+                    font.code_names.insert(b, n.to_string());
+                }
+                if let Some(ch) = zapf_dingbats_decode(b) {
+                    font.code_to_char[b as usize] = Some(ch);
+                }
+            }
+        } else {
+            match base_enc_name {
+                Some("WinAnsiEncoding") => {
+                    for b in 0..=255u8 {
+                        font.code_to_char[b as usize] = Some(win_ansi_decode(b));
+                        if let Some(n) = win_ansi_name(b) {
+                            font.code_names.insert(b, n.to_string());
+                        }
+                    }
+                }
+                Some("MacRomanEncoding") => {
+                    for b in 0..=255u8 {
+                        let ch = mac_roman_decode(b);
+                        font.code_to_char[b as usize] = Some(ch);
+                        if b == 0xCA {
+                            font.code_names.insert(b, "space".to_string());
+                        } else if b < 0x80 {
+                            if let Some(n) = standard_encoding_name(b) {
+                                font.code_names.insert(b, n.to_string());
+                            }
+                        } else if let Some(n) = win_ansi_name(b) {
+                            let _ = n;
+                        }
+                    }
+                }
+                Some("StandardEncoding") => {
+                    for b in 0..=255u8 {
+                        if let Some(n) = standard_encoding_name(b) {
+                            font.code_names.insert(b, n.to_string());
+                            if let Some(ch) = glyph_name_to_char(n) {
+                                font.code_to_char[b as usize] = Some(ch);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(face) = symbol {
+                        if let Some(table) = face.encoding_table() {
+                            for &(b, name) in table {
+                                font.code_names.insert(b, name.to_owned());
+                                font.code_to_char[b as usize] = face.glyph_name_to_char(name);
+                            }
+                        }
+                    } else if let Some(ref cff) = font.cff_or_t1 {
+                        for (&b, name) in &cff.builtin_encoding {
+                            font.code_names.insert(b, name.clone());
+                            if let Some(ch) = glyph_name_to_char(name) {
+                                font.code_to_char[b as usize] = Some(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Apply /Differences from /Encoding dict (updating both code_names and code_to_char).
+        if let Some(enc) = enc_resolved {
+            if let Some(diffs) = enc
+                .dict_get("Differences")
+                .and_then(|o| self.doc.resolve(o).ok())
+            {
+                if let Some(arr) = diffs.as_array() {
+                    let mut cur = 0u16;
+                    for item in arr {
+                        match item {
+                            PdfObject::Int(n) => cur = (*n).clamp(0, 255) as u16,
+                            PdfObject::Name(n) => {
+                                if cur < 256 {
+                                    font.code_names.insert(cur as u8, n.clone());
+                                    font.code_to_char[cur as usize] = symbol
+                                        .and_then(|face| face.glyph_name_to_char(n))
+                                        .or_else(|| glyph_name_to_char(n));
+                                    cur += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let first_char = fdict
+            .get("FirstChar")
+            .and_then(|o| o.as_int())
+            .unwrap_or(0)
+            .max(0) as u16;
+        if let Some(widths_obj) = fdict.get("Widths") {
+            if let Ok(PdfObject::Array(widths)) = self.doc.resolve(widths_obj) {
+                // ISO 32000 Table 122: when /Widths is provided, codes outside
+                // [FirstChar, LastChar] use /MissingWidth (default 0).
+                font.default_width = missing_width.unwrap_or(0.0);
+                let mut ref_cache: HashMap<ObjRef, Option<f64>> = HashMap::new();
+                for (i, w) in widths.iter().enumerate() {
+                    let val = if let Some(v) = w.as_f64() {
+                        Some(v)
+                    } else if let Some(r) = w.as_ref() {
+                        *ref_cache.entry(r).or_insert_with(|| {
+                            self.doc.resolve(w).ok().and_then(|o| o.as_f64())
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(val) = val {
+                        font.widths.insert(first_char.saturating_add(i as u16), val);
+                    }
+                }
+            }
+        } else if let Some(mw) = missing_width {
+            font.default_width = mw;
+        }
+        font
+    }
+
+    fn load_type0_font(&self, fdict: &Dict) -> LoadedFont {
+        let base_font = fdict
+            .get("BaseFont")
+            .and_then(|o| o.as_name())
+            .unwrap_or("Helvetica");
+        let mut font = LoadedFont::from_standard_name(base_font);
+        font.is_cid = true;
+
+        let mut is_vert = false;
+        let mut vertical_widths = Vec::new();
+        let mut is_shift_jis = false;
+        let mut is_euc_jp = false;
+        let mut is_gbk_euc = false;
+        let mut is_adobe_uni_cmap = false;
+        let mut has_named_cmap = false;
+        let mut is_japan1_ordering = false;
+        let mut cjk_ordering: Option<Vec<u8>> = None;
+        let mut embedded_cmap = None;
+        let mut predefined_cmap = None;
+        if let Some(enc_obj) = fdict.get("Encoding") {
+            match self.doc.resolve(enc_obj) {
+                Ok(PdfObject::Name(n)) => {
+                    has_named_cmap = true;
+                    if !matches!(n.as_str(), "Identity-H" | "Identity-V") {
+                        predefined_cmap = crate::font::predefined_cjk_cmap(&n);
+                    }
+                    is_vert = predefined_cmap.as_ref().and_then(|cmap| cmap.vertical)
+                        .unwrap_or_else(|| n.ends_with("-V"));
+                    if n.contains("RKSJ") {
+                        is_shift_jis = true;
+                    }
+                    if n == "EUC-H" || n == "EUC-V" {
+                        is_euc_jp = true;
+                    }
+                    if n.starts_with("GBK-EUC")
+                        || n.starts_with("GBKp-EUC")
+                        || n.starts_with("GB-EUC")
+                        || n.starts_with("GBpc-EUC")
+                    {
+                        is_gbk_euc = true;
+                    }
+                    if n.starts_with("UniJIS-")
+                        || n.starts_with("UniKS-")
+                        || n.starts_with("UniGB-")
+                        || n.starts_with("UniCNS-")
+                    {
+                        is_adobe_uni_cmap = true;
+                    }
+                }
+                Ok(PdfObject::Stream(_)) => {
+                    embedded_cmap = load_cid_cmap(self.doc, enc_obj);
+                    is_vert = embedded_cmap.as_ref().and_then(|cm| cm.vertical).unwrap_or(false);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(desc_arr_obj) = fdict.get("DescendantFonts") {
+            if let Ok(PdfObject::Array(arr)) = self.doc.resolve(desc_arr_obj) {
+                if let Some(first) = arr.first() {
+                    if let Ok(sub) = self.doc.resolve(first) {
+                        if let Some(sdict) = sub.as_dict() {
+                            if let Some(csi_obj) = sdict.get("CIDSystemInfo") {
+                                if let Ok(csi) = self.doc.resolve(csi_obj) {
+                                    if let Some(ord) = csi
+                                        .dict_get("Ordering")
+                                        .and_then(|o| self.doc.resolve(o).ok())
+                                        .and_then(|o| o.as_bytes().map(|b| b.to_vec()))
+                                    {
+                                        if ord == b"Japan1" {
+                                            is_japan1_ordering = true;
+                                        }
+                                        cjk_ordering = Some(ord);
+                                    }
+                                }
+                            }
+                            let dw = sdict.get("DW").and_then(|o| o.as_f64()).unwrap_or(1000.0);
+                            let dw2 = sdict
+                                .get("DW2")
+                                .and_then(|o| self.doc.resolve(o).ok())
+                                .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                                .filter(|a| a.len() >= 2)
+                                .map(|a| {
+                                    [
+                                        a[0].as_f64().unwrap_or(880.0),
+                                        a[1].as_f64().unwrap_or(-1000.0),
+                                    ]
+                                })
+                                .unwrap_or([880.0, -1000.0]);
+                            font.default_width = dw;
+                            font.dw2 = dw2;
+                            if is_vert {
+                                if let Some(w2) = sdict.get("W2") {
+                                    vertical_widths = parse_vertical_widths(self.doc, w2);
+                                }
+                            }
+                            let mut cid_widths = HashMap::new();
+                            if let Some(w_obj) = sdict.get("W") {
+                                if let Ok(PdfObject::Array(w_arr)) = self.doc.resolve(w_obj) {
+                                    let mut ref_cache: HashMap<ObjRef, Option<f64>> = HashMap::new();
+                                    let mut idx = 0;
+                                    while idx < w_arr.len() {
+                                        let Some(c_first) = w_arr[idx].as_int() else {
+                                            idx += 1;
+                                            continue;
+                                        };
+                                        if idx + 1 >= w_arr.len() {
+                                            break;
+                                        }
+                                        if let Ok(PdfObject::Array(list)) = self.doc.resolve(&w_arr[idx + 1]) {
+                                            for (k, v) in list.iter().enumerate() {
+                                                let wf = if let Some(f) = v.as_f64() {
+                                                    Some(f)
+                                                } else if let Some(r) = v.as_ref() {
+                                                    *ref_cache.entry(r).or_insert_with(|| {
+                                                        self.doc.resolve(v).ok().and_then(|o| o.as_f64())
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(wf) = wf {
+                                                    let cid = (c_first + k as i64).clamp(0, u16::MAX as i64) as u16;
+                                                    cid_widths.insert(cid, wf);
+                                                }
+                                            }
+                                            idx += 2;
+                                        } else if idx + 2 < w_arr.len() {
+                                            let c_last = w_arr[idx + 1].as_int().or_else(|| {
+                                                self.doc.resolve(&w_arr[idx + 1]).ok().and_then(|r| r.as_int())
+                                            });
+                                            let wf = if let Some(f) = w_arr[idx + 2].as_f64() {
+                                                Some(f)
+                                            } else if let Some(r) = w_arr[idx + 2].as_ref() {
+                                                *ref_cache.entry(r).or_insert_with(|| {
+                                                    self.doc.resolve(&w_arr[idx + 2]).ok().and_then(|o| o.as_f64())
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if let (Some(c_last), Some(wf)) = (c_last, wf) {
+                                                let lo = c_first.clamp(0, u16::MAX as i64) as u16;
+                                                let hi = c_last.clamp(0, u16::MAX as i64) as u16;
+                                                for cid in lo..=hi {
+                                                    cid_widths.insert(cid, wf);
+                                                }
+                                            }
+                                            idx += 3;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            font.widths = cid_widths.clone();
+                            let cid_to_gid_map = sdict.get("CIDToGIDMap").and_then(|o| {
+                                let r = o.as_ref();
+                                if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(o) {
+                                    if let Ok(bytes) = self.doc.decode_stream(&stm, r) {
+                                        let mut table = Vec::with_capacity(bytes.len() / 2);
+                                        for ch in bytes.chunks_exact(2) {
+                                            table.push(u16::from_be_bytes([ch[0], ch[1]]));
+                                        }
+                                        return Some(table);
+                                    }
+                                }
+                                None
+                            });
+                            font.cid_to_gid = cid_to_gid_map.clone();
+                            if let Some(desc_obj) = sdict.get("FontDescriptor") {
+                                if let Ok(desc) = self.doc.resolve(desc_obj) {
+                                    if let Some(ddict) = desc.as_dict() {
+                                        if let Some(ff2) = ddict.get("FontFile2") {
+                                            let ff_ref = ff2.as_ref();
+                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2)
+                                            {
+                                                if let Ok(data) =
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
+                                                {
+                                                    let data = crate::font::sanitize_ttf(data);
+                                                    if ttf_parser::Face::parse(&data, 0).is_ok() {
+                                                        let mut emb = LoadedFont::from_embedded(data);
+                                                        emb.is_cid = true;
+                                                        emb.default_width = dw;
+                                                        emb.dw2 = dw2;
+                                                        emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
+                                                        font = emb;
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(ff3) = ddict.get("FontFile3") {
+                                            let ff_ref = ff3.as_ref();
+                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3)
+                                            {
+                                                if let Ok(data) =
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
+                                                {
+                                                    let cff = if data.starts_with(b"OTTO") {
+                                                        ttf_parser::RawFace::parse(&data, 0)
+                                                            .ok()
+                                                            .and_then(|face| face.table(ttf_parser::Tag::from_bytes(b"CFF ")))
+                                                            .and_then(|table| crate::type1_cff::parse_cff(table, self.limits))
+                                                            .filter(|font| font.is_cid)
+                                                    } else {
+                                                        crate::type1_cff::parse_cff(&data, self.limits)
+                                                    };
+                                                    if let Some(cff) = cff {
+                                                        let mut emb = LoadedFont::default();
+                                                        emb.cff_or_t1 = Some(Arc::new(cff));
+                                                        emb.is_embedded = true;
+                                                        emb.is_cid = true;
+                                                        emb.default_width = dw;
+                                                        emb.dw2 = dw2;
+                                                        emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
+                                                        font = emb;
+                                                    } else if ttf_parser::Face::parse(&data, 0).is_ok() {
+                                                        let mut emb =
+                                                            LoadedFont::from_embedded(data);
+                                                        emb.is_cid = true;
+                                                        emb.default_width = dw;
+                                                        emb.dw2 = dw2;
+                                                        emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
+                                                        font = emb;
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(ff1) = ddict.get("FontFile") {
+                                            let ff_ref = ff1.as_ref();
+                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff1)
+                                            {
+                                                let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
+                                                let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
+                                                if let Ok(data) =
+                                                    self.doc.decode_stream_with_limit(
+                                                        &stm,
+                                                        ff_ref,
+                                                        64 * 1024 * 1024,
+                                                    )
+                                                {
+                                                    let parsed = if data.starts_with(&[1, 0]) {
+                                                        crate::type1_cff::parse_cff(&data, self.limits)
+                                                            .or_else(|| {
+                                                                crate::type1_cff::parse_type1(
+                                                                    &data,
+                                                                    len1,
+                                                                    len2,
+                                                                    self.limits,
+                                                                )
+                                                            })
+                                                    } else {
+                                                        crate::type1_cff::parse_type1(
+                                                            &data,
+                                                            len1,
+                                                            len2,
+                                                            self.limits,
+                                                        )
+                                                    };
+                                                    if let Some(t1) = parsed {
+                                                        let mut emb = LoadedFont::default();
+                                                        emb.cff_or_t1 = Some(Arc::new(t1));
+                                                        emb.is_embedded = true;
+                                                        emb.is_cid = true;
+                                                        emb.default_width = dw;
+                                                        emb.dw2 = dw2;
+                                                        emb.widths = cid_widths.clone();
+                                                        emb.cid_to_gid = cid_to_gid_map.clone();
+                                                        font = emb;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !font.is_embedded {
+            if let Some(ref ord) = cjk_ordering {
+                if let Some(mut cjk) = LoadedFont::from_cjk_ordering(ord, base_font) {
+                    cjk.default_width = font.default_width;
+                    cjk.dw2 = font.dw2;
+                    cjk.widths = font.widths;
+                    cjk.cid_to_gid = font.cid_to_gid;
+                    cjk.to_unicode = font.to_unicode;
+                    font = cjk;
+                }
+            }
+        }
+        font.is_vertical = is_vert;
+        font.vertical_widths = vertical_widths;
+        font.is_shift_jis = is_shift_jis;
+        font.is_euc_jp = is_euc_jp;
+        font.is_gbk_euc = is_gbk_euc;
+        font.is_adobe_uni_cmap = is_adobe_uni_cmap;
+        font.is_adobe_japan1_cid = !font.is_embedded
+            && is_japan1_ordering
+            && !is_adobe_uni_cmap
+            && (has_named_cmap || embedded_cmap.is_some());
+        if let Some(cm) = embedded_cmap.or(predefined_cmap) {
+            font.has_embedded_cmap = true;
+            font.code_byte_lens = cm.code_byte_lens;
+            font.cid_cmap = cm.cid_ranges;
+            font.cid_notdef = cm.notdef_ranges;
+        } else if is_shift_jis {
+            // Predefined Adobe-Japan1 Shift-JIS codespace ranges (90ms-RKSJ-H/V).
+            font.code_byte_lens = vec![
+                (0x00, 0x7F, 1),
+                (0xA1, 0xDF, 1),
+                (0x8140, 0x9FFC, 2),
+                (0xE040, 0xFCFC, 2),
+            ];
+        }
+        font
+    }
+
+    /// The `LoadedFont` for a non-Type3 font dictionary, with its /ToUnicode map.
+    fn load_font_dict(&self, fdict: &Dict) -> LoadedFont {
+        let subtype = fdict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("");
+        let base_font = fdict.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("Helvetica");
+        let mut loaded = if subtype == "Type0" {
+            self.load_type0_font(fdict)
+        } else {
+            self.load_simple_font(fdict, base_font)
+        };
+        if let Some(tu) = fdict.get("ToUnicode") {
+            let tu_ref = tu.as_ref();
+            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(tu) {
+                if let Ok(bytes) = self.doc.decode_stream(&stm, tu_ref) {
+                    loaded.to_unicode = parse_tounicode_cmap(&bytes);
+                }
+            }
+        }
+        loaded
     }
 }
 
@@ -4424,6 +5176,7 @@ impl<'a> Interpreter<'a> {
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            ko_spare: None,
             text_ko_scan: None,
             text_width_table: None,
             oc_stack: Vec::new(),
@@ -4802,6 +5555,7 @@ impl<'a> Interpreter<'a> {
                                                 text_clip_path: Path::new(),
                                                 text_fill_path: None,
                                                 text_backdrop: None,
+                                                ko_spare: None,
                                                 text_ko_scan: None,
                                                 text_width_table: None,
                                                 oc_stack: Vec::new(),
@@ -5008,6 +5762,7 @@ form_pixels: self.form_pixels,
                                         text_clip_path: Path::new(),
                                         text_fill_path: None,
                                         text_backdrop: None,
+                                        ko_spare: None,
                                         text_ko_scan: None,
                                         text_width_table: None,
                                         oc_stack: Vec::new(),
@@ -5316,6 +6071,7 @@ form_pixels: self.form_pixels,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
                                     text_backdrop: None,
+                                    ko_spare: None,
                                     text_ko_scan: None,
                                     text_width_table: None,
                                     oc_stack: Vec::new(),
@@ -5574,6 +6330,7 @@ form_pixels: self.form_pixels,
                                             text_clip_path: Path::new(),
                                             text_fill_path: None,
                                             text_backdrop: None,
+                                            ko_spare: None,
                                             text_ko_scan: None,
                                             text_width_table: None,
                                             oc_stack: Vec::new(),
@@ -5994,577 +6751,22 @@ form_pixels: self.form_pixels,
                 obj: obj_ref,
             };
         }
-        let base_font = fdict
-            .get("BaseFont")
-            .and_then(|o| o.as_name())
-            .unwrap_or("Helvetica");
-        let mut loaded = if subtype == "Type0" {
-            self.load_type0_font(fdict)
-        } else {
-            self.load_simple_font(fdict, base_font)
+        let prefetched = obj_ref.and_then(|r| self.form_cache.font_prefetch.get(&r)).cloned();
+        let fl = self.font_load();
+        let arc = match prefetched {
+            Some(cell) => cell.get_or_load(|| Arc::new(fl.load_font_dict(fdict))),
+            None => Arc::new(fl.load_font_dict(fdict)),
         };
-        if let Some(tu) = fdict.get("ToUnicode") {
-            let tu_ref = tu.as_ref();
-            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(tu) {
-                if let Ok(bytes) = self.doc.decode_stream(&stm, tu_ref) {
-                    loaded.to_unicode = parse_tounicode_cmap(&bytes);
-                }
-            }
-        }
-        let arc = Arc::new(loaded);
         if let Some(r) = obj_ref {
             self.font_cache.insert(r, arc.clone());
         }
         ActiveFont::Loaded(arc)
     }
 
-    fn load_simple_font(&self, fdict: &Dict, base_font: &str) -> LoadedFont {
-        let mut loaded = None;
-        let mut is_symbolic = false;
-        let mut missing_width: Option<f64> = None;
-        if let Some(desc_obj) = fdict.get("FontDescriptor") {
-            if let Ok(desc) = self.doc.resolve(desc_obj) {
-                if let Some(ddict) = desc.as_dict() {
-                    let flags = ddict.get("Flags").and_then(|o| o.as_int()).unwrap_or(0);
-                    is_symbolic = (flags & 4) != 0;
-                    missing_width = ddict.get("MissingWidth").and_then(|o| o.as_f64());
-                    if let Some(ff2) = ddict.get("FontFile2") {
-                        let ff_ref = ff2.as_ref();
-                        if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2) {
-                            if let Ok(data) =
-                                self.doc
-                                    .decode_stream_with_limit(&stm, ff_ref, 64 * 1024 * 1024)
-                            {
-                                let data = crate::font::sanitize_ttf(data);
-                                if ttf_parser::Face::parse(&data, 0).is_ok() {
-                                    loaded = Some(LoadedFont::from_embedded(data));
-                                }
-                            }
-                        }
-                    }
-                    if loaded.is_none() {
-                        if let Some(ff3) = ddict.get("FontFile3") {
-                            let ff_ref = ff3.as_ref();
-                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3) {
-                                if let Ok(data) = self.doc.decode_stream_with_limit(
-                                    &stm,
-                                    ff_ref,
-                                    64 * 1024 * 1024,
-                                ) {
-                                    let mut f = LoadedFont::default();
-                                    if let Some(cff) = crate::type1_cff::parse_cff(&data, self.limits) {
-                                        f.cff_or_t1 = Some(Arc::new(cff));
-                                        f.is_embedded = true;
-                                        loaded = Some(f);
-                                    } else if ttf_parser::Face::parse(&data, 0).is_ok() {
-                                        loaded = Some(LoadedFont::from_embedded(data));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if loaded.is_none() {
-                        if let Some(ff1) = ddict.get("FontFile") {
-                            let ff_ref = ff1.as_ref();
-                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff1) {
-                                let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
-                                let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
-                                if let Ok(data) = self.doc.decode_stream_with_limit(
-                                    &stm,
-                                    ff_ref,
-                                    64 * 1024 * 1024,
-                                ) {
-                                    let parsed = if data.starts_with(&[1, 0]) {
-                                        crate::type1_cff::parse_cff(&data, self.limits)
-                                            .or_else(|| crate::type1_cff::parse_type1(&data, len1, len2, self.limits))
-                                    } else {
-                                        crate::type1_cff::parse_type1(&data, len1, len2, self.limits)
-                                    };
-                                    if let Some(t1) = parsed {
-                                        let mut f = LoadedFont::default();
-                                        f.cff_or_t1 = Some(Arc::new(t1));
-                                        f.is_embedded = true;
-                                        loaded = Some(f);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut font = loaded.unwrap_or_else(|| LoadedFont::from_standard_name(base_font));
-        font.is_symbolic = is_symbolic;
-        font.has_explicit_encoding = fdict.get("Encoding").is_some();
-        let lower_base = base_font.to_ascii_lowercase();
-        let is_dingbats = lower_base.contains("zapfdingbat") || lower_base.contains("dingbat");
-        let symbol = (!font.is_embedded && lower_base == "symbol")
-            .then_some(pdf_standard_fonts::StandardFont::Symbol);
-
-        // Determine base encoding name from /Encoding (or /BaseEncoding in an Encoding dict).
-        let enc_resolved = fdict.get("Encoding").and_then(|o| self.doc.resolve(o).ok());
-        let base_enc_name = match enc_resolved.as_ref() {
-            Some(PdfObject::Name(n)) => Some(n.as_str()),
-            Some(PdfObject::Dict(d)) => d.get("BaseEncoding").and_then(|o| o.as_name()),
-            _ => None,
-        }
-        .or_else(|| {
-            (!font.is_embedded
-                && !is_symbolic
-                && fdict.get("Subtype").and_then(|o| o.as_name()) == Some("TrueType"))
-            .then_some("StandardEncoding")
-        });
-
-        // 1. Seed base encoding names & Unicode chars.
-        if is_dingbats {
-            for b in 0..=255u8 {
-                if let Some(n) = zapf_dingbats_name(b) {
-                    font.code_names.insert(b, n.to_string());
-                }
-                if let Some(ch) = zapf_dingbats_decode(b) {
-                    font.code_to_char[b as usize] = Some(ch);
-                }
-            }
-        } else {
-            match base_enc_name {
-                Some("WinAnsiEncoding") => {
-                    for b in 0..=255u8 {
-                        font.code_to_char[b as usize] = Some(win_ansi_decode(b));
-                        if let Some(n) = win_ansi_name(b) {
-                            font.code_names.insert(b, n.to_string());
-                        }
-                    }
-                }
-                Some("MacRomanEncoding") => {
-                    for b in 0..=255u8 {
-                        let ch = mac_roman_decode(b);
-                        font.code_to_char[b as usize] = Some(ch);
-                        if b == 0xCA {
-                            font.code_names.insert(b, "space".to_string());
-                        } else if b < 0x80 {
-                            if let Some(n) = standard_encoding_name(b) {
-                                font.code_names.insert(b, n.to_string());
-                            }
-                        } else if let Some(n) = win_ansi_name(b) {
-                            let _ = n;
-                        }
-                    }
-                }
-                Some("StandardEncoding") => {
-                    for b in 0..=255u8 {
-                        if let Some(n) = standard_encoding_name(b) {
-                            font.code_names.insert(b, n.to_string());
-                            if let Some(ch) = glyph_name_to_char(n) {
-                                font.code_to_char[b as usize] = Some(ch);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(face) = symbol {
-                        if let Some(table) = face.encoding_table() {
-                            for &(b, name) in table {
-                                font.code_names.insert(b, name.to_owned());
-                                font.code_to_char[b as usize] = face.glyph_name_to_char(name);
-                            }
-                        }
-                    } else if let Some(ref cff) = font.cff_or_t1 {
-                        for (&b, name) in &cff.builtin_encoding {
-                            font.code_names.insert(b, name.clone());
-                            if let Some(ch) = glyph_name_to_char(name) {
-                                font.code_to_char[b as usize] = Some(ch);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Apply /Differences from /Encoding dict (updating both code_names and code_to_char).
-        if let Some(enc) = enc_resolved {
-            if let Some(diffs) = enc
-                .dict_get("Differences")
-                .and_then(|o| self.doc.resolve(o).ok())
-            {
-                if let Some(arr) = diffs.as_array() {
-                    let mut cur = 0u16;
-                    for item in arr {
-                        match item {
-                            PdfObject::Int(n) => cur = (*n).clamp(0, 255) as u16,
-                            PdfObject::Name(n) => {
-                                if cur < 256 {
-                                    font.code_names.insert(cur as u8, n.clone());
-                                    font.code_to_char[cur as usize] = symbol
-                                        .and_then(|face| face.glyph_name_to_char(n))
-                                        .or_else(|| glyph_name_to_char(n));
-                                    cur += 1;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        let first_char = fdict
-            .get("FirstChar")
-            .and_then(|o| o.as_int())
-            .unwrap_or(0)
-            .max(0) as u16;
-        if let Some(widths_obj) = fdict.get("Widths") {
-            if let Ok(PdfObject::Array(widths)) = self.doc.resolve(widths_obj) {
-                // ISO 32000 Table 122: when /Widths is provided, codes outside
-                // [FirstChar, LastChar] use /MissingWidth (default 0).
-                font.default_width = missing_width.unwrap_or(0.0);
-                let mut ref_cache: HashMap<ObjRef, Option<f64>> = HashMap::new();
-                for (i, w) in widths.iter().enumerate() {
-                    let val = if let Some(v) = w.as_f64() {
-                        Some(v)
-                    } else if let Some(r) = w.as_ref() {
-                        *ref_cache.entry(r).or_insert_with(|| {
-                            self.doc.resolve(w).ok().and_then(|o| o.as_f64())
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(val) = val {
-                        font.widths.insert(first_char.saturating_add(i as u16), val);
-                    }
-                }
-            }
-        } else if let Some(mw) = missing_width {
-            font.default_width = mw;
-        }
-        font
+    fn font_load(&self) -> FontLoad<'a> {
+        FontLoad { doc: self.doc, limits: self.limits }
     }
 
-    fn load_type0_font(&self, fdict: &Dict) -> LoadedFont {
-        let base_font = fdict
-            .get("BaseFont")
-            .and_then(|o| o.as_name())
-            .unwrap_or("Helvetica");
-        let mut font = LoadedFont::from_standard_name(base_font);
-        font.is_cid = true;
-
-        let mut is_vert = false;
-        let mut vertical_widths = Vec::new();
-        let mut is_shift_jis = false;
-        let mut is_euc_jp = false;
-        let mut is_gbk_euc = false;
-        let mut is_adobe_uni_cmap = false;
-        let mut has_named_cmap = false;
-        let mut is_japan1_ordering = false;
-        let mut cjk_ordering: Option<Vec<u8>> = None;
-        let mut embedded_cmap = None;
-        let mut predefined_cmap = None;
-        if let Some(enc_obj) = fdict.get("Encoding") {
-            match self.doc.resolve(enc_obj) {
-                Ok(PdfObject::Name(n)) => {
-                    has_named_cmap = true;
-                    if !matches!(n.as_str(), "Identity-H" | "Identity-V") {
-                        predefined_cmap = crate::font::predefined_cjk_cmap(&n);
-                    }
-                    is_vert = predefined_cmap.as_ref().and_then(|cmap| cmap.vertical)
-                        .unwrap_or_else(|| n.ends_with("-V"));
-                    if n.contains("RKSJ") {
-                        is_shift_jis = true;
-                    }
-                    if n == "EUC-H" || n == "EUC-V" {
-                        is_euc_jp = true;
-                    }
-                    if n.starts_with("GBK-EUC")
-                        || n.starts_with("GBKp-EUC")
-                        || n.starts_with("GB-EUC")
-                        || n.starts_with("GBpc-EUC")
-                    {
-                        is_gbk_euc = true;
-                    }
-                    if n.starts_with("UniJIS-")
-                        || n.starts_with("UniKS-")
-                        || n.starts_with("UniGB-")
-                        || n.starts_with("UniCNS-")
-                    {
-                        is_adobe_uni_cmap = true;
-                    }
-                }
-                Ok(PdfObject::Stream(_)) => {
-                    embedded_cmap = load_cid_cmap(self.doc, enc_obj);
-                    is_vert = embedded_cmap.as_ref().and_then(|cm| cm.vertical).unwrap_or(false);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(desc_arr_obj) = fdict.get("DescendantFonts") {
-            if let Ok(PdfObject::Array(arr)) = self.doc.resolve(desc_arr_obj) {
-                if let Some(first) = arr.first() {
-                    if let Ok(sub) = self.doc.resolve(first) {
-                        if let Some(sdict) = sub.as_dict() {
-                            if let Some(csi_obj) = sdict.get("CIDSystemInfo") {
-                                if let Ok(csi) = self.doc.resolve(csi_obj) {
-                                    if let Some(ord) = csi
-                                        .dict_get("Ordering")
-                                        .and_then(|o| self.doc.resolve(o).ok())
-                                        .and_then(|o| o.as_bytes().map(|b| b.to_vec()))
-                                    {
-                                        if ord == b"Japan1" {
-                                            is_japan1_ordering = true;
-                                        }
-                                        cjk_ordering = Some(ord);
-                                    }
-                                }
-                            }
-                            let dw = sdict.get("DW").and_then(|o| o.as_f64()).unwrap_or(1000.0);
-                            let dw2 = sdict
-                                .get("DW2")
-                                .and_then(|o| self.doc.resolve(o).ok())
-                                .and_then(|o| o.as_array().map(|a| a.to_vec()))
-                                .filter(|a| a.len() >= 2)
-                                .map(|a| {
-                                    [
-                                        a[0].as_f64().unwrap_or(880.0),
-                                        a[1].as_f64().unwrap_or(-1000.0),
-                                    ]
-                                })
-                                .unwrap_or([880.0, -1000.0]);
-                            font.default_width = dw;
-                            font.dw2 = dw2;
-                            if is_vert {
-                                if let Some(w2) = sdict.get("W2") {
-                                    vertical_widths = parse_vertical_widths(self.doc, w2);
-                                }
-                            }
-                            let mut cid_widths = HashMap::new();
-                            if let Some(w_obj) = sdict.get("W") {
-                                if let Ok(PdfObject::Array(w_arr)) = self.doc.resolve(w_obj) {
-                                    let mut ref_cache: HashMap<ObjRef, Option<f64>> = HashMap::new();
-                                    let mut idx = 0;
-                                    while idx < w_arr.len() {
-                                        let Some(c_first) = w_arr[idx].as_int() else {
-                                            idx += 1;
-                                            continue;
-                                        };
-                                        if idx + 1 >= w_arr.len() {
-                                            break;
-                                        }
-                                        if let Ok(PdfObject::Array(list)) = self.doc.resolve(&w_arr[idx + 1]) {
-                                            for (k, v) in list.iter().enumerate() {
-                                                let wf = if let Some(f) = v.as_f64() {
-                                                    Some(f)
-                                                } else if let Some(r) = v.as_ref() {
-                                                    *ref_cache.entry(r).or_insert_with(|| {
-                                                        self.doc.resolve(v).ok().and_then(|o| o.as_f64())
-                                                    })
-                                                } else {
-                                                    None
-                                                };
-                                                if let Some(wf) = wf {
-                                                    let cid = (c_first + k as i64).clamp(0, u16::MAX as i64) as u16;
-                                                    cid_widths.insert(cid, wf);
-                                                }
-                                            }
-                                            idx += 2;
-                                        } else if idx + 2 < w_arr.len() {
-                                            let c_last = w_arr[idx + 1].as_int().or_else(|| {
-                                                self.doc.resolve(&w_arr[idx + 1]).ok().and_then(|r| r.as_int())
-                                            });
-                                            let wf = if let Some(f) = w_arr[idx + 2].as_f64() {
-                                                Some(f)
-                                            } else if let Some(r) = w_arr[idx + 2].as_ref() {
-                                                *ref_cache.entry(r).or_insert_with(|| {
-                                                    self.doc.resolve(&w_arr[idx + 2]).ok().and_then(|o| o.as_f64())
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            if let (Some(c_last), Some(wf)) = (c_last, wf) {
-                                                let lo = c_first.clamp(0, u16::MAX as i64) as u16;
-                                                let hi = c_last.clamp(0, u16::MAX as i64) as u16;
-                                                for cid in lo..=hi {
-                                                    cid_widths.insert(cid, wf);
-                                                }
-                                            }
-                                            idx += 3;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            font.widths = cid_widths.clone();
-                            let cid_to_gid_map = sdict.get("CIDToGIDMap").and_then(|o| {
-                                let r = o.as_ref();
-                                if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(o) {
-                                    if let Ok(bytes) = self.doc.decode_stream(&stm, r) {
-                                        let mut table = Vec::with_capacity(bytes.len() / 2);
-                                        for ch in bytes.chunks_exact(2) {
-                                            table.push(u16::from_be_bytes([ch[0], ch[1]]));
-                                        }
-                                        return Some(table);
-                                    }
-                                }
-                                None
-                            });
-                            font.cid_to_gid = cid_to_gid_map.clone();
-                            if let Some(desc_obj) = sdict.get("FontDescriptor") {
-                                if let Ok(desc) = self.doc.resolve(desc_obj) {
-                                    if let Some(ddict) = desc.as_dict() {
-                                        if let Some(ff2) = ddict.get("FontFile2") {
-                                            let ff_ref = ff2.as_ref();
-                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff2)
-                                            {
-                                                if let Ok(data) =
-                                                    self.doc.decode_stream_with_limit(
-                                                        &stm,
-                                                        ff_ref,
-                                                        64 * 1024 * 1024,
-                                                    )
-                                                {
-                                                    let data = crate::font::sanitize_ttf(data);
-                                                    if ttf_parser::Face::parse(&data, 0).is_ok() {
-                                                        let mut emb = LoadedFont::from_embedded(data);
-                                                        emb.is_cid = true;
-                                                        emb.default_width = dw;
-                                                        emb.dw2 = dw2;
-                                                        emb.widths = cid_widths.clone();
-                                                        emb.cid_to_gid = cid_to_gid_map.clone();
-                                                        font = emb;
-                                                    }
-                                                }
-                                            }
-                                        } else if let Some(ff3) = ddict.get("FontFile3") {
-                                            let ff_ref = ff3.as_ref();
-                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff3)
-                                            {
-                                                if let Ok(data) =
-                                                    self.doc.decode_stream_with_limit(
-                                                        &stm,
-                                                        ff_ref,
-                                                        64 * 1024 * 1024,
-                                                    )
-                                                {
-                                                    let cff = if data.starts_with(b"OTTO") {
-                                                        ttf_parser::RawFace::parse(&data, 0)
-                                                            .ok()
-                                                            .and_then(|face| face.table(ttf_parser::Tag::from_bytes(b"CFF ")))
-                                                            .and_then(|table| crate::type1_cff::parse_cff(table, self.limits))
-                                                            .filter(|font| font.is_cid)
-                                                    } else {
-                                                        crate::type1_cff::parse_cff(&data, self.limits)
-                                                    };
-                                                    if let Some(cff) = cff {
-                                                        let mut emb = LoadedFont::default();
-                                                        emb.cff_or_t1 = Some(Arc::new(cff));
-                                                        emb.is_embedded = true;
-                                                        emb.is_cid = true;
-                                                        emb.default_width = dw;
-                                                        emb.dw2 = dw2;
-                                                        emb.widths = cid_widths.clone();
-                                                        emb.cid_to_gid = cid_to_gid_map.clone();
-                                                        font = emb;
-                                                    } else if ttf_parser::Face::parse(&data, 0).is_ok() {
-                                                        let mut emb =
-                                                            LoadedFont::from_embedded(data);
-                                                        emb.is_cid = true;
-                                                        emb.default_width = dw;
-                                                        emb.dw2 = dw2;
-                                                        emb.widths = cid_widths.clone();
-                                                        emb.cid_to_gid = cid_to_gid_map.clone();
-                                                        font = emb;
-                                                    }
-                                                }
-                                            }
-                                        } else if let Some(ff1) = ddict.get("FontFile") {
-                                            let ff_ref = ff1.as_ref();
-                                            if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(ff1)
-                                            {
-                                                let len1 = stm.dict.get("Length1").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
-                                                let len2 = stm.dict.get("Length2").and_then(|o| o.as_int()).unwrap_or(0).max(0) as usize;
-                                                if let Ok(data) =
-                                                    self.doc.decode_stream_with_limit(
-                                                        &stm,
-                                                        ff_ref,
-                                                        64 * 1024 * 1024,
-                                                    )
-                                                {
-                                                    let parsed = if data.starts_with(&[1, 0]) {
-                                                        crate::type1_cff::parse_cff(&data, self.limits)
-                                                            .or_else(|| {
-                                                                crate::type1_cff::parse_type1(
-                                                                    &data,
-                                                                    len1,
-                                                                    len2,
-                                                                    self.limits,
-                                                                )
-                                                            })
-                                                    } else {
-                                                        crate::type1_cff::parse_type1(
-                                                            &data,
-                                                            len1,
-                                                            len2,
-                                                            self.limits,
-                                                        )
-                                                    };
-                                                    if let Some(t1) = parsed {
-                                                        let mut emb = LoadedFont::default();
-                                                        emb.cff_or_t1 = Some(Arc::new(t1));
-                                                        emb.is_embedded = true;
-                                                        emb.is_cid = true;
-                                                        emb.default_width = dw;
-                                                        emb.dw2 = dw2;
-                                                        emb.widths = cid_widths.clone();
-                                                        emb.cid_to_gid = cid_to_gid_map.clone();
-                                                        font = emb;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !font.is_embedded {
-            if let Some(ref ord) = cjk_ordering {
-                if let Some(mut cjk) = LoadedFont::from_cjk_ordering(ord, base_font) {
-                    cjk.default_width = font.default_width;
-                    cjk.dw2 = font.dw2;
-                    cjk.widths = font.widths;
-                    cjk.cid_to_gid = font.cid_to_gid;
-                    cjk.to_unicode = font.to_unicode;
-                    font = cjk;
-                }
-            }
-        }
-        font.is_vertical = is_vert;
-        font.vertical_widths = vertical_widths;
-        font.is_shift_jis = is_shift_jis;
-        font.is_euc_jp = is_euc_jp;
-        font.is_gbk_euc = is_gbk_euc;
-        font.is_adobe_uni_cmap = is_adobe_uni_cmap;
-        font.is_adobe_japan1_cid = !font.is_embedded
-            && is_japan1_ordering
-            && !is_adobe_uni_cmap
-            && (has_named_cmap || embedded_cmap.is_some());
-        if let Some(cm) = embedded_cmap.or(predefined_cmap) {
-            font.has_embedded_cmap = true;
-            font.code_byte_lens = cm.code_byte_lens;
-            font.cid_cmap = cm.cid_ranges;
-            font.cid_notdef = cm.notdef_ranges;
-        } else if is_shift_jis {
-            // Predefined Adobe-Japan1 Shift-JIS codespace ranges (90ms-RKSJ-H/V).
-            font.code_byte_lens = vec![
-                (0x00, 0x7F, 1),
-                (0xA1, 0xDF, 1),
-                (0x8140, 0x9FFC, 2),
-                (0xE040, 0xFCFC, 2),
-            ];
-        }
-        font
-    }
 
     /// Starts keeping the backdrop of the text object that begins at `data[pos..]` when its glyphs
     /// may have to knock each other out (§9.3.8): only translucent fills need it, so a text object
@@ -6574,7 +6776,7 @@ form_pixels: self.form_pixels,
             && self.gstate.blend_mode == BlendMode::Normal
             && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
         if translucent {
-            self.text_backdrop = Some(Box::default());
+            self.text_backdrop = Some(self.new_text_knockout());
         } else {
             self.text_ko_scan = Some((data.as_ptr() as usize, data.len(), pos));
         }
@@ -6590,7 +6792,7 @@ form_pixels: self.form_pixels,
         self.text_ko_scan = None;
         let same_slice = data.as_ptr() as usize == ptr && data.len() == len;
         if !same_slice || text_object_may_set_gstate(data, pos) {
-            self.text_backdrop = Some(Box::default());
+            self.text_backdrop = Some(self.new_text_knockout());
         }
     }
 
@@ -6614,7 +6816,9 @@ form_pixels: self.form_pixels,
     fn text_object_op(&mut self, begin: bool) {
         self.flush_text_fill();
         self.flush_text_knockout();
-        self.text_backdrop = None;
+        if let Some(ko) = self.text_backdrop.take() {
+            self.ko_spare = Some(ko);
+        }
         self.text_ko_scan = None;
         if begin {
             self.flush_pending_clip_fill();
@@ -6628,6 +6832,16 @@ form_pixels: self.form_pixels,
                 let cp = std::mem::take(&mut self.text_clip_path);
                 self.apply_clip_path(&cp, FillRule::NonZero);
             }
+        }
+    }
+
+    fn new_text_knockout(&mut self) -> Box<TextKnockout> {
+        match self.ko_spare.take() {
+            Some(mut ko) => {
+                ko.reset();
+                ko
+            }
+            None => Box::default(),
         }
     }
 
@@ -7629,6 +7843,7 @@ form_pixels: self.form_pixels,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
                                     text_backdrop: None,
+                                    ko_spare: None,
                                     text_ko_scan: None,
                                     text_width_table: None,
                                     oc_stack: Vec::new(),
@@ -8468,6 +8683,7 @@ form_pixels: self.form_pixels,
                                 text_clip_path: Path::new(),
                                 text_fill_path: None,
                                 text_backdrop: None,
+                                ko_spare: None,
                                 text_ko_scan: None,
                                 text_width_table: None,
                                 oc_stack: Vec::new(),
@@ -8776,6 +8992,7 @@ form_pixels: self.form_pixels,
                         text_clip_path: Path::new(),
                         text_fill_path: None,
                         text_backdrop: None,
+                        ko_spare: None,
                         text_ko_scan: None,
                         text_width_table: None,
                         oc_stack: Vec::new(),
