@@ -6578,10 +6578,10 @@ impl Pixmap {
         let clip_ref = clip.map_or(ClipRef::None, |c| c.clip_ref(x_min, y_min, x_max, y_max));
         let clip_is_none = clip_ref.is_none();
 
-        for y in y_min..y_max {
+        let paint_row = |y: usize, row_data: &mut [u8]| {
             let cov_y = (ry1.min((y + 1) as f64) - ry0.max(y as f64)).clamp(0.0, 1.0) as f32;
             if cov_y <= 0.0 {
-                continue;
+                return;
             }
             let row_off = y * w;
             let row_a = alpha * cov_y;
@@ -6602,7 +6602,7 @@ impl Pixmap {
                 if a == 0 {
                     return;
                 }
-                let off = (row_off + x) * 4;
+                let off = x * 4;
                 if a >= 255 {
                     data[off..off + 4].copy_from_slice(&px_rgba);
                 } else {
@@ -6640,25 +6640,35 @@ impl Pixmap {
             for x in x_min..full_x0 {
                 let cov_x = (rx1.min((x + 1) as f64) - rx0.max(x as f64)).clamp(0.0, 1.0) as f32;
                 if cov_x > 0.0 {
-                    blend_one(&mut self.data, x, cov_x);
+                    blend_one(row_data, x, cov_x);
                 }
             }
             if row_full {
-                for chunk in self.data[(row_off + full_x0) * 4..(row_off + full_x1) * 4]
+                for chunk in row_data[full_x0 * 4..full_x1 * 4]
                     .chunks_exact_mut(4)
                 {
                     chunk.copy_from_slice(&px_rgba);
                 }
             } else {
                 for x in full_x0..full_x1 {
-                    blend_one(&mut self.data, x, 1.0);
+                    blend_one(row_data, x, 1.0);
                 }
             }
             for x in full_x1..x_max {
                 let cov_x = (rx1.min((x + 1) as f64) - rx0.max(x as f64)).clamp(0.0, 1.0) as f32;
                 if cov_x > 0.0 {
-                    blend_one(&mut self.data, x, cov_x);
+                    blend_one(row_data, x, cov_x);
                 }
+            }
+        };
+        let rows = &mut self.data[y_min * w * 4..y_max * w * 4];
+        if y_max - y_min >= 32 && (x_max - x_min) * (y_max - y_min) >= 65_536 {
+            rows.par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(dy, row_data)| paint_row(y_min + dy, row_data));
+        } else {
+            for (dy, row_data) in rows.chunks_mut(w * 4).enumerate() {
+                paint_row(y_min + dy, row_data);
             }
         }
     }
