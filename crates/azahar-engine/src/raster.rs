@@ -3904,6 +3904,23 @@ impl ClipRef<'_> {
             }
         }
     }
+
+    /// Columns `[x0, x1)` of row `y` where a rectangular clip is fully opaque (`at` returns 255);
+    /// empty for mask clips and rows outside or on a partially covered edge.
+    #[inline]
+    pub fn rect_opaque_span(&self, y: usize) -> (usize, usize) {
+        match *self {
+            ClipRef::Rect { bx0, bx1, by0, by1, cov_l, cov_r, cov_t, cov_b } => {
+                if y < by0 || y >= by1 || (y == by0 && cov_t != 255) || (y != by0 && y + 1 == by1 && cov_b != 255) {
+                    return (0, 0);
+                }
+                let x0 = bx0 + usize::from(cov_l != 255);
+                let x1 = bx1 - usize::from(cov_r != 255);
+                if x0 < x1 { (x0, x1) } else { (0, 0) }
+            }
+            _ => (0, 0),
+        }
+    }
 }
 
 #[inline]
@@ -6650,7 +6667,16 @@ impl Pixmap {
                     chunk.copy_from_slice(&px_rgba);
                 }
             } else {
-                for x in full_x0..full_x1 {
+                let (o0, o1) = if row_a >= 0.999 { clip_ref.rect_opaque_span(y) } else { (0, 0) };
+                let o0 = o0.clamp(full_x0, full_x1);
+                let o1 = o1.clamp(o0, full_x1);
+                for x in full_x0..o0 {
+                    blend_one(row_data, x, 1.0);
+                }
+                for chunk in row_data[o0 * 4..o1 * 4].chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&px_rgba);
+                }
+                for x in o1..full_x1 {
                     blend_one(row_data, x, 1.0);
                 }
             }
