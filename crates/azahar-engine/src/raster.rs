@@ -2780,7 +2780,12 @@ impl Pixmap {
 
         // Fast integer fixed-point nearest-neighbor Normal-blend path (e.g. 4K scanned PDFs,
         // JPX SMask upscales, and opaque photos without downscaling or hi_mask).
-        if !downscale && hi_mask.is_none() && mode == BlendMode::Normal {
+        // A rotated or skewed upscaled image has slanted texel edges: area-sample those pixels
+        // (axis-aligned and quarter-turn images keep single nearest-texel samples).
+        let tilted_up = !downscale
+            && (inv[0].abs().min(inv[2].abs()) > 1e-6 * (inv[0].abs() + inv[2].abs())
+                || inv[1].abs().min(inv[3].abs()) > 1e-6 * (inv[1].abs() + inv[3].abs()));
+        if !downscale && hi_mask.is_none() && mode == BlendMode::Normal && !tilted_up {
             let clip_is_none = clip_ref.is_none();
             let full_alpha = alpha >= 0.999;
             let a_scale = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -3010,6 +3015,11 @@ impl Pixmap {
                             acc_a / foot_area.max(total_w)
                         };
                         (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
+                    } else if tilted_up {
+                        match sample_tilted_upscale(img_rgba, iw, ih, inv, u, v, half_du, half_dv) {
+                            Some(t) => t,
+                            None => continue,
+                        }
                     } else {
                         if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
                             continue;
@@ -3982,6 +3992,64 @@ impl Pixmap {
 }
 
 #[inline]
+/// The colour of the device pixel centred at image-space (`u`, `v`) of an upscaled, rotated image:
+/// its nearest texel, or the 4×4-sample average where the pixel straddles a texel or image edge
+/// (samples outside the image leave coverage to the backdrop).
+#[allow(clippy::too_many_arguments)]
+fn sample_tilted_upscale(
+    data: &[u8],
+    iw: usize,
+    ih: usize,
+    inv: [f64; 6],
+    u: f64,
+    v: f64,
+    half_du: f64,
+    half_dv: f64,
+) -> Option<(f32, f32, f32, f32)> {
+    if u + half_du <= 0.0 || u - half_du >= 1.0 || v + half_dv <= 0.0 || v - half_dv >= 1.0 {
+        return None;
+    }
+    let texel = |su: f64, sv: f64| -> (usize, usize) {
+        (((su * iw as f64) as usize).min(iw - 1), (((1.0 - sv) * ih as f64) as usize).min(ih - 1))
+    };
+    let point = |su: f64, sv: f64| -> (f32, f32, f32, f32) {
+        let (sx, sy) = texel(su, sv);
+        let o = (sy * iw + sx) * 4;
+        (
+            data[o] as f32 / 255.0,
+            data[o + 1] as f32 / 255.0,
+            data[o + 2] as f32 / 255.0,
+            data[o + 3] as f32 / 255.0,
+        )
+    };
+    let inside = u - half_du >= 0.0 && u + half_du <= 1.0 && v - half_dv >= 0.0 && v + half_dv <= 1.0;
+    if inside && texel(u - half_du, v - half_dv) == texel(u + half_du, v + half_dv) {
+        return Some(point(u, v));
+    }
+    const N: usize = 4;
+    let mut acc = [0.0f32; 4];
+    for j in 0..N {
+        let oy = (j as f64 + 0.5) / N as f64 - 0.5;
+        for i in 0..N {
+            let ox = (i as f64 + 0.5) / N as f64 - 0.5;
+            let su = u + inv[0] * ox + inv[2] * oy;
+            let sv = v + inv[1] * ox + inv[3] * oy;
+            if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
+                continue;
+            }
+            let (r, g, b, a) = point(su, sv);
+            acc[0] += r * a;
+            acc[1] += g * a;
+            acc[2] += b * a;
+            acc[3] += a;
+        }
+    }
+    if acc[3] <= 0.0005 {
+        return None;
+    }
+    Some((acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], acc[3] / (N * N) as f32))
+}
+
 fn sample_premul_bilinear(data: &[u8], iw: usize, ih: usize, fx: f64, fy: f64) -> (f32, f32, f32, f32) {
     let x0 = (fx.floor() as isize).clamp(0, iw as isize - 1) as usize;
     let y0 = (fy.floor() as isize).clamp(0, ih as isize - 1) as usize;
