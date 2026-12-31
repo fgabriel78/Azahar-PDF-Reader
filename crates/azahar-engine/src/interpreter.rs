@@ -24,6 +24,16 @@ use crate::text::{PageText, TextCollector};
 const MAX_FORM_CALLS: usize = 250_000;
 const MAX_FORM_DEPTH: usize = 512;
 const MAX_FORM_PIXELS: u64 = 50_000_000;
+/// Isolated groups that only place other groups (and everything nested in them) are cached at
+/// this many texture pixels per device pixel (per axis), and at least `FORM_GROUP_MIN_TEX`
+/// pixels on their long side, so nested group levels keep sub-pixel detail instead of
+/// compounding a resample blur at every level.
+const FORM_GROUP_OVERSAMPLE: f64 = 4.0;
+const FORM_GROUP_MIN_TEX: f64 = 512.0;
+const FORM_GROUP_MAX_OVER: f64 = 32.0;
+const FORM_GROUP_MAX_DIM: f64 = 2048.0;
+const MAX_FORM_PIX_ENTRIES: usize = 512;
+const MAX_FORM_PIX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
 const MAX_SMASK_CALLS: usize = 512;
 const MAX_GLYPH_DRAWS: usize = 100_000;
@@ -72,6 +82,11 @@ pub(crate) struct RenderCache {
     wide_stroke_pixels: u64,
     icc_cache: HashMap<ObjRef, ColorSpace>,
     clip_bytes: usize,
+    /// How many cached-form pixels the current CTM spends per device pixel (0 = 1).
+    form_over: f64,
+    /// Set while rendering the content of an oversampled group; its nested groups oversample too.
+    in_oversampled_group: bool,
+    form_pix_bytes: usize,
 }
 
 pub(crate) struct DecodedSMask {
@@ -99,6 +114,79 @@ impl Default for SessionRenderCache {
             next_scope: 1,
         }
     }
+}
+
+/// Multiplies the first/last rows and columns of `pix` by their coverage factors.
+fn fade_pixmap_border(pix: &mut Pixmap, col: impl Fn(u32) -> f64, row: impl Fn(u32) -> f64) {
+    let (w, h) = (pix.width, pix.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut scale = |x: u32, y: u32, f: f64| {
+        if f < 1.0 {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            for c in &mut pix.data[i..i + 4] {
+                *c = (*c as f64 * f).round() as u8;
+            }
+        }
+    };
+    let (c0, c1) = (col(0), col(w - 1));
+    let (r0, r1) = (row(0), row(h - 1));
+    for y in 0..h {
+        let ry = if y == 0 { r0 } else if y == h - 1 { r1 } else { 1.0 };
+        if ry < 1.0 {
+            for x in 0..w {
+                let cx = if x == 0 { c0 } else if x == w - 1 { c1 } else { 1.0 };
+                scale(x, y, ry * cx);
+            }
+        } else {
+            scale(0, y, c0);
+            if w > 1 {
+                scale(w - 1, y, c1);
+            }
+        }
+    }
+}
+
+/// Returns `true` if the content stream only uses `q`, `Q`, `cm`, `gs` and `Do`, i.e. it places
+/// forms without painting anything itself.
+fn content_only_places_forms(bytes: &[u8]) -> bool {
+    let is_delim = |c: u8| c.is_ascii_whitespace() || b"()<>[]{}/%".contains(&c);
+    let mut i = 0usize;
+    let mut saw_do = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else if c == b'/' {
+            i += 1;
+            while i < bytes.len() && !is_delim(bytes[i]) {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() {
+            let s = i;
+            while i < bytes.len() && !is_delim(bytes[i]) {
+                i += 1;
+            }
+            match &bytes[s..i] {
+                b"q" | b"Q" | b"cm" | b"gs" => {}
+                b"Do" => saw_do = true,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    saw_do
 }
 
 /// Returns `true` if every PDF `/Name` token in `bytes` is a built-in Device color space
@@ -2608,7 +2696,9 @@ impl<'a> Interpreter<'a> {
                         } else {
                             0
                         };
-                        self.form_pixels = self.form_pixels.saturating_add(clipped_area.max(1));
+                        let over = self.form_cache.form_over.max(1.0);
+                        let device_area = (clipped_area as f64 / (over * over)).ceil() as u64;
+                        self.form_pixels = self.form_pixels.saturating_add(device_area.max(1));
                     }
                 }
             }
@@ -6878,6 +6968,30 @@ form_pixels: self.form_pixels,
         }
     }
 
+    /// True when every XObject in `res` is a transparency-group form, i.e. the group's
+    /// content is built by placing other groups (nested-group DAGs such as fractals).
+    fn places_only_group_forms(&self, res: Option<&Dict>) -> bool {
+        let Some(xo) = res
+            .and_then(|r| r.get("XObject"))
+            .and_then(|o| self.doc.resolve(o).ok())
+        else {
+            return false;
+        };
+        let Some(xo) = xo.as_dict() else {
+            return false;
+        };
+        !xo.is_empty()
+            && xo.len() <= 64
+            && xo.values().all(|v| {
+                self.doc.resolve(v).ok().is_some_and(|o| {
+                    o.as_stream().is_some_and(|st| {
+                        st.dict.get("Subtype").and_then(|t| t.as_name()) == Some("Form")
+                            && st.dict.contains_key("Group")
+                    })
+                })
+            })
+    }
+
     fn draw_xobject(&mut self, name: &str, resources: &Dict) -> Result<()> {
         let Some(xo_obj) = resources
             .get("XObject")
@@ -7193,16 +7307,61 @@ form_pixels: self.form_pixels,
                 let bw = bx1 - bx0;
                 let bh = by1 - by0;
                 if bw > 1e-6 && bh > 1e-6 {
-                    let sx = self.gstate.ctm[0].hypot(self.gstate.ctm[1]) * bw;
-                    let sy = self.gstate.ctm[2].hypot(self.gstate.ctm[3]) * bh;
-                    let max_dim = if non_group_cacheable { 1536.0 } else { 1024.0 };
+                    let cur_over = self.form_cache.form_over.max(1.0);
+                    let oversample = !non_group_cacheable
+                        && (self.form_cache.in_oversampled_group
+                            || (data.as_deref().is_some_and(content_only_places_forms)
+                                && self.places_only_group_forms(form_res_owned.as_deref())));
+                    let ctm = self.gstate.ctm;
+                    let axis_aligned_pos =
+                        ctm[1].abs() < 1e-6 && ctm[2].abs() < 1e-6 && ctm[0] > 0.0 && ctm[3] < 0.0;
+                    // Snap axis-aligned group textures to the target's pixel grid so drawing
+                    // them back is a 1:1 copy instead of a blurring sub-pixel resample.
+                    let align = !non_group_cacheable && !oversample && axis_aligned_pos;
+                    let orig_bbox = [bx0, by0, bx1, by1];
+                    let mut sub_px = [0.0f64; 2];
+                    let (bx0, by0, bx1, by1) = if align {
+                        let dx0 = ctm[0] * bx0 + ctm[4];
+                        let dx1 = ctm[0] * bx1 + ctm[4];
+                        let dy0 = ctm[3] * by1 + ctm[5];
+                        let dy1 = ctm[3] * by0 + ctm[5];
+                        let ix0 = (dx0 + 1e-6).floor();
+                        let iy0 = (dy0 + 1e-6).floor();
+                        let ix1 = (dx1 - 1e-6).ceil().max(ix0 + 1.0);
+                        let iy1 = (dy1 - 1e-6).ceil().max(iy0 + 1.0);
+                        sub_px = [dx0 - ix0, dy0 - iy0];
+                        (
+                            (ix0 - ctm[4]) / ctm[0],
+                            (iy1 - ctm[5]) / ctm[3],
+                            (ix1 - ctm[4]) / ctm[0],
+                            (iy0 - ctm[5]) / ctm[3],
+                        )
+                    } else {
+                        (bx0, by0, bx1, by1)
+                    };
+                    let bw = bx1 - bx0;
+                    let bh = by1 - by0;
+                    let px = ctm[0].hypot(ctm[1]) * bw;
+                    let py = ctm[2].hypot(ctm[3]) * bh;
+                    let over = if oversample {
+                        (FORM_GROUP_OVERSAMPLE / cur_over)
+                            .max(FORM_GROUP_MIN_TEX / px.max(py).max(1e-9))
+                            .clamp(1.0, FORM_GROUP_MAX_OVER)
+                    } else {
+                        1.0
+                    };
+                    let sx = px * over;
+                    let sy = py * over;
+                    let max_dim = if non_group_cacheable {
+                        1536.0
+                    } else if oversample {
+                        FORM_GROUP_MAX_DIM
+                    } else {
+                        1024.0
+                    };
                     if sx <= max_dim && sy <= max_dim {
-                        let axis_aligned_pos = self.gstate.ctm[1].abs() < 1e-6
-                            && self.gstate.ctm[2].abs() < 1e-6
-                            && self.gstate.ctm[0] > 0.0
-                            && self.gstate.ctm[3] < 0.0;
                         let quant = |v: f64| -> u32 {
-                            if non_group_cacheable && axis_aligned_pos {
+                            if (non_group_cacheable && axis_aligned_pos) || align {
                                 v.round().clamp(2.0, max_dim) as u32
                             } else {
                                 let q = v.ceil().clamp(2.0, max_dim) as u32;
@@ -7218,6 +7377,12 @@ form_pixels: self.form_pixels,
                         let mut sh = hash_f64_slice(&saved.fill_color, 0x1234_5678);
                         sh = hash_f64_slice(&saved.stroke_color, sh);
                         sh = hash_f64_slice(&[saved.stroke.width], sh);
+                        if align {
+                            sh = hash_f64_slice(
+                                &[(sub_px[0] * 16.0).round(), (sub_px[1] * 16.0).round()],
+                                sh ^ 0xA11C,
+                            );
+                        }
                         let cache_key = (r, tw, th, is_knockout, sh);
                         let cached_arc = if let Some((pix, frac)) = self.form_cache.form_pix.get(&cache_key) {
                             Some((Arc::clone(pix), *frac))
@@ -7286,9 +7451,16 @@ form_pixels: self.form_pixels,
                                 active_type3: self.active_type3.clone(),
             text_collector: None,
                             });
+                            let saved_over = group_interp.form_cache.form_over;
+                            let saved_in = group_interp.form_cache.in_oversampled_group;
+                            group_interp.form_cache.in_oversampled_group = oversample;
+                            group_interp.form_cache.form_over =
+                                cur_over * over * (tw as f64 / sx).max(th as f64 / sy).max(1.0);
                             if let Some(ref bytes) = data {
                                 let _ = group_interp.execute_stream(bytes, form_res);
                             }
+                            group_interp.form_cache.form_over = saved_over;
+                            group_interp.form_cache.in_oversampled_group = saved_in;
                             self.op_count = group_interp.op_count;
                             self.form_op_count = group_interp.form_op_count;
                             self.form_calls = group_interp.form_calls;
@@ -7296,6 +7468,20 @@ form_pixels: self.form_pixels,
                             self.smask_calls = group_interp.smask_calls;
                             self.glyph_draws = group_interp.glyph_draws;
                             self.depth -= 1;
+                            if align {
+                                // The texture covers whole pixels around the bbox; fade the
+                                // partially covered border so content stays clipped to the bbox.
+                                let tx0 = sub_px[0];
+                                let ty0 = sub_px[1];
+                                let tx1 = tx0 + ctm[0] * (orig_bbox[2] - orig_bbox[0]);
+                                let ty1 = ty0 - ctm[3] * (orig_bbox[3] - orig_bbox[1]);
+                                let cov = |i: u32, a: f64, b: f64| -> f64 {
+                                    ((i as f64 + 1.0).min(b) - (i as f64).max(a)).clamp(0.0, 1.0)
+                                };
+                                fade_pixmap_border(&mut form_pix, |x| cov(x, tx0, tx1), |y| {
+                                    cov(y, ty0, ty1)
+                                });
+                            }
                             let mut nx0 = tw;
                             let mut ny0 = th;
                             let mut nx1 = 0u32;
@@ -7337,7 +7523,11 @@ form_pixels: self.form_pixels,
                             } else {
                                 (Arc::new(form_pix), [0.0, 0.0, 1.0, 1.0])
                             };
-                            if self.form_cache.form_pix.len() < 64 {
+                            let bytes = arc.data.len();
+                            if self.form_cache.form_pix.len() < MAX_FORM_PIX_ENTRIES
+                                && self.form_cache.form_pix_bytes + bytes <= MAX_FORM_PIX_BYTES
+                            {
+                                self.form_cache.form_pix_bytes += bytes;
                                 self.form_cache
                                     .form_pix
                                     .insert(cache_key, (Arc::clone(&arc), frac));

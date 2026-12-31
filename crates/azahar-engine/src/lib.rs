@@ -257,6 +257,44 @@ mod tests {
     }
 
     #[test]
+    fn cached_isolated_group_stays_on_the_pixel_grid_and_clipped_to_its_bbox() {
+        use std::io::Write;
+
+        // An isolated group with a fractional bbox: a 1 px column must stay sharp, and the
+        // left band must be cut at x = 0.3 (70 % coverage of pixel 0).
+        let page = "q /G Do Q";
+        let group = "0 g 40 0 1 100 re f 0 0 5 100 re f";
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /G 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+            format!("<< /Type /XObject /Subtype /Form /BBox [0.3 0.3 99.7 99.7] /Group << /S /Transparency /I true >> /Length {} >>\nstream\n{group}\nendstream", group.len()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for offset in offsets {
+            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+        }
+        write!(pdf, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").unwrap();
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        assert_eq!(pix.get_pixel(40, 50), [0, 0, 0, 255]);
+        assert_eq!(pix.get_pixel(39, 50)[3], 0);
+        assert_eq!(pix.get_pixel(41, 50)[3], 0);
+        let edge = pix.get_pixel(0, 50)[3] as f64;
+        assert!((edge - 0.7 * 255.0).abs() <= 2.0, "edge alpha {edge}");
+    }
+
+    #[test]
     fn draws_miter_join_when_a_dash_spans_a_corner() {
         let pdf = build_simple_pdf(
             100.0,
