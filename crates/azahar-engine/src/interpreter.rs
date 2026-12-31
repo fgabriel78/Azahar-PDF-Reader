@@ -99,6 +99,8 @@ struct CachedImage {
 
 type ImageCacheKey = (ObjRef, u64, Option<(u32, u32)>);
 
+type PendingJpeg = std::sync::mpsc::Receiver<Option<crate::filter::DecodedJpeg>>;
+
 type GlyphMaskKey = (u64, u32, u8, [u32; 4], u8, u8);
 type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
 
@@ -117,9 +119,9 @@ pub(crate) struct RenderCache {
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
     images: HashMap<ImageCacheKey, Arc<CachedImage>>,
     images_bytes: usize,
-    /// JPEGs decoded ahead of their `Do` by [`Interpreter::prefetch_jpegs`], keyed by image and
-    /// reduced decode size.
-    jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), crate::filter::DecodedJpeg>,
+    /// JPEGs being decoded ahead of their `Do` by [`Interpreter::prefetch_jpegs`] on a helper
+    /// thread, keyed by image and reduced decode size, with the decoded bytes each will hold.
+    jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), (PendingJpeg, usize)>,
     jpeg_prefetch_bytes: usize,
     type3_fonts: HashMap<ObjRef, Arc<Type3Font>>,
     /// Decoded Type 3 glyph procedures, up to `TYPE3_PROC_BYTES` in total.
@@ -1817,10 +1819,12 @@ impl<'a> Interpreter<'a> {
             return;
         };
         let draws = scan_xobject_draws(data, self.gstate.ctm, 64);
-        if draws.len() < 2 {
+        if draws.is_empty() {
             return;
         }
-        let mut jobs: Vec<((ObjRef, Option<(u32, u32)>), Vec<u8>, Option<i64>, (u32, u32))> = Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut jobs: Vec<(Vec<u8>, Option<Dict>, Option<i64>, (u32, u32), Option<(u32, u32)>, std::sync::mpsc::SyncSender<_>)> =
+            Vec::new();
         // Decoded bytes the pre-decode may hold at once, counting entries still waiting for
         // their `Do`; sized from each JPEG's own frame header, not the PDF's /Width /Height.
         let mut budget = PREFETCH_JPEG_BYTES.saturating_sub(self.form_cache.jpeg_prefetch_bytes);
@@ -1849,8 +1853,12 @@ impl<'a> Interpreter<'a> {
             }
             let resolved = self.doc.resolve_stream_filter_dict(dict);
             let (filters, parms) = extract_filters(&resolved);
-            // Only bare DCT streams: their frame header can be read before decoding.
-            if !matches!(filters.as_slice(), ["DCTDecode" | "DCT"]) {
+            // DCT streams, possibly behind other filters (e.g. Flate): a bare one's frame header
+            // is checked here, a wrapped one's by the worker once unwrapped.
+            let bare = matches!(filters.as_slice(), ["DCTDecode" | "DCT"]);
+            if !matches!(filters.last(), Some(&("DCTDecode" | "DCT")))
+                || filters[..filters.len() - 1].iter().any(|f| matches!(*f, "DCTDecode" | "DCT" | "JPXDecode" | "JBIG2Decode"))
+            {
                 continue;
             }
             let reducible = !dict.contains_key("Mask");
@@ -1863,40 +1871,58 @@ impl<'a> Interpreter<'a> {
             let img_scope = self.image_cache_scope(dict.get("ColorSpace"), resources);
             if self.form_cache.jpeg_prefetch.contains_key(&key)
                 || self.form_cache.images.contains_key(&(r, img_scope, target.or(reduce_to)))
-                || jobs.iter().any(|(k, ..)| *k == key)
             {
                 continue;
             }
             let raw = self.doc.raw_stream_bytes(&stm, Some(r));
-            let Some((fw, fh, nc)) = crate::filter::jpeg_frame_size(&raw) else { continue };
-            if (fw, fh) != (w, h) {
-                continue;
-            }
+            let nc = if bare {
+                let Some((fw, fh, nc)) = crate::filter::jpeg_frame_size(&raw) else { continue };
+                if (fw, fh) != (w, h) {
+                    continue;
+                }
+                nc
+            } else {
+                4
+            };
             let bytes = px * u64::from(nc.max(4));
             if bytes > budget as u64 {
                 continue;
             }
             budget -= bytes as usize;
             let color_transform = extract_color_transform(&resolved, &filters, &parms);
-            jobs.push((key, raw, color_transform, (w, h)));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.form_cache.jpeg_prefetch_bytes += bytes as usize;
+            self.form_cache.jpeg_prefetch.insert(key, (rx, bytes as usize));
+            let prefix_dict = (!bare).then(|| resolved.clone());
+            jobs.push((raw, prefix_dict, color_transform, (w, h), target, tx));
         }
-        if jobs.len() < 2 {
+        if jobs.is_empty() {
             return;
         }
-        let limits = self.limits;
-        let decoded: Vec<_> = jobs
-            .into_par_iter()
-            .filter_map(|(key, raw, color_transform, (w, h))| {
-                let min_size = key.1.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
-                crate::filter::decode_jpeg_scaled(&raw, color_transform, min_size, limits)
-                    .ok()
-                    .map(|j| (key, j))
-            })
-            .collect();
-        let cache = &mut *self.form_cache;
-        for (key, jpeg) in decoded {
-            cache.jpeg_prefetch_bytes += jpeg.data.len();
-            cache.jpeg_prefetch.insert(key, jpeg);
+        // Decode off the interpreting thread so the content before each `Do` (and the other
+        // images) proceeds meanwhile; the `Do` waits for its own result.
+        let limits = self.limits.clone();
+        let spawned = std::thread::Builder::new().name("azahar-jpeg".into()).spawn(move || {
+            jobs.into_par_iter().for_each(|(raw, prefix_dict, color_transform, (w, h), target, tx)| {
+                let data = match &prefix_dict {
+                    Some(d) => {
+                        let data = decode_prefix_filters(&raw, d, &["DCTDecode", "DCT"], &limits);
+                        let frame = crate::filter::jpeg_frame_size(&data);
+                        if frame.map(|(fw, fh, _)| (fw, fh)) != Some((w, h)) {
+                            let _ = tx.send(None);
+                            return;
+                        }
+                        data
+                    }
+                    None => raw,
+                };
+                let min_size = target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+                let _ = tx.send(crate::filter::decode_jpeg_scaled(&data, color_transform, min_size, &limits).ok());
+            });
+        });
+        if spawned.is_err() {
+            self.form_cache.jpeg_prefetch.clear();
+            self.form_cache.jpeg_prefetch_bytes = 0;
         }
     }
 
@@ -9001,10 +9027,13 @@ form_pixels: self.form_pixels,
                 .dict
                 .get("ColorSpace")
                 .map(|o| self.resolve_image_colorspace(o, resources));
-            let prefetched = obj_ref.and_then(|r| self.form_cache.jpeg_prefetch.remove(&(r, jpeg_target)));
+            let prefetched = obj_ref
+                .and_then(|r| self.form_cache.jpeg_prefetch.remove(&(r, jpeg_target)))
+                .and_then(|(rx, bytes)| {
+                    self.form_cache.jpeg_prefetch_bytes = self.form_cache.jpeg_prefetch_bytes.saturating_sub(bytes);
+                    rx.recv().ok().flatten()
+                });
             let jpeg = if let Some(jpeg) = prefetched {
-                self.form_cache.jpeg_prefetch_bytes =
-                    self.form_cache.jpeg_prefetch_bytes.saturating_sub(jpeg.data.len());
                 jpeg
             } else {
                 let raw = self.doc.raw_stream_bytes(stm, obj_ref);

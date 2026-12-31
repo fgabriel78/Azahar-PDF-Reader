@@ -2925,6 +2925,20 @@ impl Pixmap {
             return;
         }
 
+        // Axis-aligned downscales: the box filter's source columns and weights depend only on
+        // the device column (and its rows only on the device row), so tabulate them once.
+        let col_tab = (downscale && inv[1] == 0.0 && inv[2] == 0.0).then(|| {
+            let mut spans = Vec::with_capacity(x1 - x0);
+            let mut taps = Vec::new();
+            for x in x0..x1 {
+                let u = mat_transform_point(inv, x as f64 + 0.5, 0.0).0;
+                let start = taps.len();
+                let one = box_taps(u, half_du, iw, false, &mut taps);
+                spans.push((start, taps.len(), one));
+            }
+            (spans, taps)
+        });
+
         slice
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -2932,10 +2946,59 @@ impl Pixmap {
                 let y = y0 + dy;
                 let row_off = y * w;
                 let py = y as f64 + 0.5;
+                let mut row_taps: Vec<(usize, f32)> = Vec::new();
+                let mut row_one = None;
+                if col_tab.is_some() {
+                    let v = mat_transform_point(inv, x0 as f64 + 0.5, py).1;
+                    row_one = box_taps(v, half_dv, ih, true, &mut row_taps);
+                    if row_one.is_none() {
+                        return;
+                    }
+                }
                 for x in x0..x1 {
                     let px = x as f64 + 0.5;
                     let (u, v) = mat_transform_point(inv, px, py);
-                    let (sr, sg, sb, sa_img) = if downscale {
+                    let (sr, sg, sb, sa_img) = if let (Some((spans, taps)), Some(step_y1)) = (&col_tab, row_one) {
+                        let (c0, c1, col_one) = spans[x - x0];
+                        let Some(step_x1) = col_one else {
+                            continue;
+                        };
+                        let mut acc_r = 0.0f32;
+                        let mut acc_g = 0.0f32;
+                        let mut acc_b = 0.0f32;
+                        let mut acc_a = 0.0f32;
+                        let mut total_w = 0.0f32;
+                        for &(sy, wy) in &row_taps {
+                            let row_base = sy * iw;
+                            for &(sx, wx) in &taps[c0..c1] {
+                                let wt = wx * wy;
+                                let ioff = (row_base + sx) * 4;
+                                if wt > 0.0 && ioff + 3 < img_rgba.len() {
+                                    let a_s = img_rgba[ioff + 3] as f32 / 255.0;
+                                    let wa = wt * a_s;
+                                    acc_r += (img_rgba[ioff] as f32 / 255.0) * wa;
+                                    acc_g += (img_rgba[ioff + 1] as f32 / 255.0) * wa;
+                                    acc_b += (img_rgba[ioff + 2] as f32 / 255.0) * wa;
+                                    acc_a += wa;
+                                    total_w += wt;
+                                }
+                            }
+                        }
+                        if total_w <= 0.0 || acc_a <= 0.0005 {
+                            continue;
+                        }
+                        let avg_a = if clip.is_some() {
+                            acc_a / total_w
+                        } else {
+                            let foot_area = if step_x1 && step_y1 {
+                                ((2.0 * half_du * iw as f64) * (2.0 * half_dv * ih as f64)) as f32
+                            } else {
+                                total_w
+                            };
+                            acc_a / foot_area.max(total_w)
+                        };
+                        (acc_r / acc_a, acc_g / acc_a, acc_b / acc_a, avg_a)
+                    } else if downscale {
                         if u + half_du <= 0.0
                             || u - half_du >= 1.0
                             || v + half_dv <= 0.0
@@ -7274,4 +7337,32 @@ mod text_knockout_tests {
         assert_eq!(px(14, 14), [255, 128, 128, 255]);
         assert_eq!(px(0, 0), [255, 255, 255, 255]);
     }
+}
+
+/// Source taps `(index, weight)` of [`Pixmap::draw_image_with_mask`]'s box filter along one
+/// image axis for a device pixel centred at image coordinate `c` (`flip` for the bottom-up
+/// vertical axis), appended to `taps`. Returns `None` when the footprint misses the image,
+/// else whether every source sample was visited (step 1).
+fn box_taps(c: f64, half: f64, n: usize, flip: bool, taps: &mut Vec<(usize, f32)>) -> Option<bool> {
+    if c + half <= 0.0 || c - half >= 1.0 {
+        return None;
+    }
+    let (lo, hi) = if flip {
+        ((1.0 - (c + half).min(1.0)) * n as f64, (1.0 - (c - half).max(0.0)) * n as f64)
+    } else {
+        ((c - half).max(0.0) * n as f64, (c + half).min(1.0) * n as f64)
+    };
+    if hi <= lo {
+        return None;
+    }
+    let i0 = (lo.floor() as usize).min(n - 1);
+    let i1 = (hi.ceil() as usize).clamp(i0 + 1, n);
+    let step = ((i1 - i0) / 8).max(1);
+    let mut i = i0;
+    while i < i1 {
+        let wgt = if step == 1 { ((i + 1) as f64).min(hi) - (i as f64).max(lo) } else { 1.0 }.max(0.0) as f32;
+        taps.push((i, wgt));
+        i += step;
+    }
+    Some(step == 1)
 }

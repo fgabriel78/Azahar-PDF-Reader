@@ -410,6 +410,89 @@ impl Shading {
             return;
         }
 
+        // Radial shadings over many pixels: like the axial path, sample the function once per
+        // step of a fine table over t ∈ [0, 1] instead of at every pixel.
+        const RADIAL_LUT: usize = 4096;
+        if let Shading::Radial {
+            coords,
+            domain,
+            extend,
+            color_space,
+            function,
+            ..
+        } = self
+        {
+            if (rx1 - rx0) * (ry1 - ry0) >= 4 * RADIAL_LUT {
+                let lut: Vec<Option<[f32; 3]>> = (0..=RADIAL_LUT)
+                    .into_par_iter()
+                    .map(|i| {
+                        let t = i as f64 / RADIAL_LUT as f64;
+                        let u = domain[0] + t * (domain[1] - domain[0]);
+                        let out = function.eval_with_limits(&[u], limits).ok()?;
+                        Some(color_space.to_rgb(&out))
+                    })
+                    .collect();
+                let lookup = |t: f64| -> Option<[f32; 3]> {
+                    let f = t.clamp(0.0, 1.0) * RADIAL_LUT as f64;
+                    let i0 = (f.floor() as usize).min(RADIAL_LUT);
+                    let i1 = (i0 + 1).min(RADIAL_LUT);
+                    let frac = (f - i0 as f64) as f32;
+                    match (lut[i0], lut[i1]) {
+                        (Some(c0), Some(c1)) => Some([
+                            c0[0] + (c1[0] - c0[0]) * frac,
+                            c0[1] + (c1[1] - c0[1]) * frac,
+                            c0[2] + (c1[2] - c0[2]) * frac,
+                        ]),
+                        (Some(c0), None) => Some(c0),
+                        _ => None,
+                    }
+                };
+                pixmap.data[ry0 * w * 4..ry1 * w * 4]
+                    .par_chunks_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(dy_i, row)| {
+                        let y = ry0 + dy_i;
+                        let py = y as f64 + 0.5;
+                        let row_off = y * w;
+                        for x in rx0..rx1 {
+                            let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
+                            if ca <= 0.0005 {
+                                continue;
+                            }
+                            let px = x as f64 + 0.5;
+                            let (ux, uy) = mat_transform_point(inv_ctm, px, py);
+                            let in_bbox = bbox
+                                .map(|bb| ux >= bb[0] && ux <= bb[2] && uy >= bb[1] && uy <= bb[3])
+                                .unwrap_or(true);
+                            let mut rgb = if in_bbox {
+                                radial_t(coords, extend, ux, uy).and_then(lookup)
+                            } else {
+                                None
+                            };
+                            if rgb.is_none() {
+                                rgb = background;
+                            }
+                            let Some(rgb) = rgb else {
+                                continue;
+                            };
+                            let off = x * 4;
+                            let bd = [
+                                row[off] as f32 / 255.0,
+                                row[off + 1] as f32 / 255.0,
+                                row[off + 2] as f32 / 255.0,
+                                row[off + 3] as f32 / 255.0,
+                            ];
+                            let out = blend_pixel(bd, rgb, alpha * ca, mode);
+                            row[off] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            row[off + 1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            row[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            row[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    });
+                return;
+            }
+        }
+
         pixmap.data[ry0 * w * 4..ry1 * w * 4]
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -518,54 +601,7 @@ impl Shading {
                 function,
                 ..
             } => {
-                let [x0, y0, r0, x1, y1, r1] = *coords;
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let dr = r1 - r0;
-                let px = ux - x0;
-                let py = uy - y0;
-                let a = dx * dx + dy * dy - dr * dr;
-                let b = -2.0 * (px * dx + py * dy + r0 * dr);
-                let c = px * px + py * py - r0 * r0;
-                let t = if a.abs() < 1e-12 {
-                    if b.abs() < 1e-12 {
-                        return None;
-                    }
-                    -c / b
-                } else {
-                    let disc = b * b - 4.0 * a * c;
-                    if disc < 0.0 {
-                        return None;
-                    }
-                    let sqrt_d = disc.sqrt();
-                    let t1 = (-b + sqrt_d) / (2.0 * a);
-                    let t2 = (-b - sqrt_d) / (2.0 * a);
-                    let tmax = t1.max(t2);
-                    let tmin = t1.min(t2);
-                    let valid = |s: f64| {
-                        r0 + s * dr >= 0.0 && (s >= 0.0 || extend[0]) && (s <= 1.0 || extend[1])
-                    };
-                    if valid(tmax) {
-                        tmax
-                    } else if valid(tmin) {
-                        tmin
-                    } else {
-                        return None;
-                    }
-                };
-                let t_clamped = if t < 0.0 {
-                    if !extend[0] {
-                        return None;
-                    }
-                    0.0
-                } else if t > 1.0 {
-                    if !extend[1] {
-                        return None;
-                    }
-                    1.0
-                } else {
-                    t
-                };
+                let t_clamped = radial_t(coords, extend, ux, uy)?;
                 let u = domain[0] + t_clamped * (domain[1] - domain[0]);
                 let out = function.eval_with_limits(&[u], limits).ok()?;
                 Some(color_space.to_rgb(&out))
@@ -573,6 +609,61 @@ impl Shading {
             Shading::Mesh { .. } | Shading::ParametricMesh { .. } | Shading::LatticeMesh { .. } => None,
         }
     }
+}
+
+/// The radial shading parameter `t` (clamped to `[0, 1]` by `/Extend`) of the circle that
+/// paints user-space point `(ux, uy)` (ISO 32000 §8.7.4.5.4), or `None` outside the shading.
+#[inline]
+fn radial_t(coords: &[f64; 6], extend: &[bool; 2], ux: f64, uy: f64) -> Option<f64> {
+    let [x0, y0, r0, x1, y1, r1] = *coords;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dr = r1 - r0;
+    let px = ux - x0;
+    let py = uy - y0;
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (px * dx + py * dy + r0 * dr);
+    let c = px * px + py * py - r0 * r0;
+    let t = if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 {
+            return None;
+        }
+        -c / b
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let sqrt_d = disc.sqrt();
+        let t1 = (-b + sqrt_d) / (2.0 * a);
+        let t2 = (-b - sqrt_d) / (2.0 * a);
+        let tmax = t1.max(t2);
+        let tmin = t1.min(t2);
+        let valid = |s: f64| {
+            r0 + s * dr >= 0.0 && (s >= 0.0 || extend[0]) && (s <= 1.0 || extend[1])
+        };
+        if valid(tmax) {
+            tmax
+        } else if valid(tmin) {
+            tmin
+        } else {
+            return None;
+        }
+    };
+    let t_clamped = if t < 0.0 {
+        if !extend[0] {
+            return None;
+        }
+        0.0
+    } else if t > 1.0 {
+        if !extend[1] {
+            return None;
+        }
+        1.0
+    } else {
+        t
+    };
+    Some(t_clamped)
 }
 
 fn fill_background(
