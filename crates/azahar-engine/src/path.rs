@@ -343,8 +343,9 @@ fn flatten_cubic(
     let flat = if denom < 1e-18 {
         (p1.0 - p0.0).hypot(p1.1 - p0.1) <= tol && (p2.0 - p0.0).hypot(p2.1 - p0.1) <= tol
     } else {
-        let s = d1 + d2;
-        s * s <= tol * tol * denom * 16.0
+        // The curve strays at most 3/4 of its farthest control point's distance from the chord.
+        let m = d1.max(d2) * 0.75;
+        m * m <= tol * tol * denom
     };
     if flat || depth >= 12 {
         return path.line_to(p3.0, p3.1, limits);

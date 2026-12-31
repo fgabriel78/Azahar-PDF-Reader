@@ -3071,7 +3071,7 @@ impl<'a> Interpreter<'a> {
         let sx = self.gstate.ctm[0].hypot(self.gstate.ctm[1]);
         let sy = self.gstate.ctm[2].hypot(self.gstate.ctm[3]);
         let scale = (sx * sy).sqrt().max(1e-6);
-        (0.35 / scale).clamp(1e-4, 2.0)
+        (0.1 / scale).clamp(1e-4, 2.0)
     }
 
     fn paint_path(
