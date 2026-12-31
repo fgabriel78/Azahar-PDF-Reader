@@ -494,6 +494,8 @@ pub(crate) fn render_page_internal(
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            text_ko_scan: None,
+            text_width_table: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -582,6 +584,8 @@ pub(crate) fn extract_page_text_internal(
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            text_ko_scan: None,
+            text_width_table: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -834,6 +838,8 @@ fn render_annotations(
                         text_clip_path: Path::new(),
                         text_fill_path: None,
                         text_backdrop: None,
+                        text_ko_scan: None,
+                        text_width_table: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
@@ -902,6 +908,8 @@ fn render_annotations(
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            text_ko_scan: None,
+            text_width_table: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -972,6 +980,12 @@ struct Interpreter<'a> {
     text_fill_path: Option<Path>,
     /// Backdrop under the glyphs of the current knockout text object (§9.3.8).
     text_backdrop: Option<Box<TextKnockout>>,
+    /// Where the current text object starts in the content slice (its address, length and
+    /// offset), until a glyph is about to paint and decides whether it needs `text_backdrop`.
+    text_ko_scan: Option<(usize, usize, usize)>,
+    /// Advance widths of the last simple font whose glyphs were too small to draw, by code
+    /// (NaN until looked up).
+    text_width_table: Option<(Arc<LoadedFont>, Box<[f64; 256]>)>,
     oc_stack: Vec<bool>,
     type3_d0_mode: bool,
     type3_saw_d0: bool,
@@ -988,6 +1002,19 @@ struct Interpreter<'a> {
 
 /// Whether a `gs` may run before the `ET` closing the text object that starts at `data[pos..]`
 /// (also when that can't be told cheaply: another `BT`, an inline image, or no `ET` within reach).
+/// The value of four ASCII digits at `data[p..p + 4]`, if they are all digits.
+#[inline(always)]
+fn four_digits(data: &[u8], p: usize) -> Option<u64> {
+    let b: [u8; 4] = data.get(p..p + 4)?.try_into().ok()?;
+    let x = u32::from_le_bytes(b);
+    // Every byte is 0x30..=0x39: high nibble 3, and the low nibble stays below 16 after adding 6.
+    if x & 0xF0F0_F0F0 != 0x3030_3030 || x.wrapping_add(0x0606_0606) & 0xF0F0_F0F0 != 0x3030_3030 {
+        return None;
+    }
+    let d = b.map(|c| u64::from(c - b'0'));
+    Some(d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3])
+}
+
 fn text_object_may_set_gstate(data: &[u8], mut pos: usize) -> bool {
     let end = data.len().min(pos.saturating_add(1 << 20));
     while pos < end {
@@ -1649,6 +1676,23 @@ impl<'a> Interpreter<'a> {
             {
                 return None;
             }
+            // Plain `[-]digits[.digits]` with at most 15 digits: m / 10^k is exact-input division,
+            // so it rounds exactly like `str::parse`.
+            let (neg, body) = match bytes[0] {
+                b'-' => (true, &bytes[1..]),
+                _ => (false, bytes),
+            };
+            let dot = body.iter().position(|&c| c == b'.');
+            let digits = body.len() - usize::from(dot.is_some());
+            if (1..=15).contains(&digits) && body.iter().filter(|&&c| c == b'.').count() <= 1 && !body.contains(&b'+') && !body.contains(&b'-') {
+                let mut m = 0u64;
+                for &c in body.iter().filter(|&&c| c != b'.') {
+                    m = m * 10 + u64::from(c - b'0');
+                }
+                let frac = dot.map_or(0, |d| body.len() - d - 1);
+                let v = m as f64 / POW10[frac];
+                return Some((if neg { -v } else { v }, p + len));
+            }
             let v: f64 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
             v.is_finite().then_some((v, p + len))
         }
@@ -1660,6 +1704,7 @@ impl<'a> Interpreter<'a> {
                 let Some(next) = keyword(data, skip_ws(data, end + 1), b"Tj") else {
                     return Ok(None);
                 };
+                self.prepare_text_knockout(data);
                 self.draw_text_bytes(&data[body..end], resources)?;
                 Ok(Some(next))
             }
@@ -1696,6 +1741,7 @@ impl<'a> Interpreter<'a> {
                 let Some(next) = keyword(data, skip_ws(data, p + 1), b"TJ") else {
                     return Ok(None);
                 };
+                self.prepare_text_knockout(data);
                 let is_vert = matches!(
                     self.gstate.active_font.as_ref(),
                     Some(ActiveFont::Loaded(f)) if f.is_vertical
@@ -1913,6 +1959,11 @@ impl<'a> Interpreter<'a> {
                         let mut mantissa: u64 = 0;
                         let mut ok = true;
                         let int_start = p;
+                        while mantissa < 10_000_000_000 {
+                            let Some(v) = four_digits(data, p) else { break };
+                            mantissa = mantissa * 10_000 + v;
+                            p += 4;
+                        }
                         while p < len {
                             let d = data[p].wrapping_sub(b'0');
                             if d >= 10 {
@@ -1931,6 +1982,11 @@ impl<'a> Interpreter<'a> {
                         if has_dot {
                             p += 1;
                             let frac_start = p;
+                            while mantissa < 10_000_000_000 {
+                                let Some(v) = four_digits(data, p) else { break };
+                                mantissa = mantissa * 10_000 + v;
+                                p += 4;
+                            }
                             while p < len {
                                 let d = data[p].wrapping_sub(b'0');
                                 if d >= 10 {
@@ -2218,7 +2274,7 @@ impl<'a> Interpreter<'a> {
                                 true
                             }
                             (b'B', b'T') | (b'E', b'T') if fast_len == 0 => {
-                                self.exec_op(if b == b'B' { "BT" } else { "ET" }, &[], resources)?;
+                                self.text_object_op(b == b'B');
                                 if b == b'B' {
                                     self.begin_text_knockout(data, pos + 2);
                                 }
@@ -2337,6 +2393,9 @@ impl<'a> Interpreter<'a> {
                         fast_int_mask = 0;
                     }
                     if let Ok(op) = std::str::from_utf8(op_bytes) {
+                        if matches!(op, "Tj" | "TJ" | "'" | "\"") {
+                            self.prepare_text_knockout(data);
+                        }
                         self.exec_op(op, operands, resources)?;
                         if op == "BT" {
                             self.begin_text_knockout(data, lex.pos);
@@ -2396,6 +2455,9 @@ impl<'a> Interpreter<'a> {
                             spill_fast_nums(&fast_nums, fast_int_mask, fast_len, operands);
                             fast_len = 0;
                             fast_int_mask = 0;
+                        }
+                        if matches!(op.as_str(), "Tj" | "TJ" | "'" | "\"") {
+                            self.prepare_text_knockout(data);
                         }
                         self.exec_op(&op, operands, resources)?;
                         if op == "BT" {
@@ -2851,24 +2913,8 @@ impl<'a> Interpreter<'a> {
             }
 
             // Text state & positioning
-            "BT" => {
-                self.flush_pending_clip_fill();
-                self.text_matrix = IDENTITY_MAT;
-                self.text_line_matrix = IDENTITY_MAT;
-                self.text_clip_path.clear();
-                self.text_fill_path = Some(Path::new());
-                self.flush_text_knockout();
-                self.text_backdrop = None;
-            }
-            "ET" => {
-                self.text_fill_path = None;
-                self.flush_text_knockout();
-                self.text_backdrop = None;
-                if !self.text_clip_path.is_empty() {
-                    let cp = std::mem::take(&mut self.text_clip_path);
-                    self.apply_clip_path(&cp, FillRule::NonZero);
-                }
-            }
+            "BT" => self.text_object_op(true),
+            "ET" => self.text_object_op(false),
             "Tc" => {
                 if let Some(v) = args.last().and_then(|o| o.as_f64()) {
                     self.gstate.char_space = v;
@@ -4302,6 +4348,8 @@ impl<'a> Interpreter<'a> {
             text_clip_path: Path::new(),
             text_fill_path: None,
             text_backdrop: None,
+            text_ko_scan: None,
+            text_width_table: None,
             oc_stack: Vec::new(),
             type3_d0_mode: false,
             type3_saw_d0: false,
@@ -4660,6 +4708,8 @@ impl<'a> Interpreter<'a> {
                                                 text_clip_path: Path::new(),
                                                 text_fill_path: None,
                                                 text_backdrop: None,
+                                                text_ko_scan: None,
+                                                text_width_table: None,
                                                 oc_stack: Vec::new(),
                                                 type3_d0_mode: paint_type == 2,
                                                 type3_saw_d0: false,
@@ -4861,6 +4911,8 @@ form_pixels: self.form_pixels,
                                         text_clip_path: Path::new(),
                                         text_fill_path: None,
                                         text_backdrop: None,
+                                        text_ko_scan: None,
+                                        text_width_table: None,
                                         oc_stack: Vec::new(),
                                         type3_d0_mode: paint_type == 2,
                                         type3_saw_d0: false,
@@ -5164,6 +5216,8 @@ form_pixels: self.form_pixels,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
                                     text_backdrop: None,
+                                    text_ko_scan: None,
+                                    text_width_table: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: paint_type == 2,
                                     type3_saw_d0: false,
@@ -5417,6 +5471,8 @@ form_pixels: self.form_pixels,
                                             text_clip_path: Path::new(),
                                             text_fill_path: None,
                                             text_backdrop: None,
+                                            text_ko_scan: None,
+                                            text_width_table: None,
                                             oc_stack: Vec::new(),
                                             type3_d0_mode: paint_type == 2,
                                             type3_saw_d0: false,
@@ -6411,8 +6467,61 @@ form_pixels: self.form_pixels,
         let translucent = self.gstate.text_knockout
             && self.gstate.blend_mode == BlendMode::Normal
             && (self.gstate.fill_alpha < 1.0 || self.gstate.smask.is_some());
-        if translucent || text_object_may_set_gstate(data, pos) {
+        if translucent {
             self.text_backdrop = Some(Box::default());
+        } else {
+            self.text_ko_scan = Some((data.as_ptr() as usize, data.len(), pos));
+        }
+    }
+
+    /// Before a text-showing operator: the backdrop is only needed once a glyph paints, so the
+    /// scan of the text object for `gs`/`BI`/nested `BT` waits until then.
+    fn prepare_text_knockout(&mut self, data: &[u8]) {
+        let Some((ptr, len, pos)) = self.text_ko_scan else { return };
+        if self.text_glyphs_culled() {
+            return;
+        }
+        self.text_ko_scan = None;
+        let same_slice = data.as_ptr() as usize == ptr && data.len() == len;
+        if !same_slice || text_object_may_set_gstate(data, pos) {
+            self.text_backdrop = Some(Box::default());
+        }
+    }
+
+    /// Whether `draw_text_bytes` would only advance past the glyphs (too small to see).
+    fn text_glyphs_culled(&self) -> bool {
+        if matches!(self.gstate.active_font, Some(ActiveFont::Type3 { .. }))
+            || self.text_collector.is_some()
+            || self.gstate.text_render_mode != 0
+            || self.is_hidden()
+        {
+            return false;
+        }
+        let ctm = &self.gstate.ctm;
+        let ctm_scale = (ctm[0].hypot(ctm[1]) * ctm[2].hypot(ctm[3])).sqrt();
+        let tm = &self.text_matrix;
+        let tm_scale = (tm[0].hypot(tm[1]) * tm[2].hypot(tm[3])).sqrt();
+        (self.gstate.font_size.abs() * tm_scale * ctm_scale).max(0.0) < 0.5
+    }
+
+    /// `BT` (`begin`) or `ET`, including what `exec_op` flushes before them.
+    fn text_object_op(&mut self, begin: bool) {
+        self.flush_text_fill();
+        self.flush_text_knockout();
+        self.text_backdrop = None;
+        self.text_ko_scan = None;
+        if begin {
+            self.flush_pending_clip_fill();
+            self.text_matrix = IDENTITY_MAT;
+            self.text_line_matrix = IDENTITY_MAT;
+            self.text_clip_path.clear();
+            self.text_fill_path = Some(Path::new());
+        } else {
+            self.text_fill_path = None;
+            if !self.text_clip_path.is_empty() {
+                let cp = std::mem::take(&mut self.text_clip_path);
+                self.apply_clip_path(&cp, FillRule::NonZero);
+            }
         }
     }
 
@@ -6480,6 +6589,26 @@ form_pixels: self.form_pixels,
         let tr = self.gstate.text_rise;
         if self.text_collector.is_none() && !hidden && glyph_px_est < 0.5 && trm_mode == 0 {
             // Unseen glyphs still advance the text position (ISO 32000 §9.4.4).
+            if !is_vert && !font.is_cid && font.code_byte_lens.is_empty() {
+                let mut table = self
+                    .text_width_table
+                    .take()
+                    .filter(|(f, _)| Arc::ptr_eq(f, &font))
+                    .unwrap_or_else(|| (Arc::clone(&font), Box::new([f64::NAN; 256])));
+                for &b in bytes {
+                    let code = u32::from(b);
+                    let mut width = table.1[b as usize];
+                    if width.is_nan() {
+                        width = font.advance_width_with_len(code, 1, font.decode_code_with_len(code, 1));
+                        table.1[b as usize] = width;
+                    }
+                    let space_adj = if b == 0x20 { self.gstate.word_space } else { 0.0 };
+                    let tx = (width / 1000.0 * tfs + self.gstate.char_space + space_adj) * th;
+                    self.text_matrix = mat_mul([1.0, 0.0, 0.0, 1.0, tx, 0.0], self.text_matrix);
+                }
+                self.text_width_table = Some(table);
+                return Ok(());
+            }
             let mut i = 0;
             while i < bytes.len() {
                 let (code, adv_bytes) = font.next_code(bytes, i);
@@ -7272,6 +7401,8 @@ form_pixels: self.form_pixels,
                                     text_clip_path: Path::new(),
                                     text_fill_path: None,
                                     text_backdrop: None,
+                                    text_ko_scan: None,
+                                    text_width_table: None,
                                     oc_stack: Vec::new(),
                                     type3_d0_mode: false,
                                     type3_saw_d0: false,
@@ -8106,6 +8237,8 @@ form_pixels: self.form_pixels,
                                 text_clip_path: Path::new(),
                                 text_fill_path: None,
                                 text_backdrop: None,
+                                text_ko_scan: None,
+                                text_width_table: None,
                                 oc_stack: Vec::new(),
                                 type3_d0_mode: false,
                                 type3_saw_d0: false,
@@ -8409,6 +8542,8 @@ form_pixels: self.form_pixels,
                         text_clip_path: Path::new(),
                         text_fill_path: None,
                         text_backdrop: None,
+                        text_ko_scan: None,
+                        text_width_table: None,
                         oc_stack: Vec::new(),
                         type3_d0_mode: false,
                         type3_saw_d0: false,
