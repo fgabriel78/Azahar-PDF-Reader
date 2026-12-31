@@ -211,6 +211,9 @@ pub fn decode_jpeg(data: &[u8], limits: &Limits) -> Result<DecodedJpeg> {
 /// `min_size`, as a fraction of the full JPEG size per axis, lets the decoder use a reduced
 /// IDCT (1/2, 1/4, or 1/8 scale) whose output still covers at least that fraction.
 fn run_jpeg_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>) -> Result<DecodedJpeg> {
+    if let Some(img) = run_zune_decoder(bytes, limits, min_size) {
+        return Ok(img);
+    }
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
     decoder
         .read_info()
@@ -268,6 +271,286 @@ fn run_jpeg_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>)
         channels,
         data: decoded,
     })
+}
+
+/// Colour model `jpeg-decoder` assigns to an 8-bit JPEG (component IDs, JFIF, then the Adobe
+/// APP14 transform), or `None` when it would reject the file or the header is not plain
+/// sequential/progressive Huffman 8-bit.
+fn jpeg_decoder_color_model(data: &[u8]) -> Option<zune_jpeg::zune_core::colorspace::ColorSpace> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace as Zcs;
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let (mut ids, mut is_jfif, mut adobe): (Option<Vec<u8>>, bool, Option<u8>) = (None, false, None);
+    let mut i = 2usize;
+    loop {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        let marker = *data.get(i)?;
+        i += 1;
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([*data.get(i)?, *data.get(i + 1)?]) as usize;
+        let body = data.get(i + 2..i + len.max(2))?;
+        match marker {
+            0xC0..=0xC2 => {
+                if body.len() < 6 || body[0] != 8 || ids.is_some() {
+                    return None;
+                }
+                let nf = body[5] as usize;
+                ids = Some((0..nf).map(|c| body.get(6 + c * 3).copied()).collect::<Option<_>>()?);
+            }
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            0xE0 if body.len() >= 5 && &body[..5] == b"JFIF\0" => is_jfif = true,
+            0xEE if body.len() >= 12 && &body[..6] == b"Adobe\0" => adobe = Some(body[11]),
+            0xDA => break,
+            _ => {}
+        }
+        i += len;
+    }
+    let ids = ids?;
+    match ids.len() {
+        1 => Some(Zcs::Luma),
+        3 => match (ids[0], ids[1], ids[2]) {
+            (1, 2, 3) => Some(Zcs::YCbCr),
+            (82, 71, 66) => Some(Zcs::RGB),
+            (1, 34, 35) | (114, 103, 98) => None,
+            _ if is_jfif => Some(Zcs::YCbCr),
+            _ => match adobe {
+                Some(0) => Some(Zcs::RGB),
+                Some(1) | None => Some(Zcs::YCbCr),
+                _ => None,
+            },
+        },
+        4 => match adobe {
+            Some(0) | None => Some(Zcs::CMYK),
+            Some(2) => Some(Zcs::YCCK),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Fast path for [`run_jpeg_decoder`] using `zune-jpeg`, returning samples in the same layout
+/// as `jpeg-decoder` (four-component images as inverted CMYK, YCCK as `[R, G, B, 255 - K]`).
+/// Returns `None` whenever the two decoders could disagree on the colour model, so the caller
+/// falls back to `jpeg-decoder`.
+fn run_zune_decoder(bytes: &[u8], limits: &Limits, min_size: Option<(f64, f64)>) -> Option<DecodedJpeg> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace as Zcs;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+
+    let model = jpeg_decoder_color_model(bytes)?;
+    let (out_cs, channels) = match model {
+        Zcs::Luma => (Zcs::Luma, 1u8),
+        Zcs::YCbCr | Zcs::RGB => (Zcs::RGB, 3),
+        _ => (Zcs::CMYK, 4),
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
+        .jpeg_set_out_colorspace(out_cs);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    if decoder.input_colorspace()? != model {
+        return None;
+    }
+    let (fw, fh) = decoder.dimensions()?;
+    if fw == 0 || fh == 0 || (fw as u64) * (fh as u64) > limits.max_image_pixels {
+        return None;
+    }
+    let scale = min_size.and_then(|(fx, fy)| {
+        let (nw, nh) = ((fw as f64 * fx).ceil() as usize, (fh as f64 * fy).ceil() as usize);
+        [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
+            .into_iter()
+            .find(|&s| decoder.scaled_dimensions(s).is_some_and(|(sw, sh)| sw >= nw && sh >= nh))
+    });
+    let banded = (u64::from(fw as u32) * u64::from(fh as u32) >= 1 << 20)
+        .then(|| decode_restart_bands(bytes, options, scale, (fw, fh), channels))
+        .flatten()
+        .filter(|&(w, h, _)| Some((w, h)) == scale.map_or(Some((fw, fh)), |s| decoder.scaled_dimensions(s)));
+    let (width, height, mut data) = match (banded, scale) {
+        (Some(b), _) => b,
+        (None, Some(s)) => {
+            let (sw, sh) = decoder.scaled_dimensions(s)?;
+            let mut out = vec![0u8; decoder.scaled_output_buffer_size(s)?];
+            decoder.decode_scaled_into(s, &mut out).ok()?;
+            (sw, sh, out)
+        }
+        (None, None) => {
+            let out = decoder.decode().ok()?;
+            (fw, fh, out)
+        }
+    };
+    if data.len() != width * height * channels as usize {
+        return None;
+    }
+    if channels == 4 {
+        for b in &mut data {
+            *b = 255 - *b;
+        }
+    }
+    Some(DecodedJpeg {
+        width: width as u32,
+        height: height as u32,
+        channels,
+        data,
+    })
+}
+
+/// Decode a baseline JPEG whose restart intervals each cover whole MCU rows as horizontal bands
+/// in parallel. Every band is a standalone JPEG (the original headers with the band height,
+/// then its intervals with renumbered RST markers). Only unsubsampled images qualify: their
+/// blocks share nothing across rows, so the stitched rows are exactly what decoding the whole
+/// image gives. `None` when the image does not qualify or anything disagrees.
+fn decode_restart_bands(
+    bytes: &[u8],
+    options: zune_jpeg::zune_core::options::DecoderOptions,
+    scale: Option<zune_jpeg::JpegScale>,
+    (fw, fh): (usize, usize),
+    channels: u8,
+) -> Option<(usize, usize, Vec<u8>)> {
+    use rayon::prelude::*;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::JpegDecoder;
+
+    if bytes.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let (mut sof_at, mut restart, mut sos_end) = (None, 0usize, None);
+    let mut nf = 0u8;
+    let mut i = 2usize;
+    while sos_end.is_none() {
+        if *bytes.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(i + 1)?;
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([*bytes.get(i + 2)?, *bytes.get(i + 3)?]));
+        let body = bytes.get(i + 4..i + 2 + len)?;
+        match marker {
+            0xC0 | 0xC1 => {
+                if body.len() < 6 || body[0] != 8 || sof_at.is_some() {
+                    return None;
+                }
+                nf = body[5];
+                let comps = body.get(6..6 + 3 * usize::from(nf))?;
+                if nf == 0 || comps.chunks(3).any(|c| c[1] != 0x11) {
+                    return None;
+                }
+                sof_at = Some(i + 5);
+            }
+            0xC2..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => return None,
+            0xDD => restart = usize::from(u16::from_be_bytes([*body.first()?, *body.get(1)?])),
+            0xDA => {
+                if body.first() != Some(&nf) {
+                    return None;
+                }
+                sos_end = Some(i + 2 + len);
+            }
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    let (sof_at, sos_end) = (sof_at?, sos_end?);
+    let mcus_per_row = fw.div_ceil(8);
+    if restart == 0 || restart % mcus_per_row != 0 {
+        return None;
+    }
+    let rows_per_interval = restart / mcus_per_row;
+    let mcu_rows = fh.div_ceil(8);
+
+    // Entropy-coded intervals, split at RSTn markers.
+    let mut intervals: Vec<&[u8]> = Vec::new();
+    let (mut start, mut j) = (sos_end, sos_end);
+    loop {
+        let k = j + memchr_ff(bytes.get(j..)?)?;
+        let next = *bytes.get(k + 1)?;
+        match next {
+            0x00 => j = k + 2,
+            0xFF => j = k + 1,
+            0xD0..=0xD7 => {
+                intervals.push(&bytes[start..k]);
+                start = k + 2;
+                j = start;
+            }
+            0xD9 => {
+                intervals.push(&bytes[start..k]);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if intervals.len() != mcu_rows.div_ceil(rows_per_interval) || intervals.len() < 4 {
+        return None;
+    }
+
+    let bands = rayon::current_num_threads().clamp(1, intervals.len());
+    let per_band = intervals.len().div_ceil(bands);
+    let pieces: Vec<Option<(usize, usize, Vec<u8>)>> = intervals
+        .par_chunks(per_band)
+        .enumerate()
+        .map(|(b, chunk)| {
+            let row0 = b * per_band * rows_per_interval * 8;
+            let row1 = ((b * per_band + chunk.len()) * rows_per_interval * 8).min(fh);
+            let band_h = u16::try_from(row1.checked_sub(row0)?).ok()?;
+            let mut jpeg = Vec::with_capacity(sos_end + chunk.iter().map(|c| c.len() + 2).sum::<usize>() + 2);
+            jpeg.extend_from_slice(&bytes[..sos_end]);
+            jpeg[sof_at..sof_at + 2].copy_from_slice(&band_h.to_be_bytes());
+            for (n, data) in chunk.iter().enumerate() {
+                if n > 0 {
+                    jpeg.extend_from_slice(&[0xFF, 0xD0 + ((n - 1) % 8) as u8]);
+                }
+                jpeg.extend_from_slice(data);
+            }
+            jpeg.extend_from_slice(&[0xFF, 0xD9]);
+            let mut dec = JpegDecoder::new_with_options(ZCursor::new(&jpeg[..]), options);
+            dec.decode_headers().ok()?;
+            match scale {
+                Some(s) => {
+                    let (w, h) = dec.scaled_dimensions(s)?;
+                    let mut out = vec![0u8; dec.scaled_output_buffer_size(s)?];
+                    dec.decode_scaled_into(s, &mut out).ok()?;
+                    Some((w, h, out))
+                }
+                None => {
+                    let (w, h) = dec.dimensions()?;
+                    Some((w, h, dec.decode().ok()?))
+                }
+            }
+        })
+        .collect();
+    let width = pieces.first()?.as_ref()?.0;
+    let mut height = 0usize;
+    let mut data = Vec::new();
+    for piece in pieces {
+        let (w, h, out) = piece?;
+        if w != width || out.len() != w * h * usize::from(channels) {
+            return None;
+        }
+        height += h;
+        if data.is_empty() {
+            data.reserve(out.len() * bands);
+        }
+        data.extend_from_slice(&out);
+    }
+    Some((width, height, data))
+}
+
+fn memchr_ff(data: &[u8]) -> Option<usize> {
+    data.iter().position(|&b| b == 0xFF)
 }
 
 /// Decode a JPEG stream payload with optional PDF `/ColorTransform` override.
@@ -1457,6 +1740,38 @@ impl<'a> BitReader<'a> {
             self.bit_pos += 1;
         }
         Some(val)
+    }
+}
+
+/// Width, height and component count from a JPEG's frame header (SOFn), if it has one.
+pub(crate) fn jpeg_frame_size(data: &[u8]) -> Option<(u32, u32, u8)> {
+    if data.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2usize;
+    loop {
+        while *data.get(i)? != 0xFF {
+            i += 1;
+        }
+        while *data.get(i)? == 0xFF {
+            i += 1;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            return None;
+        }
+        let len = u16::from_be_bytes([*data.get(i)?, *data.get(i + 1)?]) as usize;
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let body = data.get(i + 2..i + 8)?;
+            let h = u16::from_be_bytes([body[1], body[2]]);
+            let w = u16::from_be_bytes([body[3], body[4]]);
+            return Some((u32::from(w), u32::from(h), body[5]));
+        }
+        i += len.max(2);
     }
 }
 

@@ -766,6 +766,17 @@ impl Document {
         self.data.bounded_reader(stm.data_offset, stm.data_len)
     }
 
+    /// Up to `n` leading raw bytes of an unencrypted stream (for peeking at headers).
+    pub(crate) fn raw_stream_prefix(&self, stm: &PdfStream, n: usize) -> Option<Vec<u8>> {
+        if self.security.is_some() {
+            return None;
+        }
+        if let Some(ref inline) = stm.inline_data {
+            return Some(inline[..inline.len().min(n)].to_vec());
+        }
+        Some(self.data.read_range(stm.data_offset, stm.data_len.min(n)))
+    }
+
     /// Retrieve raw (possibly decrypted) bytes of a stream before filter decoding.
     pub fn raw_stream_bytes(&self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Vec<u8> {
         if let Some(ref inline) = stm.inline_data {

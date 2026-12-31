@@ -636,6 +636,82 @@ mod tests {
         assert!(pat_px[1] > 90 && pat_px[2] > 90, "Tiled pattern vanished in non-isolated group: {pat_px:?}");
     }
 
+    /// Builds a one-page 100x100 PDF whose page resources are `res`, with extra objects from 5.
+    fn pattern_test_pdf(content: &str, res: &str, objs: &[(&str, &str)]) -> Vec<u8> {
+        let mut bodies = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << {res} >> /Contents 4 0 R >>"),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        for (dict, data) in objs {
+            bodies.push(format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len()));
+        }
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, b) in bodies.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{b}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+        for o in &offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len() + 1).as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn form_inherits_fill_pattern_anchored_to_page() {
+        // The pattern is selected on the page and used by a Form with no /Pattern resources and its
+        // own /Matrix: it must still paint, anchored to the page (stripes at x in [20k, 20k+10)).
+        let pdf = pattern_test_pdf(
+            "1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn /F Do",
+            "/Pattern << /P 5 0 R >> /XObject << /F 6 0 R >>",
+            &[
+                ("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>", "1 0 0 rg 0 0 10 20 re f"),
+                ("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 0 1 10 0] /Resources << >>", "0 0 90 100 re f"),
+            ],
+        );
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 100).unwrap();
+        for x in [25u32, 45, 65] {
+            let p = pix.get_pixel(x, 50);
+            assert!(p[0] > 225 && p[1] < 30, "stripe at {x}: {p:?}");
+            let p = pix.get_pixel(x + 10, 50);
+            assert!(p[1] > 225, "gap at {}: {p:?}", x + 10);
+        }
+    }
+
+    #[test]
+    fn tiling_pattern_bbox_larger_than_step_paints_every_copy() {
+        // BBox ten times the (fractional) step: each copy paints its whole BBox, so the plane is
+        // covered by the narrow mark repeated at every step, not just within one step-sized cell.
+        let pdf = pattern_test_pdf(
+            "1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f",
+            "/Pattern << /P 5 0 R >>",
+            &[(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 10.15 /YStep 10.15 /Resources << >>",
+                "0 0 1 rg 0 0 5.075 10.15 re f",
+            )],
+        );
+        let doc = Document::from_bytes(Arc::new(pdf)).unwrap();
+        let (pix, _) = doc.render_page_fit(0, 992).unwrap();
+        for y in [40u32, 500, 950] {
+            for k in 0..9 {
+                let x = ((10.15 * k as f64 + 2.5) * 9.92) as u32;
+                let p = pix.get_pixel(x, y);
+                assert!(p[0] < 30 && p[2] > 225, "mark at ({x}, {y}): {p:?}");
+                let g = ((10.15 * k as f64 + 7.6) * 9.92) as u32;
+                let p = pix.get_pixel(g, y);
+                assert!(p[0] > 225 && p[2] > 225, "gap at ({g}, {y}): {p:?}");
+            }
+        }
+    }
+
     #[test]
     fn extracts_page_text_search_matches_and_selection() {
         let pdf = build_simple_pdf(

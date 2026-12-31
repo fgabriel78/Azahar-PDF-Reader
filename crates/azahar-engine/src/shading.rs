@@ -87,6 +87,19 @@ impl Shading {
         }
     }
 
+    /// Drops /Background: it applies only when the shading is used through a shading pattern,
+    /// never with the `sh` operator (ISO 32000 Table 78).
+    pub fn clear_background(&mut self) {
+        match self {
+            Shading::FunctionBased { background, .. }
+            | Shading::Axial { background, .. }
+            | Shading::Radial { background, .. }
+            | Shading::Mesh { background, .. }
+            | Shading::ParametricMesh { background, .. }
+            | Shading::LatticeMesh { background, .. } => *background = None,
+        }
+    }
+
     pub fn render(
         &self,
         pixmap: &mut Pixmap,
@@ -281,9 +294,11 @@ impl Shading {
             }
         }
 
-        // Fast parallel 1D LUT path for Axial and Radial shadings: samples the function
-        // 512 times across [0, 1] in parallel instead of calling eval_with_limits per pixel
-        // (prevents timeouts on 1008x1008 pages with 80,000-op Type 4 functions like `ps4_larga`).
+        // Fast parallel 1D LUT path for Axial shadings: samples the function in parallel instead
+        // of calling eval_with_limits per pixel (prevents timeouts on 1008x1008 pages with
+        // 80,000-op Type 4 functions like `ps4_larga`). The table only spans the part of the
+        // axis that is visible, at about one sample per device pixel along it, so axes much
+        // longer than the page keep sharp colour changes.
         if let Shading::Axial {
             coords,
             domain,
@@ -299,16 +314,61 @@ impl Shading {
             if denom < 1e-18 {
                 return;
             }
-            const LUT_N: usize = 512;
-            let lut: Vec<Option<[f32; 3]>> = (0..=LUT_N)
+            let t_at = |ux: f64, uy: f64| ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
+            let (mut t_lo, mut t_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (cx, cy) in [(rx0, ry0), (rx1, ry0), (rx0, ry1), (rx1, ry1)] {
+                let (ux, uy) = mat_transform_point(inv_ctm, cx as f64, cy as f64);
+                let t = t_at(ux, uy);
+                t_lo = t_lo.min(t);
+                t_hi = t_hi.max(t);
+            }
+            t_lo = t_lo.max(0.0);
+            t_hi = t_hi.min(1.0);
+            if !(t_hi > t_lo) {
+                t_lo = 0.0;
+                t_hi = 1.0;
+            }
+            let axis_px = (ctm[0] * dx + ctm[2] * dy).hypot(ctm[1] * dx + ctm[3] * dy);
+            let span_px = (t_hi - t_lo) * axis_px;
+            let lut_n: usize = if span_px.is_finite() { (span_px.ceil() as usize).clamp(512, 4096) } else { 512 };
+            let eval_t = |t: f64| -> Option<[f32; 3]> {
+                let u = domain[0] + t * (domain[1] - domain[0]);
+                let out = function.eval_with_limits(&[u], limits).ok()?;
+                Some(color_space.to_rgb(&out))
+            };
+            let lut: Vec<Option<[f32; 3]>> = (0..=lut_n)
                 .into_par_iter()
-                .map(|i| {
-                    let t = i as f64 / LUT_N as f64;
-                    let u = domain[0] + t * (domain[1] - domain[0]);
-                    let out = function.eval_with_limits(&[u], limits).ok()?;
-                    Some(color_space.to_rgb(&out))
-                })
+                .map(|i| eval_t(t_lo + (t_hi - t_lo) * (i as f64 / lut_n as f64)))
                 .collect();
+            let c_start = if extend[0] && t_lo > 0.0 { eval_t(0.0) } else { lut[0] };
+            let c_end = if extend[1] && t_hi < 1.0 { eval_t(1.0) } else { lut[lut_n] };
+            let lookup = |t: f64| -> Option<[f32; 3]> {
+                if t < 0.0 {
+                    return if extend[0] { c_start } else { None };
+                }
+                if t > 1.0 {
+                    return if extend[1] { c_end } else { None };
+                }
+                if t <= 0.0 && t_lo > 0.0 {
+                    return c_start;
+                }
+                if t >= 1.0 && t_hi < 1.0 {
+                    return c_end;
+                }
+                let f = ((t - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0) * lut_n as f64;
+                let i0 = (f.floor() as usize).min(lut_n);
+                let i1 = (i0 + 1).min(lut_n);
+                let frac = (f - i0 as f64) as f32;
+                match (lut[i0], lut[i1]) {
+                    (Some(c0), Some(c1)) => Some([
+                        c0[0] + (c1[0] - c0[0]) * frac,
+                        c0[1] + (c1[1] - c0[1]) * frac,
+                        c0[2] + (c1[2] - c0[2]) * frac,
+                    ]),
+                    (Some(c0), None) => Some(c0),
+                    _ => None,
+                }
+            };
             pixmap.data[ry0 * w * 4..ry1 * w * 4]
                 .par_chunks_mut(w * 4)
                 .enumerate()
@@ -323,59 +383,10 @@ impl Shading {
                         }
                         let px = x as f64 + 0.5;
                         let (ux, uy) = mat_transform_point(inv_ctm, px, py);
-                        let mut rgb = if let Some(bb) = bbox {
-                            if ux < bb[0] || ux > bb[2] || uy < bb[1] || uy > bb[3] {
-                                None
-                            } else {
-                                let t = ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
-                                if t < 0.0 {
-                                    if !extend[0] { None } else { Some(0.0) }
-                                } else if t > 1.0 {
-                                    if !extend[1] { None } else { Some(1.0) }
-                                } else {
-                                    Some(t)
-                                }
-                                .and_then(|t| {
-                                    let f = t * LUT_N as f64;
-                                    let i0 = (f.floor() as usize).min(LUT_N);
-                                    let i1 = (i0 + 1).min(LUT_N);
-                                    let frac = (f - i0 as f64) as f32;
-                                    match (lut[i0], lut[i1]) {
-                                        (Some(c0), Some(c1)) => Some([
-                                            c0[0] + (c1[0] - c0[0]) * frac,
-                                            c0[1] + (c1[1] - c0[1]) * frac,
-                                            c0[2] + (c1[2] - c0[2]) * frac,
-                                        ]),
-                                        (Some(c0), None) => Some(c0),
-                                        _ => None,
-                                    }
-                                })
-                            }
-                        } else {
-                            let t = ((ux - coords[0]) * dx + (uy - coords[1]) * dy) / denom;
-                            if t < 0.0 {
-                                if !extend[0] { None } else { Some(0.0) }
-                            } else if t > 1.0 {
-                                if !extend[1] { None } else { Some(1.0) }
-                            } else {
-                                Some(t)
-                            }
-                            .and_then(|t| {
-                                let f = t * LUT_N as f64;
-                                let i0 = (f.floor() as usize).min(LUT_N);
-                                let i1 = (i0 + 1).min(LUT_N);
-                                let frac = (f - i0 as f64) as f32;
-                                match (lut[i0], lut[i1]) {
-                                    (Some(c0), Some(c1)) => Some([
-                                        c0[0] + (c1[0] - c0[0]) * frac,
-                                        c0[1] + (c1[1] - c0[1]) * frac,
-                                        c0[2] + (c1[2] - c0[2]) * frac,
-                                    ]),
-                                    (Some(c0), None) => Some(c0),
-                                    _ => None,
-                                }
-                            })
-                        };
+                        let in_bbox = bbox
+                            .map(|bb| ux >= bb[0] && ux <= bb[2] && uy >= bb[1] && uy <= bb[3])
+                            .unwrap_or(true);
+                        let mut rgb = if in_bbox { lookup(t_at(ux, uy)) } else { None };
                         if rgb.is_none() {
                             rgb = background;
                         }
@@ -1226,7 +1237,7 @@ pub fn parse_type4_mesh_parametric(
         Some(c)
     };
     while tris.len() < max_tris {
-        let Some(flag) = r.read_bits(bp_flag) else { break };
+        let Some(flag) = r.read_bits(bp_flag).map(|f| f & 3) else { break };
         let Some(rx) = r.read_bits(bp_coord) else { break };
         let Some(ry) = r.read_bits(bp_coord) else { break };
         let Some(c) = read_comps(&mut r) else { break };
@@ -1379,7 +1390,8 @@ pub fn parse_type4_mesh(
     let mut prev: Vec<Vertex> = Vec::with_capacity(3);
 
     while tris.len() < max_tris {
-        let Some(flag) = r.read_bits(bp_flag) else {
+        // Only the low 2 bits of an edge flag are significant (ISO 32000 Tables 82 and 84).
+        let Some(flag) = r.read_bits(bp_flag).map(|f| f & 3) else {
             break;
         };
         let Some(rx) = r.read_bits(bp_coord) else {
@@ -1555,7 +1567,8 @@ pub fn parse_patch_mesh(
     };
 
     while tris.len() < max_tris {
-        let Some(flag) = r.read_bits(bp_flag) else {
+        // Only the low 2 bits of an edge flag are significant (ISO 32000 Tables 82 and 84).
+        let Some(flag) = r.read_bits(bp_flag).map(|f| f & 3) else {
             break;
         };
         let (pts, cols) = if flag == 0 {
