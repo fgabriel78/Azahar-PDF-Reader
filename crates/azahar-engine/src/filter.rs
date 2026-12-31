@@ -1439,3 +1439,35 @@ impl<'a> BitReader<'a> {
         Some(val)
     }
 }
+
+/// Width, height and component count from a JPEG's frame header (SOFn), if it has one.
+pub(crate) fn jpeg_frame_size(data: &[u8]) -> Option<(u32, u32, u8)> {
+    if data.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2usize;
+    loop {
+        while *data.get(i)? != 0xFF {
+            i += 1;
+        }
+        while *data.get(i)? == 0xFF {
+            i += 1;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            return None;
+        }
+        let len = u16::from_be_bytes([*data.get(i)?, *data.get(i + 1)?]) as usize;
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let body = data.get(i + 2..i + 8)?;
+            let h = u16::from_be_bytes([body[1], body[2]]);
+            let w = u16::from_be_bytes([body[3], body[4]]);
+            return Some((u32::from(w), u32::from(h), body[5]));
+        }
+        i += len.max(2);
+    }
+}

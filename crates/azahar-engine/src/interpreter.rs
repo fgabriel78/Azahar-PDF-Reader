@@ -43,6 +43,9 @@ const MAX_GLYPH_DRAWS: usize = 100_000;
 const SMALL_FORM_BYTES: usize = 256 * 1024;
 const MAX_CACHED_FORM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_FORMS_BIG_BYTES: usize = 128 * 1024 * 1024;
+/// Decoded bytes that ahead-of-draw JPEG decoding may hold at once.
+const PREFETCH_JPEG_BYTES: usize = 256 * 1024 * 1024;
+const TYPE3_PROC_BYTES: usize = 32 * 1024 * 1024;
 
 /// Decoded Form XObject content shared by all its uses, with lazily memoised scans.
 struct FormBody {
@@ -118,6 +121,12 @@ pub(crate) struct RenderCache {
     /// reduced decode size.
     jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), crate::filter::DecodedJpeg>,
     jpeg_prefetch_bytes: usize,
+    type3_fonts: HashMap<ObjRef, Arc<Type3Font>>,
+    /// Decoded Type 3 glyph procedures, up to `TYPE3_PROC_BYTES` in total.
+    type3_procs: HashMap<ObjRef, Arc<Vec<u8>>>,
+    type3_procs_bytes: usize,
+    /// JPEG frame sizes read by [`Interpreter::jpeg_frame_dims`].
+    jpeg_dims: HashMap<ObjRef, Option<(u32, u32)>>,
     oc_cache: HashMap<(u64, String), bool>,
     default_cs_scope: Option<u64>,
     default_cs: Option<Arc<[Option<ColorSpace>; 3]>>,
@@ -310,7 +319,20 @@ enum ActiveFont {
     Type3 {
         dict: Arc<Dict>,
         resources: Arc<Dict>,
+        obj: Option<ObjRef>,
     },
+}
+
+/// What [`Interpreter::draw_type3_text`] derives from a Type 3 font dictionary, kept per font
+/// object so each `Tj` does not rebuild it.
+struct Type3Font {
+    font_mat: [f64; 6],
+    /// The font's own /Resources and the stable scope they are cached under.
+    own_res: Option<(Arc<Dict>, u64)>,
+    char_procs: Dict,
+    first_char: usize,
+    widths: Vec<f64>,
+    code_names: HashMap<u8, String>,
 }
 
 /// A pattern selected with `scn`/`SCN`, captured where it was selected: ISO 32000 §8.7.3.1 —
@@ -427,6 +449,9 @@ pub(crate) fn render_page_internal(
     let font_cache = &mut session.font_cache;
     let next_scope = &mut session.next_scope;
     let form_cache = &mut session.form_cache;
+    // Pre-decoded JPEGs a previous page never drew would only hold memory.
+    form_cache.jpeg_prefetch.clear();
+    form_cache.jpeg_prefetch_bytes = 0;
     let smask_img_cache = &mut session.smask_img_cache;
 
     if !contents_sources.is_empty() {
@@ -1090,6 +1115,69 @@ impl<'a> Interpreter<'a> {
 
     /// Resolve an Image XObject or inline image `/ColorSpace` entry, applying
     /// `/DefaultGray`, `/DefaultRGB`, and `/DefaultCMYK` per ISO 32000-1 §8.6.5.6.
+    /// Scope that an image decode depends on. Decoded samples only vary with the resources when
+    /// `/Default*` colour spaces are in effect or the colour space names a resource, so other
+    /// images share one cache entry across pages and forms.
+    fn image_cache_scope(&mut self, cs: Option<&PdfObject>, resources: &Dict) -> u64 {
+        if self.form_cache.default_cs_scope != Some(self.res_scope) {
+            let loaded = self.load_default_cs(resources);
+            self.form_cache.default_cs = loaded;
+            self.form_cache.default_cs_scope = Some(self.res_scope);
+        }
+        if self.form_cache.default_cs.is_some()
+            || cs.is_some_and(|o| self.colorspace_names_resource(o, 0))
+        {
+            self.res_scope
+        } else {
+            0
+        }
+    }
+
+    fn colorspace_names_resource(&self, obj: &PdfObject, depth: usize) -> bool {
+        if depth > 4 {
+            return true;
+        }
+        let Ok(resolved) = self.doc.resolve(obj) else {
+            return false;
+        };
+        if let Some(name) = resolved.as_name() {
+            return !matches!(
+                name,
+                "DeviceGray" | "G" | "DeviceRGB" | "RGB" | "DeviceCMYK" | "CMYK" | "Pattern"
+            );
+        }
+        let Some(arr) = resolved.as_array() else {
+            return false;
+        };
+        match arr.first().and_then(|o| o.as_name()) {
+            Some("Indexed" | "I") => arr.get(1).is_some_and(|b| self.colorspace_names_resource(b, depth + 1)),
+            Some("Separation" | "DeviceN") => {
+                arr.get(2).is_some_and(|b| self.colorspace_names_resource(b, depth + 1))
+            }
+            Some("ICCBased" | "CalGray" | "CalRGB" | "Lab") => false,
+            _ => true,
+        }
+    }
+
+    /// Frame size from the header of a bare DCT image stream, remembered per object.
+    fn jpeg_frame_dims(&mut self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Option<(u32, u32)> {
+        if let Some(dims) = obj_ref.and_then(|r| self.form_cache.jpeg_dims.get(&r)) {
+            return *dims;
+        }
+        let dims = self
+            .doc
+            .raw_stream_prefix(stm, 64 * 1024)
+            .and_then(|b| crate::filter::jpeg_frame_size(&b))
+            .filter(|&(fw, fh, _)| fw > 0 && fh > 0)
+            .map(|(fw, fh, _)| (fw, fh));
+        if let Some(r) = obj_ref {
+            if self.form_cache.jpeg_dims.len() < 65_536 {
+                self.form_cache.jpeg_dims.insert(r, dims);
+            }
+        }
+        dims
+    }
+
     fn resolve_image_colorspace(&mut self, obj: &PdfObject, resources: &Dict) -> ColorSpace {
         if let Ok(resolved) = self.doc.resolve(obj) {
             if let Some(name) = resolved.as_name() {
@@ -1686,8 +1774,10 @@ impl<'a> Interpreter<'a> {
         if draws.len() < 2 {
             return;
         }
-        let mut jobs: Vec<((ObjRef, Option<(u32, u32)>), Vec<u8>, Dict, Option<i64>, (u32, u32))> = Vec::new();
-        let mut budget = self.limits.max_image_pixels.min(64_000_000);
+        let mut jobs: Vec<((ObjRef, Option<(u32, u32)>), Vec<u8>, Option<i64>, (u32, u32))> = Vec::new();
+        // Decoded bytes the pre-decode may hold at once, counting entries still waiting for
+        // their `Do`; sized from each JPEG's own frame header, not the PDF's /Width /Height.
+        let mut budget = PREFETCH_JPEG_BYTES.saturating_sub(self.form_cache.jpeg_prefetch_bytes);
         for (name, ctm) in draws {
             let Some(obj) = xobjects.dict_get(&name) else { continue };
             let Some(r) = obj.as_ref() else { continue };
@@ -1708,12 +1798,13 @@ impl<'a> Interpreter<'a> {
             };
             let (w, h) = (dim("Width"), dim("Height"));
             let px = u64::from(w) * u64::from(h);
-            if px == 0 || px > 16_000_000 || px > budget {
+            if px == 0 || px > self.limits.max_image_pixels.min(16_000_000) {
                 continue;
             }
             let resolved = self.doc.resolve_stream_filter_dict(dict);
             let (filters, parms) = extract_filters(&resolved);
-            if !filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT")) {
+            // Only bare DCT streams: their frame header can be read before decoding.
+            if !matches!(filters.as_slice(), ["DCTDecode" | "DCT"]) {
                 continue;
             }
             let reducible = !dict.contains_key("Mask");
@@ -1723,16 +1814,25 @@ impl<'a> Interpreter<'a> {
                 .filter(|&(tw, th)| tw <= w / 2 && th <= h / 2);
             let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
             let key = (r, target);
+            let img_scope = self.image_cache_scope(dict.get("ColorSpace"), resources);
             if self.form_cache.jpeg_prefetch.contains_key(&key)
-                || self.form_cache.images.contains_key(&(r, self.res_scope, target.or(reduce_to)))
+                || self.form_cache.images.contains_key(&(r, img_scope, target.or(reduce_to)))
                 || jobs.iter().any(|(k, ..)| *k == key)
             {
                 continue;
             }
-            let color_transform = extract_color_transform(&resolved, &filters, &parms);
-            budget -= px;
             let raw = self.doc.raw_stream_bytes(&stm, Some(r));
-            jobs.push((key, raw, resolved, color_transform, (w, h)));
+            let Some((fw, fh, nc)) = crate::filter::jpeg_frame_size(&raw) else { continue };
+            if (fw, fh) != (w, h) {
+                continue;
+            }
+            let bytes = px * u64::from(nc.max(4));
+            if bytes > budget as u64 {
+                continue;
+            }
+            budget -= bytes as usize;
+            let color_transform = extract_color_transform(&resolved, &filters, &parms);
+            jobs.push((key, raw, color_transform, (w, h)));
         }
         if jobs.len() < 2 {
             return;
@@ -1740,20 +1840,15 @@ impl<'a> Interpreter<'a> {
         let limits = self.limits;
         let decoded: Vec<_> = jobs
             .into_par_iter()
-            .filter_map(|(key, raw, dict, color_transform, (w, h))| {
-                let jpeg_bytes = decode_prefix_filters(&raw, &dict, &["DCTDecode", "DCT"], limits);
+            .filter_map(|(key, raw, color_transform, (w, h))| {
                 let min_size = key.1.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
-                crate::filter::decode_jpeg_scaled(&jpeg_bytes, color_transform, min_size, limits)
+                crate::filter::decode_jpeg_scaled(&raw, color_transform, min_size, limits)
                     .ok()
                     .map(|j| (key, j))
             })
             .collect();
         let cache = &mut *self.form_cache;
         for (key, jpeg) in decoded {
-            if cache.jpeg_prefetch_bytes + jpeg.data.len() > 512 * 1024 * 1024 {
-                cache.jpeg_prefetch.clear();
-                cache.jpeg_prefetch_bytes = 0;
-            }
             cache.jpeg_prefetch_bytes += jpeg.data.len();
             cache.jpeg_prefetch.insert(key, jpeg);
         }
@@ -5734,6 +5829,7 @@ form_pixels: self.form_pixels,
             return ActiveFont::Type3 {
                 dict: Arc::new(fdict.clone()),
                 resources: Arc::new(resources.clone()),
+                obj: obj_ref,
             };
         }
         let base_font = fdict
@@ -6356,12 +6452,13 @@ form_pixels: self.form_pixels,
             ActiveFont::Type3 {
                 dict,
                 resources: font_res,
+                obj,
             } => {
                 self.flush_text_fill();
                 self.flush_text_knockout();
                 // Type 3 fonts can have arbitrary /FontMatrix scales (e.g. [1 0 0 1 0 0] with
                 // 0.12 Tf), so never apply LoadedFont subpixel culling before dispatching them.
-                return self.draw_type3_text(&dict, bytes, &font_res);
+                return self.draw_type3_text(&dict, obj, bytes, &font_res);
             }
             ActiveFont::Loaded(f) => f,
         };
@@ -6943,9 +7040,9 @@ form_pixels: self.form_pixels,
         Ok(())
     }
 
-    fn draw_type3_text(&mut self, fdict: &Dict, bytes: &[u8], page_res: &Dict) -> Result<()> {
-        if self.depth >= MAX_FORM_DEPTH {
-            return Ok(());
+    fn type3_font(&mut self, fdict: &Dict, obj: Option<ObjRef>) -> Option<Arc<Type3Font>> {
+        if let Some(f) = obj.and_then(|r| self.form_cache.type3_fonts.get(&r)) {
+            return Some(Arc::clone(f));
         }
         let font_mat = fdict
             .get("FontMatrix")
@@ -6956,21 +7053,15 @@ form_pixels: self.form_pixels,
             .get("Resources")
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| o.as_dict().cloned());
-        let type3_scope = if own_font_res.is_some() {
+        let own_res = own_font_res.map(|d| {
             let s = *self.next_scope;
             *self.next_scope = self.next_scope.wrapping_add(1);
-            s
-        } else {
-            self.res_scope
-        };
-        let font_res = own_font_res.unwrap_or_else(|| page_res.clone());
-        let Some(char_procs) = fdict
+            (Arc::new(d), s)
+        });
+        let char_procs = fdict
             .get("CharProcs")
             .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| o.as_dict().cloned())
-        else {
-            return Ok(());
-        };
+            .and_then(|o| o.as_dict().cloned())?;
         let first_char = fdict
             .get("FirstChar")
             .and_then(|o| o.as_int())
@@ -7032,6 +7123,60 @@ form_pixels: self.form_pixels,
             }
         }
 
+        let font = Arc::new(Type3Font {
+            font_mat,
+            own_res,
+            char_procs,
+            first_char,
+            widths,
+            code_names,
+        });
+        if let Some(r) = obj {
+            if self.form_cache.type3_fonts.len() < 4096 {
+                self.form_cache.type3_fonts.insert(r, Arc::clone(&font));
+            }
+        }
+        Some(font)
+    }
+
+    fn type3_proc(&mut self, stm: &PdfStream, proc_ref: Option<ObjRef>) -> Option<Arc<Vec<u8>>> {
+        if let Some(d) = proc_ref.and_then(|r| self.form_cache.type3_procs.get(&r)) {
+            return Some(Arc::clone(d));
+        }
+        let data = Arc::new(self.doc.decode_stream(stm, proc_ref).ok()?);
+        if let Some(r) = proc_ref {
+            let cache = &mut *self.form_cache;
+            if cache.type3_procs_bytes + data.len() <= TYPE3_PROC_BYTES {
+                cache.type3_procs_bytes += data.len();
+                cache.type3_procs.insert(r, Arc::clone(&data));
+            }
+        }
+        Some(data)
+    }
+
+    fn draw_type3_text(
+        &mut self,
+        fdict: &Dict,
+        obj: Option<ObjRef>,
+        bytes: &[u8],
+        page_res: &Dict,
+    ) -> Result<()> {
+        if self.depth >= MAX_FORM_DEPTH {
+            return Ok(());
+        }
+        let Some(font) = self.type3_font(fdict, obj) else {
+            return Ok(());
+        };
+        let font_mat = font.font_mat;
+        let (font_res, type3_scope) = match &font.own_res {
+            Some((d, s)) => (&**d, *s),
+            None => (page_res, self.res_scope),
+        };
+        let char_procs = &font.char_procs;
+        let first_char = font.first_char;
+        let widths = &font.widths;
+        let code_names = &font.code_names;
+
         let tfs = self.gstate.font_size;
         let th = self.gstate.horiz_scale / 100.0;
         let tr = self.gstate.text_rise;
@@ -7053,7 +7198,7 @@ form_pixels: self.form_pixels,
                     if let Some(proc_obj) = char_procs.get(gname) {
                         let proc_ref = proc_obj.as_ref();
                         if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(proc_obj) {
-                            if let Ok(data) = self.doc.decode_stream(&stm, proc_ref) {
+                            if let Some(data) = self.type3_proc(&stm, proc_ref) {
                                 self.active_type3.push(proc_key);
                                 let t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
                                 let glyph_to_user =
@@ -7140,7 +7285,7 @@ form_pixels: self.form_pixels,
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
                                 };
-                                let _ = sub.execute_stream(&data, &font_res);
+                                let _ = sub.execute_stream(&data, font_res);
                                 proc_wx = sub.type3_wx;
                                 self.op_count = sub.op_count;
                                 self.form_op_count = sub.form_op_count;
@@ -8483,12 +8628,20 @@ form_pixels: self.form_pixels,
         // decodes them again.
         let reducible = !is_mask && streaming_size.is_none() && !stm.dict.contains_key("Mask");
         let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
+        // The decoder delivers the JPEG's own frame size, which may disagree with /Width
+        // /Height; scale against what will actually be decoded.
+        let (jw, jh) = if reducible && matches!(filters.as_slice(), ["DCTDecode" | "DCT"]) {
+            self.jpeg_frame_dims(stm, obj_ref).unwrap_or((w, h))
+        } else {
+            (w, h)
+        };
         let jpeg_target = (reducible && filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT")))
-            .then(|| image_target_size(w, h, ctm, 1.25))
+            .then(|| image_target_size(jw, jh, ctm, 1.25))
             .flatten()
-            .filter(|&(tw, th)| tw <= w / 2 && th <= h / 2);
+            .filter(|&(tw, th)| tw <= jw / 2 && th <= jh / 2);
+        let img_scope = self.image_cache_scope(stm.dict.get("ColorSpace"), resources);
         let cache_key = obj_ref.map(|r| {
-            (r, self.res_scope, bounded_streaming.as_ref().map(|(size, _)| *size).or(jpeg_target).or(reduce_to))
+            (r, img_scope, bounded_streaming.as_ref().map(|(size, _)| *size).or(jpeg_target).or(reduce_to))
         });
 
         // Reuse decoded Image XObject across repeated `Do` invocations (`fotos`, icons, stamps).
@@ -8727,7 +8880,7 @@ form_pixels: self.form_pixels,
                     self.limits,
                 );
                 let color_transform = extract_color_transform(&resolved_stm_dict, &filters, &parms);
-                let min_size = jpeg_target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+                let min_size = jpeg_target.map(|(tw, th)| (tw as f64 / jw as f64, th as f64 / jh as f64));
                 let Ok(jpeg) =
                     crate::filter::decode_jpeg_scaled(&pre_jpeg, color_transform, min_size, self.limits)
                 else {
