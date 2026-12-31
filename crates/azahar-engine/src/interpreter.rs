@@ -6703,9 +6703,10 @@ form_pixels: self.form_pixels,
         let Some(dict) = resolved.as_dict() else {
             return;
         };
-        let Some(sh) = self.parse_shading(dict, sh_ref, resources) else {
+        let Some(mut sh) = self.parse_shading(dict, sh_ref, resources) else {
             return;
         };
+        sh.clear_background();
         let eff_clip = self.effective_clip();
         if self.knockout || self.group_alpha.is_some() || self.group_shape.is_some() {
             if let Some(mut tmp) = Pixmap::new_transparent(self.pixmap.width, self.pixmap.height) {
@@ -6829,7 +6830,7 @@ form_pixels: self.form_pixels,
                 && (func.is_some()
                     || matches!(
                         cs,
-                        ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. }
+                        ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. } | ColorSpace::Lab { .. }
                     ))
             {
                 let n_comp = if func.is_some() { 1 } else { cs.n_components() };
