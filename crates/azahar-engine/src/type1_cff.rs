@@ -346,6 +346,7 @@ pub fn parse_cff(data: &[u8], limits: &Limits) -> Option<CffOrType1Font> {
             scale,
             stack: Vec::with_capacity(48),
             ps_stack: Vec::with_capacity(8),
+            transient: [0.0; 32],
             flex_pts: Vec::new(),
             in_flex: false,
             n_stems: 0,
@@ -785,6 +786,8 @@ struct CharStringRunner<'a> {
     scale: f64,
     stack: Vec<f64>,
     ps_stack: Vec<f64>,
+    /// Type 2 transient array (`put` / `get`).
+    transient: [f64; 32],
     flex_pts: Vec<(f64, f64)>,
     in_flex: bool,
     n_stems: usize,
@@ -945,17 +948,86 @@ impl<'a> CharStringRunner<'a> {
                     let sub = cs.get(i + 1).copied().unwrap_or(0);
                     i += 2;
                     match sub {
-                        11 | 12 => {
+                        // Arithmetic, logic and storage operators (Adobe TN 5177, §4.5-4.6).
+                        3 | 4 | 10 | 11 | 12 | 15 | 24 => {
                             let rhs = self.stack.pop()?;
                             let lhs = self.stack.last_mut()?;
-                            *lhs = if sub == 11 { *lhs - rhs } else { *lhs / rhs };
+                            *lhs = match sub {
+                                3 => f64::from(u8::from(*lhs != 0.0 && rhs != 0.0)),
+                                4 => f64::from(u8::from(*lhs != 0.0 || rhs != 0.0)),
+                                10 => *lhs + rhs,
+                                11 => *lhs - rhs,
+                                12 => *lhs / rhs,
+                                15 => f64::from(u8::from(*lhs == rhs)),
+                                _ => *lhs * rhs,
+                            };
                             if !lhs.is_finite() {
                                 return None;
                             }
                         }
-                        14 => {
-                            let operand = self.stack.last_mut()?;
-                            *operand = -*operand;
+                        5 | 9 | 14 | 26 => {
+                            let v = self.stack.last_mut()?;
+                            *v = match sub {
+                                5 => f64::from(u8::from(*v == 0.0)),
+                                9 => v.abs(),
+                                14 => -*v,
+                                _ => v.max(0.0).sqrt(),
+                            };
+                        }
+                        18 => {
+                            self.stack.pop()?;
+                        }
+                        20 => {
+                            let idx = self.stack.pop()?;
+                            let val = self.stack.pop()?;
+                            if let Some(slot) = self.transient.get_mut(idx as usize) {
+                                *slot = val;
+                            }
+                        }
+                        21 => {
+                            let idx = self.stack.pop()?;
+                            self.stack.push(self.transient.get(idx as usize).copied().unwrap_or(0.0));
+                        }
+                        22 => {
+                            let v2 = self.stack.pop()?;
+                            let v1 = self.stack.pop()?;
+                            let s2 = self.stack.pop()?;
+                            let s1 = self.stack.last_mut()?;
+                            if v1 > v2 {
+                                *s1 = s2;
+                            }
+                        }
+                        23 => {
+                            // `random`: any value in (0, 1]; keep rendering deterministic.
+                            self.stack.push(0.5);
+                        }
+                        27 => {
+                            let v = *self.stack.last()?;
+                            self.stack.push(v);
+                        }
+                        28 => {
+                            let n = self.stack.len();
+                            if n < 2 {
+                                return None;
+                            }
+                            self.stack.swap(n - 1, n - 2);
+                        }
+                        29 => {
+                            let i = self.stack.pop()?.max(0.0) as usize;
+                            let n = self.stack.len();
+                            let v = *self.stack.get(n.checked_sub(i + 1)?)?;
+                            self.stack.push(v);
+                        }
+                        30 => {
+                            let j = self.stack.pop()?;
+                            let n = self.stack.pop()?;
+                            if n > 0.0 {
+                                let n = n as usize;
+                                let len = self.stack.len();
+                                let start = len.checked_sub(n)?;
+                                let k = (j as i64).rem_euclid(n as i64) as usize;
+                                self.stack[start..].rotate_right(k);
+                            }
                         }
                         34 if self.stack.len() >= 7 => {
                             // hflex
@@ -1617,6 +1689,7 @@ pub fn parse_type1(data: &[u8], len1: usize, len2: usize, limits: &Limits) -> Op
                                 scale: font.scale,
                                 stack: Vec::with_capacity(32),
                                 ps_stack: Vec::with_capacity(8),
+                                transient: [0.0; 32],
                                 flex_pts: Vec::new(),
                                 in_flex: false,
                                 n_stems: 0,
@@ -1839,6 +1912,7 @@ mod tests {
             scale: 1.0,
             stack: Vec::new(),
             ps_stack: Vec::new(),
+            transient: [0.0; 32],
             flex_pts: Vec::new(),
             in_flex: false,
             n_stems: 0,
@@ -1860,5 +1934,41 @@ mod tests {
         assert_eq!((runner.x, runner.y), (7.0, 9.0));
         assert!(runner.path.total_points() >= 3);
         assert!(runner.exec_type2(&[140, 139, 12, 12], 0).is_none());
+    }
+
+    #[test]
+    fn type2_storage_and_stack_operators() {
+        let limits = Limits::default();
+        let mut runner = CharStringRunner {
+            path: Path::new(),
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            stack: Vec::new(),
+            ps_stack: Vec::new(),
+            transient: [0.0; 32],
+            flex_pts: Vec::new(),
+            in_flex: false,
+            n_stems: 0,
+            has_width: false,
+            glyph_width: None,
+            ops: 0,
+            seac: None,
+            limits: &limits,
+            local_subrs: &[],
+            global_subrs: &[],
+        };
+        let cs = [
+            139, 139, 21, // 0 0 rmoveto
+            144, 139, 12, 20, // 5 0 put
+            139, 12, 21, 141, 12, 24, // 0 get 2 mul -> 10
+            140, 141, 142, 142, 140, 12, 30, // 1 2 3  3 1 roll -> 10 3 1 2
+            12, 18, 12, 18, 12, 28, // drop drop exch -> 3 10
+            140, 12, 29, 140, 12, 22, // 1 index 1 ifelse -> 10
+            135, 12, 9, 5, // -4 abs rlineto
+            14,
+        ];
+        assert_eq!(runner.exec_type2(&cs, 0), Some(()));
+        assert_eq!((runner.x, runner.y), (10.0, 4.0));
     }
 }
