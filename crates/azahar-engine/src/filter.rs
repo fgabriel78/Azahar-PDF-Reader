@@ -516,6 +516,10 @@ fn patch_jpeg_color_transform(data: &[u8], ct: i64) -> Option<Vec<u8>> {
 /// directly into a box-averaged `(out_w, out_h)` downsampled buffer using O(width) RAM
 /// and 2-stage inflate/unfilter+downsample pipelining instead of materializing multi-gigabyte
 /// uncompressed images (e.g. 46341×46341 RGB).
+///
+/// With `grid = Some((x_edges, y_edges))` (`out_w + 1` / `out_h + 1` increasing source
+/// coordinates) each output texel is instead the exact area average of the source over
+/// `[x_edges[i], x_edges[i+1]] x [y_edges[j], y_edges[j+1]]`, partial source pixels weighted.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_flate_image_downsampled(
     raw: &[u8],
@@ -525,6 +529,7 @@ pub fn decode_flate_image_downsampled(
     nc: usize,
     out_w: u32,
     out_h: u32,
+    grid: Option<(&[f64], &[f64])>,
 ) -> Result<Vec<u8>> {
     if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || nc == 0 || nc > 4 {
         return Err(PdfError::FilterError(
@@ -563,6 +568,15 @@ pub fn decode_flate_image_downsampled(
     const BATCH_ROWS: usize = 64;
     let batch_bytes = raw_stride.saturating_mul(BATCH_ROWS);
 
+    let mut frac = match grid {
+        Some((xe, ye)) => {
+            if xe.len() != tw + 1 || ye.len() != th + 1 {
+                return Err(PdfError::FilterError("invalid area grid".to_string()));
+            }
+            Some(FracGrid::new(xe, ye, sw, tw, nc))
+        }
+        None => None,
+    };
     let mut out = vec![0u8; tw * th * nc];
     let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(3);
     let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
@@ -651,6 +665,12 @@ pub fn decode_flate_image_downsampled(
                 }
             }
 
+            if let Some(fg) = frac.as_mut() {
+                fg.add_batch(&buf, raw_stride, data_off, n_rows, &mut out);
+                let _ = ret_tx.send(buf);
+                continue;
+            }
+
             // Pass 2: accumulate each contiguous sub-range belonging to the same output row `dy`.
             let mut r = 0usize;
             while r < n_rows {
@@ -709,7 +729,10 @@ pub fn decode_flate_image_downsampled(
             let _ = ret_tx.send(buf);
         }
 
-        if dy < th && rows_in_band > 0 {
+        if let Some(fg) = frac.as_mut() {
+            fg.finish(&mut out);
+        }
+        if frac.is_none() && dy < th && rows_in_band > 0 {
             flush_downsample_row(
                 &accum,
                 rows_in_band,
@@ -728,6 +751,135 @@ pub fn decode_flate_image_downsampled(
 
     res?;
     Ok(out)
+}
+
+/// Exact area-weighted accumulation of streamed source rows onto a fractional output grid.
+struct FracGrid<'a> {
+    /// Per output column: first/last source column (exclusive end) and their partial weights.
+    x_spans: Vec<(usize, usize, f32, f32)>,
+    col_w: Vec<f32>,
+    y_edges: &'a [f64],
+    nc: usize,
+    tw: usize,
+    src_y: usize,
+    dy: usize,
+    row_w: f64,
+    accum: Vec<f32>,
+    sums: Vec<f32>,
+}
+
+impl<'a> FracGrid<'a> {
+    fn new(x_edges: &[f64], y_edges: &'a [f64], sw: usize, tw: usize, nc: usize) -> Self {
+        let mut x_spans = Vec::with_capacity(tw);
+        let mut col_w = Vec::with_capacity(tw);
+        for i in 0..tw {
+            let lo = x_edges[i].clamp(0.0, sw as f64);
+            let hi = x_edges[i + 1].clamp(lo, sw as f64);
+            let s0 = (lo.floor() as usize).min(sw - 1);
+            let s1 = (hi.ceil() as usize).clamp(s0 + 1, sw);
+            let w_first = ((s0 + 1) as f64).min(hi) - lo;
+            let w_last = hi - ((s1 - 1) as f64).max(lo);
+            x_spans.push((s0, s1, w_first.max(0.0) as f32, w_last.max(0.0) as f32));
+            col_w.push((hi - lo) as f32);
+        }
+        Self {
+            x_spans,
+            col_w,
+            y_edges,
+            nc,
+            tw,
+            src_y: 0,
+            dy: 0,
+            row_w: 0.0,
+            accum: vec![0.0; tw * nc],
+            sums: Vec::new(),
+        }
+    }
+
+    fn row_sums(row: &[u8], spans: &[(usize, usize, f32, f32)], nc: usize, out: &mut [f32]) {
+        for (dx, &(s0, s1, wf, wl)) in spans.iter().enumerate() {
+            for c in 0..nc {
+                let v = if s1 - s0 == 1 {
+                    row[s0 * nc + c] as f32 * wf
+                } else {
+                    let mut mid = 0u32;
+                    for sx in s0 + 1..s1 - 1 {
+                        mid += row[sx * nc + c] as u32;
+                    }
+                    row[s0 * nc + c] as f32 * wf + mid as f32 + row[(s1 - 1) * nc + c] as f32 * wl
+                };
+                out[dx * nc + c] = v;
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut [u8]) {
+        let th = self.y_edges.len() - 1;
+        if self.dy < th {
+            let base = self.dy * self.tw * self.nc;
+            for dx in 0..self.tw {
+                let area = self.col_w[dx] as f64 * self.row_w;
+                for c in 0..self.nc {
+                    let i = dx * self.nc + c;
+                    out[base + i] = if area > 1e-9 {
+                        (self.accum[i] as f64 / area).round().clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        self.accum.fill(0.0);
+        self.row_w = 0.0;
+        self.dy += 1;
+    }
+
+    fn add_batch(&mut self, buf: &[u8], stride: usize, data_off: usize, n_rows: usize, out: &mut [u8]) {
+        let th = self.y_edges.len() - 1;
+        let row_len = self.tw * self.nc;
+        self.sums.resize(n_rows * row_len, 0.0);
+        let spans = &self.x_spans;
+        let nc = self.nc;
+        let y0 = self.src_y;
+        let (lo, hi) = (self.y_edges[0], self.y_edges[th]);
+        self.sums[..n_rows * row_len]
+            .par_chunks_mut(row_len)
+            .enumerate()
+            .for_each(|(r, dst)| {
+                let y = (y0 + r) as f64;
+                if y + 1.0 > lo && y < hi {
+                    Self::row_sums(&buf[r * stride + data_off..(r + 1) * stride], spans, nc, dst);
+                }
+            });
+        for r in 0..n_rows {
+            let y = self.src_y as f64;
+            self.src_y += 1;
+            while self.dy < th {
+                let (e0, e1) = (self.y_edges[self.dy], self.y_edges[self.dy + 1]);
+                let w = (y + 1.0).min(e1) - y.max(e0);
+                if w > 0.0 {
+                    let wf = w as f32;
+                    let src = &self.sums[r * row_len..(r + 1) * row_len];
+                    for (a, &v) in self.accum.iter_mut().zip(src) {
+                        *a += v * wf;
+                    }
+                    self.row_w += w;
+                }
+                if e1 <= y + 1.0 {
+                    self.flush(out);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut [u8]) {
+        let th = self.y_edges.len() - 1;
+        if self.dy < th && self.row_w > 0.0 {
+            self.flush(out);
+        }
+    }
 }
 
 #[inline]
@@ -1305,5 +1457,27 @@ impl<'a> BitReader<'a> {
             self.bit_pos += 1;
         }
         Some(val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_flate_image_downsampled;
+    use std::io::Write;
+
+    #[test]
+    fn downsampled_grid_weights_partial_source_pixels() {
+        let src = [0u8, 255, 0, 255, 255, 0, 255, 0];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&src).unwrap();
+        let raw = enc.finish().unwrap();
+        let out = decode_flate_image_downsampled(&raw, None, 4, 2, 1, 2, 1, Some((&[0.0, 1.5, 4.0], &[0.0, 2.0])))
+            .unwrap();
+        // The two rows are complementary, so both texels average to 127.5.
+        assert_eq!(out, vec![128, 128]);
+        let out = decode_flate_image_downsampled(&raw, None, 4, 2, 1, 2, 1, Some((&[0.0, 1.5, 4.0], &[0.0, 1.0])))
+            .unwrap();
+        // Row 0 only: (0 * 1 + 255 * 0.5) / 1.5 and (255 * 0.5 + 0 + 255) / 2.5.
+        assert_eq!(out, vec![85, 153]);
     }
 }

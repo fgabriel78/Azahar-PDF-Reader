@@ -8179,8 +8179,44 @@ form_pixels: self.form_pixels,
         let is_jpx = filters.iter().any(|&f| f == "JPXDecode");
         let is_jbig2 = filters.iter().any(|&f| f == "JBIG2Decode");
 
+        // An upright, minified streamed image is reduced straight onto the device pixel grid
+        // with an exact box filter (each device pixel = mean of the source area under it), then
+        // drawn 1:1, so sub-pixel detail averages out instead of being resampled twice.
+        // Only uncached (oversized) decodes: a cached image must stay valid for any CTM.
+        let pixel_grid = streaming_size.filter(|_| oversized_streaming).and_then(|_| {
+            if ctm[1] != 0.0 || ctm[2] != 0.0 || ctm[0] <= 0.0 || ctm[3] >= 0.0 {
+                return None;
+            }
+            if ["Mask", "SMask"].iter().any(|&k| stm.dict.contains_key(k)) {
+                return None;
+            }
+            let (a, d) = (ctm[0], -ctm[3]);
+            if a > w as f64 || d > h as f64 {
+                return None;
+            }
+            let (left, top) = (ctm[4], ctm[5] + ctm[3]);
+            let gx0 = left.max(0.0).floor();
+            let gx1 = (left + a).min(canvas_w as f64).ceil();
+            let gy0 = top.max(0.0).floor();
+            let gy1 = (top + d).min(canvas_h as f64).ceil();
+            if !(gx1 > gx0 && gy1 > gy0) || gx1 - gx0 > 8192.0 || gy1 - gy0 > 8192.0 {
+                return None;
+            }
+            let edges = |g0: f64, n: f64, origin: f64, extent: f64, src: u32| -> Vec<f64> {
+                (0..=n as usize)
+                    .map(|i| ((g0 + i as f64 - origin) / extent * src as f64).clamp(0.0, src as f64))
+                    .collect()
+            };
+            let xe = edges(gx0, gx1 - gx0, left, a, w);
+            let ye = edges(gy0, gy1 - gy0, top, d, h);
+            Some((xe, ye, gx0, gy0, w as f64 / a, h as f64 / d))
+        });
+        let mut draw_ctm = self.gstate.ctm;
         let (mut w, mut h) = (w, h);
         let rgba = if let Some((tw, th)) = streaming_size {
+            let (tw, th) = pixel_grid
+                .as_ref()
+                .map_or((tw, th), |(xe, ye, ..)| ((xe.len() - 1) as u32, (ye.len() - 1) as u32));
             let bounded = bounded_streaming.is_some();
             let cs = bounded_streaming.map(|(_, cs)| cs).unwrap_or_else(|| {
                 stm.dict.get("ColorSpace")
@@ -8203,6 +8239,7 @@ form_pixels: self.form_pixels,
                 nc,
                 tw,
                 th,
+                pixel_grid.as_ref().map(|(xe, ye, ..)| (xe.as_slice(), ye.as_slice())),
             ) {
                 Ok(pixels) => pixels,
                 Err(err) if bounded => return Err(err),
@@ -8211,7 +8248,7 @@ form_pixels: self.form_pixels,
             w = tw;
             h = th;
             let fill_rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
-            decode_raw_image_to_rgba(
+            let mut rgba = decode_raw_image_to_rgba(
                 w,
                 h,
                 8,
@@ -8222,7 +8259,22 @@ form_pixels: self.form_pixels,
                 decode_arr.as_deref(),
                 color_key_mask.as_deref(),
                 smask_matte,
-            )
+            );
+            if let Some((xe, ye, gx0, gy0, src_per_px_x, src_per_px_y)) = &pixel_grid {
+                // Device pixels only partly covered by the image keep that coverage as alpha.
+                let cov = |e: &[f64], i: usize, per_px: f64| ((e[i + 1] - e[i]) / per_px).clamp(0.0, 1.0);
+                for (j, row) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
+                    let cy = cov(ye, j, *src_per_px_y);
+                    for (i, px) in row.chunks_exact_mut(4).enumerate() {
+                        let c = cy * cov(xe, i, *src_per_px_x);
+                        if c < 1.0 {
+                            px[3] = (px[3] as f64 * c).round() as u8;
+                        }
+                    }
+                }
+                draw_ctm = [w as f64, 0.0, 0.0, -(h as f64), *gx0, gy0 + h as f64];
+            }
+            rgba
         } else if is_jpeg {
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
             let pre_jpeg = decode_prefix_filters(
@@ -8498,7 +8550,7 @@ form_pixels: self.form_pixels,
                     w,
                     h,
                     &rgba,
-                    self.gstate.ctm,
+                    draw_ctm,
                     1.0,
                     BlendMode::Normal,
                     eff_clip.as_deref(),
@@ -8523,7 +8575,7 @@ form_pixels: self.form_pixels,
                 w,
                 h,
                 &rgba,
-                self.gstate.ctm,
+                draw_ctm,
                 self.gstate.fill_alpha,
                 self.gstate.blend_mode,
                 eff_clip.as_deref(),
