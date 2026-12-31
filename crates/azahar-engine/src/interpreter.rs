@@ -996,8 +996,20 @@ impl<'a> Interpreter<'a> {
         streams: &[(PdfStream, Option<ObjRef>)],
         resources: &Dict,
     ) -> Result<()> {
+        self.execute_page_contents_inner(streams, resources, false)
+    }
+
+    /// `force_stream`: the contents decode to more than `max_stream_decode_bytes` (e.g. hundreds
+    /// of MiB of comments from a tiny compressed stream), so they are streamed through the lexer
+    /// in O(1) RAM instead, up to 2 GiB decoded.
+    fn execute_page_contents_inner(
+        &mut self,
+        streams: &[(PdfStream, Option<ObjRef>)],
+        resources: &Dict,
+        force_stream: bool,
+    ) -> Result<()> {
         let total_raw: usize = streams.iter().map(|(s, _)| s.data_len).sum();
-        let can_stream_direct = total_raw >= 16 * 1024 * 1024
+        let can_stream_direct = (force_stream || total_raw >= 16 * 1024 * 1024)
             && streams.iter().all(|(s, _)| self.is_streamable_content(s));
 
         if can_stream_direct {
@@ -1006,9 +1018,11 @@ impl<'a> Interpreter<'a> {
             let mut total_decoded = 0usize;
             let mut target_fill = 4 * 1024 * 1024usize;
             // Bomb protection: genuinely large compressed PDFs (>= 16 MiB) allow up to 20× expansion capped at 2 GiB.
-            let decode_cap = total_raw
-                .saturating_mul(20)
-                .min(2 * 1024 * 1024 * 1024);
+            let decode_cap = if force_stream {
+                2 * 1024 * 1024 * 1024
+            } else {
+                total_raw.saturating_mul(20).min(2 * 1024 * 1024 * 1024)
+            };
 
             for (idx, (stm, obj_ref)) in streams.iter().enumerate() {
                 let rd = self.doc.resolve_stream_filter_dict(&stm.dict);
@@ -1316,6 +1330,9 @@ impl<'a> Interpreter<'a> {
                     if combined.len().saturating_add(decoded.len())
                         > self.limits.max_stream_decode_bytes
                     {
+                        if !force_stream && streams.iter().all(|(s, _)| self.is_streamable_content(s)) {
+                            return self.execute_page_contents_inner(streams, resources, true);
+                        }
                         return Err(PdfError::LimitExceeded("combined page contents"));
                     }
                     if streams.len() == 1 {
@@ -1325,6 +1342,11 @@ impl<'a> Interpreter<'a> {
                     combined.push(b'\n');
                 }
                 Err(PdfError::FilterError(_)) => {}
+                Err(PdfError::LimitExceeded(_))
+                    if !force_stream && streams.iter().all(|(s, _)| self.is_streamable_content(s)) =>
+                {
+                    return self.execute_page_contents_inner(streams, resources, true);
+                }
                 Err(e) => return Err(e),
             }
         }
