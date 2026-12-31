@@ -116,33 +116,36 @@ impl Default for SessionRenderCache {
     }
 }
 
-/// Multiplies the first/last rows and columns of `pix` by their coverage factors.
+/// Limits each texel of `pix` to the coverage of its column times that of its row. A texel whose
+/// content already has partial coverage there (content that ends at the clip edge, or is smaller
+/// than a texel) keeps it, instead of having its coverage counted twice.
 fn fade_pixmap_border(pix: &mut Pixmap, col: impl Fn(u32) -> f64, row: impl Fn(u32) -> f64) {
     let (w, h) = (pix.width, pix.height);
     if w == 0 || h == 0 {
         return;
     }
-    let mut scale = |x: u32, y: u32, f: f64| {
-        if f < 1.0 {
-            let i = (y as usize * w as usize + x as usize) * 4;
+    let cols: Vec<f64> = (0..w).map(col).collect();
+    let partial_cols: Vec<u32> = (0..w).filter(|&x| cols[x as usize] < 1.0).collect();
+    let mut limit = |x: u32, y: u32, f: f64| {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        let a = pix.data[i + 3] as f64;
+        let max_a = (f.clamp(0.0, 1.0) * 255.0).round();
+        if a > max_a {
+            let k = max_a / a;
             for c in &mut pix.data[i..i + 4] {
-                *c = (*c as f64 * f).round() as u8;
+                *c = (*c as f64 * k).round() as u8;
             }
         }
     };
-    let (c0, c1) = (col(0), col(w - 1));
-    let (r0, r1) = (row(0), row(h - 1));
     for y in 0..h {
-        let ry = if y == 0 { r0 } else if y == h - 1 { r1 } else { 1.0 };
+        let ry = row(y);
         if ry < 1.0 {
             for x in 0..w {
-                let cx = if x == 0 { c0 } else if x == w - 1 { c1 } else { 1.0 };
-                scale(x, y, ry * cx);
+                limit(x, y, ry * cols[x as usize]);
             }
         } else {
-            scale(0, y, c0);
-            if w > 1 {
-                scale(w - 1, y, c1);
+            for &x in &partial_cols {
+                limit(x, y, cols[x as usize]);
             }
         }
     }
@@ -7498,11 +7501,15 @@ form_pixels: self.form_pixels,
                                 let ty0 = sub_px[1];
                                 let tx1 = tx0 + ctm[0] * (orig_bbox[2] - orig_bbox[0]);
                                 let ty1 = ty0 - ctm[3] * (orig_bbox[3] - orig_bbox[1]);
-                                let cov = |i: u32, a: f64, b: f64| -> f64 {
-                                    ((i as f64 + 1.0).min(b) - (i as f64).max(a)).clamp(0.0, 1.0)
+                                // Texels per device pixel: tiny groups get at least 2 texels.
+                                let kx = tw as f64 / (ctm[0] * bw).max(1e-9);
+                                let ky = th as f64 / (-ctm[3] * bh).max(1e-9);
+                                let cov = |i: u32, k: f64, a: f64, b: f64| -> f64 {
+                                    let (lo, hi) = (i as f64 / k, (i as f64 + 1.0) / k);
+                                    ((hi.min(b) - lo.max(a)) * k).clamp(0.0, 1.0)
                                 };
-                                fade_pixmap_border(&mut form_pix, |x| cov(x, tx0, tx1), |y| {
-                                    cov(y, ty0, ty1)
+                                fade_pixmap_border(&mut form_pix, |x| cov(x, kx, tx0, tx1), |y| {
+                                    cov(y, ky, ty0, ty1)
                                 });
                             }
                             let mut nx0 = tw;
