@@ -84,6 +84,19 @@ fn fill_is_big(rows: usize, cols: usize) -> bool {
     rows >= 48 && rows.saturating_mul(cols) >= 32_768
 }
 
+const fn u8_unit_table() -> [f32; 256] {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+}
+
+/// `v as f32 / 255.0` for every byte, so hot loops avoid a float division per sample.
+static U8_UNIT: [f32; 256] = u8_unit_table();
+
 /// Coverage of a small path fill computed by [`Pixmap::prepare_small_fill`], possibly on another
 /// thread, to be composited later in painting order.
 pub enum PreparedFill {
@@ -1467,7 +1480,8 @@ impl Pixmap {
                     continue;
                 }
                 let a0 = bd[off + 3];
-                if a0 > 0 {
+                // With full group alpha the correction term is exactly zero.
+                if a0 > 0 && ga_u8 != 255 {
                     let ag = ga_u8 as f32 / 255.0;
                     let a0_f = a0 as f32 / 255.0;
                     let k = a0_f / ag - a0_f;
@@ -3084,11 +3098,11 @@ impl Pixmap {
                                 let wt = wx * wy;
                                 let ioff = (row_base + sx) * 4;
                                 if wt > 0.0 && ioff + 3 < img_rgba.len() {
-                                    let a_s = img_rgba[ioff + 3] as f32 / 255.0;
+                                    let a_s = U8_UNIT[img_rgba[ioff + 3] as usize];
                                     let wa = wt * a_s;
-                                    acc_r += (img_rgba[ioff] as f32 / 255.0) * wa;
-                                    acc_g += (img_rgba[ioff + 1] as f32 / 255.0) * wa;
-                                    acc_b += (img_rgba[ioff + 2] as f32 / 255.0) * wa;
+                                    acc_r += (U8_UNIT[img_rgba[ioff] as usize]) * wa;
+                                    acc_g += (U8_UNIT[img_rgba[ioff + 1] as usize]) * wa;
+                                    acc_b += (U8_UNIT[img_rgba[ioff + 2] as usize]) * wa;
                                     acc_a += wa;
                                     total_w += wt;
                                 }
@@ -3154,11 +3168,11 @@ impl Pixmap {
                                 let wt = wx * wy;
                                 let ioff = (row_base + sx) * 4;
                                 if wt > 0.0 && ioff + 3 < img_rgba.len() {
-                                    let a_s = img_rgba[ioff + 3] as f32 / 255.0;
+                                    let a_s = U8_UNIT[img_rgba[ioff + 3] as usize];
                                     let wa = wt * a_s;
-                                    acc_r += (img_rgba[ioff] as f32 / 255.0) * wa;
-                                    acc_g += (img_rgba[ioff + 1] as f32 / 255.0) * wa;
-                                    acc_b += (img_rgba[ioff + 2] as f32 / 255.0) * wa;
+                                    acc_r += (U8_UNIT[img_rgba[ioff] as usize]) * wa;
+                                    acc_g += (U8_UNIT[img_rgba[ioff + 1] as usize]) * wa;
+                                    acc_b += (U8_UNIT[img_rgba[ioff + 2] as usize]) * wa;
                                     acc_a += wa;
                                     total_w += wt;
                                 }
@@ -3195,13 +3209,13 @@ impl Pixmap {
                             continue;
                         }
                         (
-                            img_rgba[ioff] as f32 / 255.0,
-                            img_rgba[ioff + 1] as f32 / 255.0,
-                            img_rgba[ioff + 2] as f32 / 255.0,
-                            img_rgba[ioff + 3] as f32 / 255.0,
+                            U8_UNIT[img_rgba[ioff] as usize],
+                            U8_UNIT[img_rgba[ioff + 1] as usize],
+                            U8_UNIT[img_rgba[ioff + 2] as usize],
+                            U8_UNIT[img_rgba[ioff + 3] as usize],
                         )
                     };
-                    let ca = clip_ref.at(row_off, x, y) as f32 / 255.0;
+                    let ca = U8_UNIT[clip_ref.at(row_off, x, y) as usize];
                     let mask_a = match hi_mask {
                         Some((mw, mh, mbuf)) if mask_downscale => {
                             let mw_u = mw as usize;
@@ -3224,7 +3238,7 @@ impl Pixmap {
                                 let mut mx = mu0;
                                 while mx < mu1 {
                                     if let Some(&mv) = mbuf.get(mrow + mx) {
-                                        m_sum += mv as f32 / 255.0;
+                                        m_sum += U8_UNIT[mv as usize];
                                         m_cnt += 1.0;
                                     }
                                     mx += msx;
@@ -3236,7 +3250,7 @@ impl Pixmap {
                         Some((mw, mh, mbuf)) => {
                             let mx = ((u * mw as f64) as usize).min(mw as usize - 1);
                             let my = (((1.0 - v) * mh as f64) as usize).min(mh as usize - 1);
-                            mbuf.get(my * mw as usize + mx).copied().unwrap_or(255) as f32 / 255.0
+                            U8_UNIT[mbuf.get(my * mw as usize + mx).copied().unwrap_or(255) as usize]
                         }
                         None => 1.0,
                     };
@@ -3246,10 +3260,10 @@ impl Pixmap {
                     }
                     let off = x * 4;
                     let bd = [
-                        row_data[off] as f32 / 255.0,
-                        row_data[off + 1] as f32 / 255.0,
-                        row_data[off + 2] as f32 / 255.0,
-                        row_data[off + 3] as f32 / 255.0,
+                        U8_UNIT[row_data[off] as usize],
+                        U8_UNIT[row_data[off + 1] as usize],
+                        U8_UNIT[row_data[off + 2] as usize],
+                        U8_UNIT[row_data[off + 3] as usize],
                     ];
                     let srgb = [sr, sg, sb];
                     let out = blend_pixel(bd, srgb, eff_a, mode);

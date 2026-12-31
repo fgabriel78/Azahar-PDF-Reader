@@ -107,7 +107,7 @@ type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
 /// A deferred glyph paint of [`Interpreter::draw_text_bytes`]: a coverage mask blitted at a
 /// pixel origin, or a nonzero path fill under a matrix; both with colour and alpha.
 enum TextOp {
-    Blit(CachedGlyphMask, i32, i32, [f32; 3], f32),
+    Blit(Arc<CachedGlyphMask>, i32, i32, [f32; 3], f32),
     Fill(Arc<Path>, [f64; 6], [f32; 3], f32),
     /// A glyph outline under its text rendering matrix whose mask is not cached yet.
     NewMask(GlyphMaskKey, Arc<Path>, [f64; 6], [f32; 3], f32),
@@ -129,7 +129,7 @@ pub(crate) struct RenderCache {
     pattern_tile: HashMap<(ObjRef, u32, u32, u64), (Arc<Pixmap>, Option<Arc<Vec<u8>>>)>,
     non_iso_roi: HashMap<(ObjRef, [u64; 6], u32, u32), (u32, u32, u32, u32)>,
     smask_cache: HashMap<(ObjRef, u32, u32, u64, [u64; 6]), Arc<ClipMask>>,
-    glyph_masks: HashMap<GlyphMaskKey, CachedGlyphMask>,
+    glyph_masks: HashMap<GlyphMaskKey, Arc<CachedGlyphMask>>,
     glyph_masks_bytes: usize,
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
     images: HashMap<ImageCacheKey, Arc<CachedImage>>,
@@ -525,6 +525,8 @@ pub(crate) fn render_page_internal(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
@@ -615,6 +617,8 @@ pub(crate) fn extract_page_text_internal(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: Some(&mut collector),
+            pending_text: Vec::new(),
+            pending_text_clip: None,
         };
         let _ = interp.execute_page_contents(&contents_sources, &page.resources);
     }
@@ -869,6 +873,8 @@ fn render_annotations(
                         active_patterns: Vec::new(),
                         active_type3: Vec::new(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                     };
                     let _ = interp.execute_stream(&bytes, &res);
                     pixmap.composite_over_at(
@@ -939,6 +945,8 @@ fn render_annotations(
             active_patterns: Vec::new(),
             active_type3: Vec::new(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
         };
         let _ = interp.execute_stream(&bytes, &res);
     }
@@ -1015,6 +1023,10 @@ struct Interpreter<'a> {
     active_patterns: Vec<ObjRef>,
     active_type3: Vec<String>,
     text_collector: Option<&'a mut TextCollector>,
+    /// Cached-glyph text paints not yet composited, kept across text operators so the masks
+    /// and coverage of consecutive runs are prepared in parallel; all share `pending_text_clip`.
+    pending_text: Vec<TextOp>,
+    pending_text_clip: Option<Arc<ClipMask>>,
 }
 
 /// Whether a `gs` may run before the `ET` closing the text object that starts at `data[pos..]`
@@ -1296,6 +1308,7 @@ impl<'a> Interpreter<'a> {
         resources: &Dict,
     ) -> Result<()> {
         let r = self.execute_page_contents_inner(streams, resources, false);
+        self.flush_pending_text();
         self.flush_text_knockout();
         r
     }
@@ -1948,6 +1961,7 @@ impl<'a> Interpreter<'a> {
         self.prefetch_jpegs(data, resources);
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
         let r = self.exec_stream_slice(data, &mut operands, resources, true);
+        self.flush_pending_text();
         self.flush_text_knockout();
         r?;
         self.flush_text_fill();
@@ -2417,6 +2431,7 @@ impl<'a> Interpreter<'a> {
                         return Err(PdfError::LimitExceeded("content stream operator count"));
                     }
                     if op_bytes == b"BI" {
+                        self.flush_pending_text();
                         self.flush_text_fill();
                         self.flush_text_knockout();
                         self.flush_pending_clip_fill();
@@ -2576,6 +2591,19 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
+        // Operators that neither paint nor read the page may run before queued glyphs land.
+        if !self.pending_text.is_empty()
+            && !matches!(
+                op,
+                "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'" | "\""
+                    | "Tr" | "BT" | "ET" | "gs" | "g" | "G" | "rg" | "RG" | "k" | "K" | "cs" | "CS" | "sc"
+                    | "SC" | "scn" | "SCN" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "BMC" | "BDC"
+                    | "EMC" | "MP" | "DP" | "BX" | "EX" | "cm" | "m" | "l" | "c" | "v" | "y" | "h" | "re"
+                    | "q" | "Q" | "W" | "W*"
+            )
+        {
+            self.flush_pending_text();
+        }
         if !matches!(op, "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'" | "\"") {
             self.flush_text_fill();
             // Ops that only set state can't paint between the glyphs of a knockout text object.
@@ -3135,6 +3163,7 @@ impl<'a> Interpreter<'a> {
             self.pending_clip = None;
             return Ok(());
         }
+        self.flush_pending_text();
         if self.current_path.is_empty() {
             self.pending_clip = None;
             return Ok(());
@@ -4403,6 +4432,8 @@ impl<'a> Interpreter<'a> {
             active_patterns: self.active_patterns.clone(),
             active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
         };
         sub.smask_depth += 1;
         let _ = sub.execute_stream(&g_data, &g_res);
@@ -4418,9 +4449,10 @@ impl<'a> Interpreter<'a> {
         let gw_u = gw as usize;
         let gx0_u = gx0 as usize;
         let gy0_u = gy0 as usize;
-        for dy in 0..gh as usize {
+        let limits = self.limits;
+        let convert_row = |dy: usize, full_row: &mut [u8]| {
             let src_row = &group_pix.data[dy * gw_u * 4..(dy + 1) * gw_u * 4];
-            let dst_row = &mut mask[(gy0_u + dy) * w_u + gx0_u..(gy0_u + dy) * w_u + gx0_u + gw_u];
+            let dst_row = &mut full_row[gx0_u..gx0_u + gw_u];
             for (dx, px) in src_row.chunks_exact(4).enumerate() {
                 let a = px[3] as f32 / 255.0;
                 if a == 0.0 {
@@ -4435,13 +4467,27 @@ impl<'a> Interpreter<'a> {
                     a
                 };
                 if let Some(ref f) = tr_func {
-                    if let Ok(out) = f.eval_with_limits(&[m as f64], self.limits) {
+                    if let Ok(out) = f.eval_with_limits(&[m as f64], limits) {
                         if let Some(&v) = out.first() {
                             m = v.clamp(0.0, 1.0) as f32;
                         }
                     }
                 }
                 dst_row[dx] = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        };
+        if (gw as usize) * (gh as usize) >= 65_536 {
+            use rayon::prelude::*;
+            mask[gy0_u * w_u..(gy0_u + gh as usize) * w_u]
+                .par_chunks_mut(w_u)
+                .enumerate()
+                .for_each(|(dy, row)| convert_row(dy, row));
+        } else {
+            for (dy, row) in mask[gy0_u * w_u..(gy0_u + gh as usize) * w_u]
+                .chunks_mut(w_u)
+                .enumerate()
+            {
+                convert_row(dy, row);
             }
         }
         let (rx0, ry0, rx1, ry1) = if bg_m == 0 {
@@ -4763,6 +4809,8 @@ impl<'a> Interpreter<'a> {
                                                 active_patterns: self.active_patterns.clone(),
                                                 active_type3: self.active_type3.clone(),
                                                 text_collector: None,
+                                                pending_text: Vec::new(),
+                                                pending_text_clip: None,
                                             };
                                             let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                             self.op_count = sub.op_count;
@@ -4970,6 +5018,8 @@ form_pixels: self.form_pixels,
                                         active_patterns: self.active_patterns.clone(),
                                         active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                                     };
                                     let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                     self.op_count = sub.op_count;
@@ -5271,6 +5321,8 @@ form_pixels: self.form_pixels,
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                                 };
                                 let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                 self.op_count = sub.op_count;
@@ -5526,6 +5578,8 @@ form_pixels: self.form_pixels,
                                             active_patterns: self.active_patterns.clone(),
                                             active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                                         };
                                         let _ = sub.execute_stream(&pat_bytes, &pat_res);
                                         self.op_count = sub.op_count;
@@ -6604,6 +6658,7 @@ form_pixels: self.form_pixels,
                 resources: font_res,
                 obj,
             } => {
+                self.flush_pending_text();
                 self.flush_text_fill();
                 self.flush_text_knockout();
                 // Type 3 fonts can have arbitrary /FontMatrix scales (e.g. [1 0 0 1 0 0] with
@@ -6820,7 +6875,16 @@ form_pixels: self.form_pixels,
 
         // Glyph paints of the cached stroke path, kept in painting order so the coverage of a
         // run of small fills can be computed in parallel before compositing.
-        let mut text_ops: Vec<TextOp> = Vec::new();
+        let batchable = (can_glyph_cache && !text_ko) || can_stroke_text_cache;
+        let same_clip = match (&self.pending_text_clip, &eff_clip) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !batchable || !same_clip {
+            self.flush_pending_text();
+        }
+        let mut text_ops = std::mem::take(&mut self.pending_text);
         let mut i = 0;
         while i < bytes.len() {
             self.text_steps += 1;
@@ -6948,7 +7012,7 @@ form_pixels: self.form_pixels,
                                 self.form_cache.glyph_masks_bytes = 0;
                             }
                             self.form_cache.glyph_masks_bytes += entry_bytes;
-                            self.form_cache.glyph_masks.insert(gkey, mask);
+                            self.form_cache.glyph_masks.insert(gkey, Arc::new(mask));
                         } else if !outline.is_empty() {
                             if let Some(b) = outline.transform(trm).bounds().filter(|_| text_ko) {
                                 if let Some(t) = self.text_backdrop.as_deref_mut() {
@@ -7206,8 +7270,23 @@ form_pixels: self.form_pixels,
             };
             self.text_matrix = mat_mul(advance, self.text_matrix);
         }
-        self.flush_text_ops(&mut text_ops, eff_clip.as_deref());
+        if text_ops.is_empty() {
+            self.pending_text_clip = None;
+        } else {
+            self.pending_text_clip = eff_clip;
+        }
+        self.pending_text = text_ops;
         Ok(())
+    }
+
+    fn flush_pending_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        let mut ops = std::mem::take(&mut self.pending_text);
+        let clip = self.pending_text_clip.take();
+        self.flush_text_ops(&mut ops, clip.as_deref());
+        self.pending_text = ops;
     }
 
     /// Paints `ops` in order; glyph masks and the coverage of small path fills are computed in
@@ -7263,7 +7342,7 @@ form_pixels: self.form_pixels,
                         self.form_cache.glyph_masks_bytes = 0;
                     }
                     self.form_cache.glyph_masks_bytes += entry_bytes;
-                    self.form_cache.glyph_masks.insert(key, mask);
+                    self.form_cache.glyph_masks.insert(key, Arc::new(mask));
                     continue;
                 }
                 (TextOp::NewMask(_, outline, trm, rgb, alpha), _) => (outline, trm, rgb, alpha),
@@ -7275,7 +7354,7 @@ form_pixels: self.form_pixels,
                     FillRule::NonZero,
                     rgb,
                     alpha,
-                    self.gstate.blend_mode,
+                    BlendMode::Normal,
                     clip,
                     self.knockout,
                     self.group_backdrop.as_deref(),
@@ -7532,6 +7611,8 @@ form_pixels: self.form_pixels,
                                     active_patterns: self.active_patterns.clone(),
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                                 };
                                 let _ = sub.execute_stream(&data, font_res);
                                 proc_wx = sub.type3_wx;
@@ -8368,6 +8449,8 @@ form_pixels: self.form_pixels,
                                 active_patterns: self.active_patterns.clone(),
                                 active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                             });
                             let saved_over = group_interp.form_cache.form_over;
                             let saved_in = group_interp.form_cache.in_oversampled_group;
@@ -8673,6 +8756,8 @@ form_pixels: self.form_pixels,
                         active_patterns: self.active_patterns.clone(),
                         active_type3: self.active_type3.clone(),
             text_collector: None,
+            pending_text: Vec::new(),
+            pending_text_clip: None,
                     });
                     if let Some(ref bytes) = data {
                         let _ = group_interp.execute_stream(bytes, form_res);
@@ -8697,15 +8782,15 @@ form_pixels: self.form_pixels,
                                     let mut ay0 = gh;
                                     let mut ax1 = 0u32;
                                     let mut ay1 = 0u32;
-                                    for py in 0..gh {
-                                        let row = (py as usize) * (gw as usize);
-                                        for px in 0..gw {
-                                            if ga[row + px as usize] != 0 {
-                                                ax0 = ax0.min(px);
-                                                ay0 = ay0.min(py);
-                                                ax1 = ax1.max(px + 1);
-                                                ay1 = ay1.max(py + 1);
-                                            }
+                                    for (py, row) in
+                                        ga.chunks_exact(gw as usize).take(gh as usize).enumerate()
+                                    {
+                                        if let Some(first) = row.iter().position(|&v| v != 0) {
+                                            let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+                                            ax0 = ax0.min(first as u32);
+                                            ax1 = ax1.max(last as u32 + 1);
+                                            ay0 = ay0.min(py as u32);
+                                            ay1 = ay1.max(py as u32 + 1);
                                         }
                                     }
                                     if ax0 >= ax1 || ay0 >= ay1 {
