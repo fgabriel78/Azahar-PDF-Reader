@@ -60,6 +60,7 @@ pub enum Icon {
     Underline,
     StrikeOut,
     TextNote,
+    Keyboard,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -592,6 +593,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(2.4, 2.4), p(6.0, 2.4)], thin);
             painter.line_segment([p(-3.4, -2.5), p(3.4, -2.5)], thin);
             painter.line_segment([p(-3.4, 0.8), p(1.6, 0.8)], thin);
+        }
+        Icon::Keyboard => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-7.5, -4.8), p(7.5, 4.8)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+            for row_y in [-2.0, 0.6] {
+                for key_x in [-4.5, -1.5, 1.5, 4.5] {
+                    painter.circle_filled(p(key_x, row_y), (0.9 * u).max(0.8), color);
+                }
+            }
+            painter.line_segment([p(-3.5, 2.9), p(3.5, 2.9)], thin);
         }
     }
 }

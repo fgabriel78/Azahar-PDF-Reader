@@ -36,6 +36,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     let mut close_tab: Option<usize> = None;
     let mut open_new = false;
     let mut toggle_theme = false;
+    let mut toggle_shortcuts = false;
     let mut set_lang: Option<Language> = None;
     let mut enter_slideshow = false;
 
@@ -289,6 +290,19 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                     if icon_button(ui, palette, t_icon, 26.0, false, true, t_tip).clicked() {
                         toggle_theme = true;
                     }
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::Keyboard,
+                        26.0,
+                        app.shortcuts_open,
+                        true,
+                        app.tr.t(TextKey::ShortcutsHint),
+                    )
+                    .clicked()
+                    {
+                        toggle_shortcuts = true;
+                    }
                     let lang_code = app.tr.language().code().to_uppercase();
                     egui::ComboBox::from_id_salt("top_lang_selector")
                         .selected_text(rich_semibold(lang_code, 12.0, palette.text))
@@ -326,6 +340,9 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     if toggle_theme {
         app.dark_mode = !app.dark_mode;
         app.save_prefs();
+    }
+    if toggle_shortcuts {
+        app.shortcuts_open = !app.shortcuts_open;
     }
     if let Some(l) = set_lang {
         app.tr.set_language(l);

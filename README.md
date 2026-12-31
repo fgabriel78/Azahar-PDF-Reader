@@ -13,7 +13,7 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Large Flate images drawn at small sizes can be downsampled while decoding and reused across repeated placements within the existing image cache budget.
   - RGB ICC color spaces support matrix-based profiles and embedded color lookup tables, including scanner profiles with a Lab connection space.
   - Stream filters: `FlateDecode` (via `flate2`/`zlib-rs`, with TIFF and PNG predictors), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, `CCITTFaxDecode` (custom G3 1-D and G4 2-D), `JBIG2Decode` (via `hayro-jbig2`), `JPXDecode` (via `hayro-jpeg2000`), and `DCTDecode` (JPEG).
-  - Standard RC4-40/128 and AES-128-CBC decryption (V1–V4 / R2–R4).
+  - Standard security handler decryption: RC4-40/128, AES-128-CBC, and AES-256-CBC (V1–V5 / R2–R6), including documents that encrypt only streams or only strings.
   - `f64` geometry, adaptive Bézier subdivision, zero-length round-cap strokes (`helipuerto`), subpixel dash ink-duty proportion (`guiones`), chained clip masks in parallel batches (`ClipMask`), isolated and non-isolated transparency groups (including nested knockout), and PDF blend modes.
   - Analytical rasterizer with 4× vertical supersampling and parallel band rendering via `rayon`.
   - Fills with 2048 or more sloped edges count the exact winding number at 4 × 256 samples per pixel, so overlapping or repeated sub-pixel slivers (`ovillo`) cover their union under either fill rule.
@@ -49,7 +49,23 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Native cross-platform UI built with `egui`/`eframe` (no WebView or Electron).
   - Official **Azahar PDF Reader** icon embedded in the executable (`.rsrc`), window chrome, and home screen.
   - Asynchronous render worker with LRU cache for smooth navigation.
-  - Drag-and-drop `.pdf` opening, keyboard shortcuts (`Ctrl+O`, `Ctrl+/-`, `Ctrl+0`, `PgUp/PgDn`, `Home/End`), thumbnails, document properties, signature inspector, signing dialog, and light/dark themes.
+  - Drag-and-drop `.pdf` opening, thumbnails, document properties, signature inspector, signing dialog, and light/dark themes.
+  - Keyboard shortcuts (`Cmd` replaces `Ctrl` on macOS); press `F1` or the keyboard button in the top bar to see them in the app:
+
+    | Shortcut | Action |
+    | --- | --- |
+    | `Ctrl+O` / `Ctrl+W` | Open a PDF / close the current tab |
+    | `Ctrl+S` / `Ctrl+P` | Save a copy / print |
+    | `Ctrl+F`, `F3` / `Shift+F3` | Find in document, next / previous match |
+    | `Ctrl+G` | Go to page |
+    | `Ctrl+A` / `Ctrl+C` | Select all text on the page / copy selection |
+    | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+    | `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl`+scroll wheel | Zoom in / out / actual size, smooth zoom |
+    | `PgDn` / `PgUp`, `→` / `←` | Next / previous page |
+    | `Home` / `End` | First / last page |
+    | `F11` | Slideshow (full screen) |
+    | `Esc` | Cancel tool, close search, clear selection, or exit slideshow |
+    | `F1` | Show keyboard shortcuts |
 
 ## Build and usage
 

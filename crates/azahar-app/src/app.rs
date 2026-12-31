@@ -27,6 +27,7 @@ use crate::print::{
 use crate::print::{spawn_paper_query, spawn_printer_discovery, PrintOptionsResponse};
 use crate::recent::{paths_equal, RecentFiles};
 use crate::ribbon::{render_top_chrome, RibbonTab};
+use crate::shortcuts::render_shortcuts_dialog;
 use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
 use crate::sign_dialog::{render_sign_dialog, SignDialogState};
 use crate::theme::{
@@ -64,6 +65,7 @@ pub struct AzaharPdfApp {
     pub os_registered: bool,
     pub sign_dialog: SignDialogState,
     pub password_dialog: PasswordDialogState,
+    pub shortcuts_open: bool,
     pub print_options: PrintOptionsDialog,
     pub annotation_note: Option<NoteDraft>,
     pub sig_place_mode: bool,
@@ -196,6 +198,7 @@ impl AzaharPdfApp {
             os_registered: crate::os_integration::ensure_registered_if_allowed(),
             sign_dialog: SignDialogState::default(),
             password_dialog: PasswordDialogState::default(),
+            shortcuts_open: false,
             print_options: PrintOptionsDialog::default(),
             annotation_note: None,
             sig_place_mode: false,
@@ -851,6 +854,17 @@ impl AzaharPdfApp {
             return;
         }
 
+        if self.shortcuts_open {
+            if ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::F1)) {
+                self.shortcuts_open = false;
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::F1)) {
+            self.shortcuts_open = true;
+            return;
+        }
+
         let wants_kb = ctx.egui_wants_keyboard_input();
         let (
             ctrl_o,
@@ -1070,6 +1084,7 @@ impl eframe::App for AzaharPdfApp {
         }
 
         render_sign_dialog(self, &ctx, &palette);
+        render_shortcuts_dialog(&mut self.shortcuts_open, &self.tr, &palette, &ctx);
         match render_password_dialog(&mut self.password_dialog, &self.tr, &palette, &ctx) {
             PasswordDialogAction::Submit {
                 path,

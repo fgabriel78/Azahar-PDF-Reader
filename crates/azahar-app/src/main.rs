@@ -12,6 +12,7 @@ mod prefs;
 mod print;
 mod recent;
 mod ribbon;
+mod shortcuts;
 mod sidebar;
 mod sign_dialog;
 mod single_instance;
@@ -244,13 +245,13 @@ mod tests {
     fn recent_files_dedup_and_cap() {
         let mut rf = recent::RecentFiles::default();
         for i in 0..20 {
-            let p = PathBuf::from(format!("C:\\docs\\file_{i}.pdf"));
+            let p = PathBuf::from("docs").join(format!("file_{i}.pdf"));
             rf.record_no_save(&p, i + 1, (i as u64) * 100);
         }
         assert_eq!(rf.entries.len(), recent::MAX_RECENT_FILES);
         assert_eq!(rf.entries[0].file_name, "file_19.pdf");
 
-        let dup = PathBuf::from("C:\\docs\\file_15.pdf");
+        let dup = PathBuf::from("docs").join("file_15.pdf");
         rf.record_no_save(&dup, 42, 9999);
         assert_eq!(rf.entries.len(), recent::MAX_RECENT_FILES);
         assert_eq!(rf.entries[0].file_name, "file_15.pdf");
