@@ -23,7 +23,10 @@ use crate::text::{PageText, TextCollector};
 
 const MAX_FORM_CALLS: usize = 250_000;
 const MAX_FORM_DEPTH: usize = 512;
+/// Budget of device pixels painted inside Form XObjects, in units of cheap (opaque, Normal-blend)
+/// pixels; costly ones weigh `COSTLY_FORM_PIXEL_WEIGHT`, so 50M blended pixels at most.
 const MAX_FORM_PIXELS: u64 = 2_000_000_000;
+const COSTLY_FORM_PIXEL_WEIGHT: u64 = 40;
 /// Isolated groups that only place other groups (and everything nested in them) are cached at
 /// this many texture pixels per device pixel (per axis), and at least `FORM_GROUP_MIN_TEX`
 /// pixels on their long side, so nested group levels keep sub-pixel detail instead of
@@ -2758,7 +2761,18 @@ impl<'a> Interpreter<'a> {
                         };
                         let over = self.form_cache.form_over.max(1.0);
                         let device_area = (clipped_area as f64 / (over * over)).ceil() as u64;
-                        self.form_pixels = self.form_pixels.saturating_add(device_area.max(1));
+                        // Opaque Normal-blend paint is a cheap overwrite; blending, translucency,
+                        // soft masks and group compositing cost far more per pixel.
+                        let opaque = (!do_fill || self.gstate.fill_alpha >= 0.999)
+                            && (!do_stroke || self.gstate.stroke_alpha >= 0.999);
+                        let cheap = opaque
+                            && self.gstate.blend_mode == BlendMode::Normal
+                            && self.gstate.smask.is_none()
+                            && self.group_alpha.is_none()
+                            && !self.knockout;
+                        let weight = if cheap { 1 } else { COSTLY_FORM_PIXEL_WEIGHT };
+                        self.form_pixels =
+                            self.form_pixels.saturating_add(device_area.max(1).saturating_mul(weight));
                     }
                 }
             }
@@ -2767,7 +2781,15 @@ impl<'a> Interpreter<'a> {
             let scale = self.gstate.ctm[0].hypot(self.gstate.ctm[1]).max(self.gstate.ctm[2].hypot(self.gstate.ctm[3]));
             if self.gstate.stroke.width * scale > 64.0 && path_dev_area > 0 {
                 self.form_cache.wide_stroke_draws = self.form_cache.wide_stroke_draws.saturating_add(1);
-                self.form_cache.wide_stroke_pixels = self.form_cache.wide_stroke_pixels.saturating_add(path_dev_area);
+                // Solid opaque Normal-blend strokes overwrite; translucent, blended or dashed
+                // ones cost ~10x.
+                let cheap = self.gstate.stroke_alpha >= 0.999
+                    && self.gstate.stroke.dash_array.is_empty()
+                    && self.gstate.blend_mode == BlendMode::Normal
+                    && self.gstate.smask.is_none();
+                let weighted = path_dev_area.saturating_mul(if cheap { 1 } else { 10 });
+                self.form_cache.wide_stroke_pixels =
+                    self.form_cache.wide_stroke_pixels.saturating_add(weighted);
                 if self.form_cache.wide_stroke_draws >= 500
                     && self.form_cache.wide_stroke_pixels >= 4_000_000_000
                 {
