@@ -1376,6 +1376,249 @@ fn four_digits(data: &[u8], p: usize) -> Option<u64> {
     Some(d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3])
 }
 
+/// The content-stream fast number at `data[pos..]` (a sign, digits and an optional fraction
+/// of at most 15 significant digits, ended by whitespace, a delimiter or the data end):
+/// `(value, is_integer, end)`. `None` leaves the token to the general lexer.
+#[inline(always)]
+fn parse_fast_number(data: &[u8], pos: usize) -> Option<(f64, bool, usize)> {
+    let len = data.len();
+    let b = *data.get(pos)?;
+    let mut p = pos;
+    let neg = if b == b'-' {
+        p += 1;
+        true
+    } else {
+        if b == b'+' {
+            p += 1;
+        }
+        false
+    };
+    // At most 15 significant digits: the mantissa stays below 10^14 before each further
+    // digit is appended.
+    const MAX_BEFORE_DIGIT: u64 = 100_000_000_000_000;
+    let mut mantissa: u64 = 0;
+    let int_start = p;
+    while mantissa < 10_000_000_000 {
+        let Some(v) = four_digits(data, p) else { break };
+        mantissa = mantissa * 10_000 + v;
+        p += 4;
+    }
+    while p < len {
+        let d = data[p].wrapping_sub(b'0');
+        if d >= 10 {
+            break;
+        }
+        if mantissa >= MAX_BEFORE_DIGIT {
+            return None;
+        }
+        mantissa = mantissa * 10 + d as u64;
+        p += 1;
+    }
+    let mut digits = p - int_start;
+    let mut frac_digits: usize = 0;
+    let has_dot = p < len && data[p] == b'.';
+    if has_dot {
+        p += 1;
+        let frac_start = p;
+        while mantissa < 10_000_000_000 {
+            let Some(v) = four_digits(data, p) else { break };
+            mantissa = mantissa * 10_000 + v;
+            p += 4;
+        }
+        while p < len {
+            let d = data[p].wrapping_sub(b'0');
+            if d >= 10 {
+                break;
+            }
+            if mantissa >= MAX_BEFORE_DIGIT {
+                return None;
+            }
+            mantissa = mantissa * 10 + d as u64;
+            p += 1;
+        }
+        frac_digits = p - frac_start;
+        digits += frac_digits;
+    }
+    if (p < len && !is_ws_or_delim(data[p])) || digits == 0 || frac_digits >= POW10.len() {
+        return None;
+    }
+    let f = if frac_digits == 0 { mantissa as f64 } else { (mantissa as f64) / POW10[frac_digits] };
+    Some((if neg { -f } else { f }, !has_dot, p))
+}
+
+/// A number the helper lexer found in a streamed content stream, at stream offset `start`.
+/// `next` is the offset (from `start`) of the first byte after it and the whitespace that
+/// follows, when that is known within the bytes seen so far.
+/// `op` is 0 for a lone number, or `b'm'` / `b'l'` when `val val2 op` was lexed as one path
+/// operator (then `next` is past the operator).
+#[derive(Clone, Copy)]
+struct NumTok {
+    start: u64,
+    val: f64,
+    val2: f64,
+    next: u32,
+    int: bool,
+    op: u8,
+}
+
+/// Numbers of a huge streamed content stream, lexed ahead on a helper thread
+/// (see `NumLexer`). It is only a cache: the interpreter uses an entry when its own next
+/// token starts exactly at that offset, and `parse_fast_number` of the same bytes gives
+/// the same value there; everything else is lexed as usual.
+#[derive(Default)]
+struct NumTape {
+    q: std::collections::VecDeque<Vec<NumTok>>,
+    idx: usize,
+    /// Offset in the buffered content (counting every byte ever buffered) of `buf[0]`.
+    base: u64,
+    /// Buffered-content offset of the current stream's first byte.
+    origin: u64,
+    spent: Vec<Vec<NumTok>>,
+}
+
+impl NumTape {
+    fn start_stream(&mut self, buffered: usize) {
+        self.clear();
+        self.origin = self.base + buffered as u64;
+    }
+
+    fn clear(&mut self) {
+        self.spent.extend(self.q.drain(..));
+        self.idx = 0;
+    }
+
+    /// The entry at stream offset `want`, skipping those before it (inside strings or
+    /// tokens the interpreter read otherwise).
+    #[inline(always)]
+    fn take(&mut self, want: i64) -> Option<NumTok> {
+        loop {
+            let cur = self.q.front()?;
+            let Some(t) = cur.get(self.idx) else {
+                if let Some(v) = self.q.pop_front() {
+                    self.spent.push(v);
+                }
+                self.idx = 0;
+                continue;
+            };
+            let s = t.start as i64;
+            if s < want {
+                self.idx += 1;
+                continue;
+            }
+            if s == want {
+                self.idx += 1;
+                return Some(*t);
+            }
+            return None;
+        }
+    }
+}
+
+const MAX_TAPE_TOKS: usize = 1 << 19;
+
+/// Finds the numbers of a content stream fed in chunks (on a helper thread) for `NumTape`.
+struct NumLexer {
+    /// Unfinished tail of the previous chunk (from a token start), and its stream offset.
+    carry: Vec<u8>,
+    carry_at: u64,
+    prev_sep: bool,
+    work: Vec<u8>,
+}
+
+impl NumLexer {
+    fn new() -> Self {
+        NumLexer { carry: Vec::new(), carry_at: 0, prev_sep: true, work: Vec::new() }
+    }
+
+    /// `second op` after a number ending at `end` (the next token at `next`), for `op` `m`
+    /// or `l`: `(second, op, offset after op and whitespace)`.
+    #[inline(always)]
+    fn path_op(work: &[u8], end: usize, next: usize, eof: bool) -> Option<(f64, u8, usize)> {
+        let n = work.len();
+        if next == end || next >= n {
+            return None;
+        }
+        let (val2, _, end2) = parse_fast_number(work, next)?;
+        let at = crate::lexer::skip_whitespace(work, end2, n);
+        if at == end2 || at >= n {
+            return None;
+        }
+        let op = work[at];
+        if !matches!(op, b'm' | b'l') {
+            return None;
+        }
+        match work.get(at + 1) {
+            Some(&c) if is_ws_or_delim(c) => {}
+            None if eof => {}
+            _ => return None,
+        }
+        let after = crate::lexer::skip_whitespace(work, at + 1, n);
+        Some((val2, op, if after == n { at + 1 } else { after }))
+    }
+
+    fn feed(&mut self, chunk: &[u8], eof: bool, out: &mut Vec<NumTok>) {
+        let mut work = std::mem::take(&mut self.work);
+        work.clear();
+        work.extend_from_slice(&self.carry);
+        work.extend_from_slice(chunk);
+        let at = self.carry_at;
+        let n = work.len();
+        let mut prev_sep = self.prev_sep;
+        let mut i = 0usize;
+        let mut cut = n;
+        while i < n {
+            if out.len() >= MAX_TAPE_TOKS {
+                // Only a cache: the rest of this chunk is lexed by the interpreter.
+                cut = n;
+                prev_sep = false;
+                break;
+            }
+            let b = work[i];
+            if prev_sep && (b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'+')) {
+                if let Some((val, int, end)) = parse_fast_number(&work, i) {
+                    if end == n && !eof {
+                        cut = i;
+                        break;
+                    }
+                    let next = crate::lexer::skip_whitespace(&work, end, n);
+                    if let Some((val2, op, op_next)) = Self::path_op(&work, end, next, eof) {
+                        out.push(NumTok { start: at + i as u64, val, val2, next: (op_next - i) as u32, int, op });
+                        i = op_next;
+                        prev_sep = true;
+                        continue;
+                    }
+                    let next = if next == n { end } else { next };
+                    out.push(NumTok { start: at + i as u64, val, val2: 0.0, next: (next - i) as u32, int, op: 0 });
+                    i = end;
+                    prev_sep = false;
+                    continue;
+                }
+                // Not a fast number (here): skip the token, unless it may still grow.
+                let te = work[i..].iter().position(|&c| is_ws_or_delim(c)).map_or(n, |k| i + k);
+                if te == n && !eof {
+                    cut = i;
+                    break;
+                }
+                i = te;
+                prev_sep = false;
+                continue;
+            }
+            prev_sep = is_ws_or_delim(b);
+            i += 1;
+        }
+        // A token longer than this can't be a fast number: drop it rather than carry it.
+        if cut < n && n - cut > 4096 {
+            cut = n;
+            prev_sep = false;
+        }
+        self.carry.clear();
+        self.carry.extend_from_slice(&work[cut..]);
+        self.carry_at = at + cut as u64;
+        self.prev_sep = prev_sep;
+        self.work = work;
+    }
+}
+
 fn text_object_may_set_gstate(data: &[u8], mut pos: usize) -> bool {
     let end = data.len().min(pos.saturating_add(1 << 20));
     while pos < end {
@@ -2237,6 +2480,7 @@ impl<'a> Interpreter<'a> {
 
         if can_stream_direct {
             let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
+            let mut ntape = NumTape::default();
             let mut buf: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 65_536);
             let mut total_decoded = 0usize;
             let mut target_fill = 4 * 1024 * 1024usize;
@@ -2312,18 +2556,42 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                             });
-                            while let Ok((chunk, filled)) = rx.recv() {
+                            ntape.start_stream(buf.len());
+                            // Numbers are lexed ahead on a third thread, so the interpreter mostly reads them
+                            // from `ntape` (`abismo`: 532 MB of path coordinates).
+                            let (ltx, lrx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, Vec<NumTok>)>(3);
+                            let (tret_tx, tret_rx) = std::sync::mpsc::sync_channel::<Vec<NumTok>>(4);
+                            scope.spawn(move || {
+                                let mut lexer = NumLexer::new();
+                                let fresh = || {
+                                    let mut t = tret_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 18));
+                                    t.clear();
+                                    t
+                                };
+                                while let Ok((chunk, filled)) = rx.recv() {
+                                    let mut tape = fresh();
+                                    lexer.feed(&chunk[..filled], false, &mut tape);
+                                    if ltx.send((chunk, filled, tape)).is_err() {
+                                        return;
+                                    }
+                                }
+                                let mut tape = fresh();
+                                lexer.feed(&[], true, &mut tape);
+                                let _ = ltx.send((Vec::new(), 0, tape));
+                            });
+                            while let Ok((chunk, filled, tape)) = lrx.recv() {
                                 total_decoded = total_decoded.saturating_add(filled);
                                 buf.extend_from_slice(&chunk[..filled]);
-                                let _ = ret_tx.send(chunk);
+                                if filled > 0 {
+                                    let _ = ret_tx.send(chunk);
+                                }
+                                ntape.q.push_back(tape);
+                                for t in ntape.spent.drain(..) {
+                                    let _ = tret_tx.try_send(t);
+                                }
                                 if buf.len() >= target_fill {
                                     let before_len = buf.len();
-                                    if let Err(e) = self.drain_stream_buffer(
-                                        &mut buf,
-                                        &mut operands,
-                                        resources,
-                                        false,
-                                    ) {
+                                    if let Err(e) = self.drain_stream_buffer(&mut buf, &mut operands, resources, false, &mut ntape) {
                                         stream_err = Some(e);
                                         break;
                                     }
@@ -2340,7 +2608,7 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                             }
-                            drop(rx);
+                            drop(lrx);
                             drop(ret_tx);
                             hit_decode_cap = producer.join().unwrap_or(false);
                         });
@@ -2353,12 +2621,8 @@ impl<'a> Interpreter<'a> {
                             return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
                         }
                         buf.push(b'\n');
-                        self.drain_stream_buffer(
-                            &mut buf,
-                            &mut operands,
-                            resources,
-                            is_last_stream,
-                        )?;
+                        self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream, &mut ntape)?;
+                        ntape.clear();
                         continue;
                     }
                 }
@@ -2391,7 +2655,8 @@ impl<'a> Interpreter<'a> {
                     }
                     buf.extend_from_slice(raw_slice);
                     buf.push(b'\n');
-                    self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream)?;
+                    self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream, &mut ntape)?;
+                    ntape.clear();
                 } else if raw_slice.len() >= 1_000_000 {
                     // Pipelined 2-thread inflate -> lex/render for large FlateDecode streams
                     // (`helipuerto` 779 MB, `abismo` 544 MB, `cebolla` 49 MB).
@@ -2445,14 +2710,43 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                         });
-                        while let Ok((chunk, filled)) = rx.recv() {
+                        ntape.start_stream(buf.len());
+                        // Numbers are lexed ahead on a third thread, so the interpreter mostly reads them
+                        // from `ntape` (`abismo`: 532 MB of path coordinates).
+                        let (ltx, lrx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, Vec<NumTok>)>(3);
+                        let (tret_tx, tret_rx) = std::sync::mpsc::sync_channel::<Vec<NumTok>>(4);
+                        scope.spawn(move || {
+                            let mut lexer = NumLexer::new();
+                            let fresh = || {
+                                let mut t = tret_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 18));
+                                t.clear();
+                                t
+                            };
+                            while let Ok((chunk, filled)) = rx.recv() {
+                                let mut tape = fresh();
+                                lexer.feed(&chunk[..filled], false, &mut tape);
+                                if ltx.send((chunk, filled, tape)).is_err() {
+                                    return;
+                                }
+                            }
+                            let mut tape = fresh();
+                            lexer.feed(&[], true, &mut tape);
+                            let _ = ltx.send((Vec::new(), 0, tape));
+                        });
+                        while let Ok((chunk, filled, tape)) = lrx.recv() {
                             total_decoded = total_decoded.saturating_add(filled);
                             buf.extend_from_slice(&chunk[..filled]);
-                            let _ = ret_tx.send(chunk);
+                            if filled > 0 {
+                                let _ = ret_tx.send(chunk);
+                            }
+                            ntape.q.push_back(tape);
+                            for t in ntape.spent.drain(..) {
+                                let _ = tret_tx.try_send(t);
+                            }
                             if buf.len() >= target_fill {
                                 let before_len = buf.len();
                                 if let Err(e) =
-                                    self.drain_stream_buffer(&mut buf, &mut operands, resources, false)
+                                    self.drain_stream_buffer(&mut buf, &mut operands, resources, false, &mut ntape)
                                 {
                                     stream_err = Some(e);
                                     break;
@@ -2469,7 +2763,7 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                         }
-                        drop(rx);
+                        drop(lrx);
                         drop(ret_tx);
                         hit_decode_cap = producer.join().unwrap_or(false);
                     });
@@ -2482,7 +2776,8 @@ impl<'a> Interpreter<'a> {
                         return Err(PdfError::LimitExceeded("FlateDecode bomb limit"));
                     }
                     buf.push(b'\n');
-                    self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream)?;
+                    self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream, &mut ntape)?;
+                    ntape.clear();
                 } else {
                     use std::io::Read;
                     let mut dec = flate2::read::ZlibDecoder::new(raw_slice);
@@ -2514,16 +2809,12 @@ impl<'a> Interpreter<'a> {
                         }
                         if hit_eof {
                             buf.push(b'\n');
-                            self.drain_stream_buffer(
-                                &mut buf,
-                                &mut operands,
-                                resources,
-                                is_last_stream,
-                            )?;
+                            self.drain_stream_buffer(&mut buf, &mut operands, resources, is_last_stream, &mut ntape)?;
+                            ntape.clear();
                             break;
                         }
                         let before_len = buf.len();
-                        self.drain_stream_buffer(&mut buf, &mut operands, resources, false)?;
+                        self.drain_stream_buffer(&mut buf, &mut operands, resources, false, &mut ntape)?;
                         if buf.len() == before_len {
                             // Single token/array spans > target_fill: grow window up to 32 MiB.
                             if target_fill >= 32 * 1024 * 1024 {
@@ -2538,7 +2829,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             if !buf.is_empty() {
-                self.drain_stream_buffer(&mut buf, &mut operands, resources, true)?;
+                self.drain_stream_buffer(&mut buf, &mut operands, resources, true, &mut ntape)?;
             }
             self.flush_pending_clip_fill();
             self.flush_text_fill();
@@ -2736,10 +3027,12 @@ impl<'a> Interpreter<'a> {
         operands: &mut Vec<PdfObject>,
         resources: &Dict,
         eof: bool,
+        tape: &mut NumTape,
     ) -> Result<()> {
-        let consumed = self.exec_stream_slice(buf, operands, resources, eof)?;
+        let consumed = self.exec_stream_slice(buf, operands, resources, eof, Some(&mut *tape))?;
         if consumed > 0 {
             buf.drain(..consumed);
+            tape.base += consumed as u64;
         }
         Ok(())
     }
@@ -2870,7 +3163,7 @@ impl<'a> Interpreter<'a> {
         }
         self.prefetch_jpegs(data, resources);
         let mut operands: Vec<PdfObject> = Vec::with_capacity(16);
-        let r = self.exec_stream_slice(data, &mut operands, resources, true);
+        let r = self.exec_stream_slice(data, &mut operands, resources, true, None);
         self.flush_pending_text();
         self.flush_text_knockout();
         r?;
@@ -2889,7 +3182,10 @@ impl<'a> Interpreter<'a> {
         operands: &mut Vec<PdfObject>,
         resources: &Dict,
         eof: bool,
+        tape: Option<&mut NumTape>,
     ) -> Result<usize> {
+        let mut tape = tape.filter(|t| !t.q.is_empty());
+        let tape_shift = tape.as_ref().map_or(0, |t| t.base as i64 - t.origin as i64);
         let op_limit = 200_000_000usize;
         let len = data.len();
         let limit_pos = if eof { len } else { len.saturating_sub(65_536) };
@@ -2909,79 +3205,48 @@ impl<'a> Interpreter<'a> {
             if operands.is_empty() {
                 if b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'+' {
                     if fast_len < 8 {
-                        let mut p = pos;
-                        let neg = if b == b'-' {
-                            p += 1;
-                            true
-                        } else {
-                            if b == b'+' {
-                                p += 1;
-                            }
-                            false
-                        };
-                        // At most 15 significant digits: the mantissa stays below 10^14
-                        // before each further digit is appended.
-                        const MAX_BEFORE_DIGIT: u64 = 100_000_000_000_000;
-                        let mut mantissa: u64 = 0;
-                        let mut ok = true;
-                        let int_start = p;
-                        while mantissa < 10_000_000_000 {
-                            let Some(v) = four_digits(data, p) else { break };
-                            mantissa = mantissa * 10_000 + v;
-                            p += 4;
-                        }
-                        while p < len {
-                            let d = data[p].wrapping_sub(b'0');
-                            if d >= 10 {
-                                break;
-                            }
-                            if mantissa >= MAX_BEFORE_DIGIT {
-                                ok = false;
-                                break;
-                            }
-                            mantissa = mantissa * 10 + d as u64;
-                            p += 1;
-                        }
-                        let mut digits = p - int_start;
-                        let mut frac_digits: usize = 0;
-                        let has_dot = ok && p < len && data[p] == b'.';
-                        if has_dot {
-                            p += 1;
-                            let frac_start = p;
-                            while mantissa < 10_000_000_000 {
-                                let Some(v) = four_digits(data, p) else { break };
-                                mantissa = mantissa * 10_000 + v;
-                                p += 4;
-                            }
-                            while p < len {
-                                let d = data[p].wrapping_sub(b'0');
-                                if d >= 10 {
-                                    break;
+                        if let Some(t) = tape.as_deref_mut() {
+                            if let Some(tok) = t.take(pos as i64 + tape_shift) {
+                                if tok.op != 0 {
+                                    if fast_len == 0
+                                        && self.text_fill_path.as_ref().is_none_or(Path::is_empty)
+                                    {
+                                        if tok.op == b'm' {
+                                            self.current_path.move_to(tok.val, tok.val2);
+                                        } else {
+                                            self.current_path.line_to(tok.val, tok.val2, self.limits)?;
+                                        }
+                                        self.op_count += 1;
+                                        if self.depth > 0 {
+                                            self.form_op_count += 1;
+                                        }
+                                        if self.op_count > op_limit {
+                                            self.flush_pending_clip_fill();
+                                            return Err(PdfError::LimitExceeded(
+                                                "content stream operator count",
+                                            ));
+                                        }
+                                        pos += tok.next as usize;
+                                        last_safe_pos = pos;
+                                        continue;
+                                    }
+                                } else {
+                                if tok.int {
+                                    fast_int_mask |= 1u8 << fast_len;
                                 }
-                                if mantissa >= MAX_BEFORE_DIGIT {
-                                    ok = false;
-                                    break;
+                                fast_nums[fast_len] = tok.val;
+                                fast_len += 1;
+                                pos += tok.next as usize;
+                                last_safe_pos = pos;
+                                continue;
                                 }
-                                mantissa = mantissa * 10 + d as u64;
-                                p += 1;
                             }
-                            frac_digits = p - frac_start;
-                            digits += frac_digits;
                         }
-                        if ok && p < len && !is_ws_or_delim(data[p]) {
-                            ok = false;
-                        }
-                        let has_digit = digits > 0;
-                        if ok && has_digit && frac_digits < POW10.len() {
-                            let f = if !has_dot {
+                        if let Some((f, int, p)) = parse_fast_number(data, pos) {
+                            if int {
                                 fast_int_mask |= 1u8 << fast_len;
-                                mantissa as f64
-                            } else if frac_digits == 0 {
-                                mantissa as f64
-                            } else {
-                                (mantissa as f64) / POW10[frac_digits]
-                            };
-                            fast_nums[fast_len] = if neg { -f } else { f };
+                            }
+                            fast_nums[fast_len] = f;
                             fast_len += 1;
                             pos = p;
                             last_safe_pos = pos;
@@ -10095,13 +10360,16 @@ form_pixels: self.form_pixels,
             // ISO 32000 §7.4.9: when an Image XObject explicitly specifies /ColorSpace [/Indexed ...],
             // decode the raw JP2 codestream (`jp2c`) so the PDF's Indexed palette takes precedence
             // over any embedded JP2 `pclr` box.
+            // Drawn far below its resolution, a lower wavelet resolution level is decoded (at
+            // least the `reduce_to` size); never for palette indices.
+            let jpx_min = reduce_to.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
             let jpx_res = if matches!(pdf_cs, Some(ColorSpace::Indexed { .. })) {
                 extract_jp2_codestream(&pre_jpx)
-                    .and_then(|cs| decode_jpx(cs, self.limits).ok())
+                    .and_then(|cs| decode_jpx(cs, None, self.limits).ok())
                     .map(Ok)
-                    .unwrap_or_else(|| decode_jpx(&pre_jpx, self.limits))
+                    .unwrap_or_else(|| decode_jpx(&pre_jpx, None, self.limits))
             } else {
-                decode_jpx(&pre_jpx, self.limits)
+                decode_jpx(&pre_jpx, jpx_min, self.limits)
             };
             let Ok(jpx) = jpx_res else {
                 return Ok(());
@@ -10500,7 +10768,7 @@ form_pixels: self.form_pixels,
         if filters.iter().any(|&f| f == "JPXDecode") {
             let raw = self.doc.raw_stream_bytes(sm_stm, sm_ref);
             let pre_jpx = decode_prefix_filters(&raw, &sm_stm.dict, &["JPXDecode"], self.limits);
-            let jpx = decode_jpx(&pre_jpx, self.limits).ok()?;
+            let jpx = decode_jpx(&pre_jpx, None, self.limits).ok()?;
             let stride = jpx.channels as usize + usize::from(jpx.has_alpha);
             if stride == 0 || jpx.width == 0 || jpx.height == 0 {
                 return None;
@@ -11126,12 +11394,13 @@ fn jpeg_to_rgba(
         }
         4 => {
             let cacheable = smask_matte.is_none();
+            let byte_lut = cacheable.then(|| crate::color::CmykByteLut::new(apply_dec));
             let data = &j.data[..];
             par_fill_rgba(data.len() / 4, w, |px0, dst| {
                 // Direct-mapped cache of converted colors, keyed by the raw CMYK bytes. Slot
                 // values hold `key + 1` so that zero marks an empty slot.
                 const CACHE_BITS: u32 = 12;
-                let mut cache = vec![(0u64, [0u8; 4]); 1 << CACHE_BITS];
+                let mut cache = vec![(0u64, [0u8; 4]); if byte_lut.is_some() { 0 } else { 1 << CACHE_BITS }];
                 let src = data[px0 * 4..].chunks_exact(4);
                 for (i, (o, c)) in dst.chunks_exact_mut(4).zip(src).enumerate() {
                     let idx = px0 + i;
@@ -11151,6 +11420,11 @@ fn jpeg_to_rgba(
                             o.copy_from_slice(&[0, 0, 0, 0]);
                             continue;
                         }
+                    }
+                    if let Some(ref lut) = byte_lut {
+                        let [r, g, b] = lut.eval(raw);
+                        o.copy_from_slice(&[r, g, b, 255]);
+                        continue;
                     }
                     let key = u32::from_le_bytes(raw);
                     let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_BITS)) as usize;
@@ -11866,5 +12140,59 @@ mod image_reduction_tests {
         assert_eq!(reduced_image_size(1000, 1000, ctm(100.0, 100.0), 2.0), Some((200, 200)));
         assert_eq!(reduced_image_size(1000, 1000, ctm(400.0, 400.0), 2.0), None);
         assert_eq!(reduced_image_size(1000, 500, ctm(-100.0, 400.0), 2.0), Some((200, 500)));
+    }
+}
+
+#[cfg(test)]
+mod num_tape_tests {
+    use super::*;
+
+    fn lex(data: &[u8], chunk: usize) -> Vec<(u64, f64, f64, u32, bool, u8)> {
+        let mut lx = NumLexer::new();
+        let mut out = Vec::new();
+        for c in data.chunks(chunk) {
+            lx.feed(c, false, &mut out);
+        }
+        lx.feed(&[], true, &mut out);
+        out.iter().map(|t| (t.start, t.val, t.val2, t.next, t.int, t.op)).collect()
+    }
+
+    /// Every entry must be what the interpreter would lex at its offset in the whole data.
+    fn check(data: &[u8], t: &(u64, f64, f64, u32, bool, u8)) -> Vec<usize> {
+        let start = t.0 as usize;
+        let (v, int, end) = parse_fast_number(data, start).unwrap();
+        assert_eq!((v, int), (t.1, t.4));
+        let ws = |p| crate::lexer::skip_whitespace(data, p, data.len());
+        let next = start + t.3 as usize;
+        if t.5 == 0 {
+            assert!(next == end || next == ws(end));
+            return vec![start];
+        }
+        let b = ws(end);
+        assert!(b > end);
+        let (v2, _, end2) = parse_fast_number(data, b).unwrap();
+        assert_eq!(v2, t.2);
+        let op = ws(end2);
+        assert!(op > end2 && data[op] == t.5);
+        assert!(data.get(op + 1).is_none_or(|&c| is_ws_or_delim(c)));
+        assert!(next == op + 1 || next == ws(op + 1));
+        vec![start, b]
+    }
+
+    #[test]
+    fn tape_entries_hold_for_any_chunking() {
+        let data = b"10 20 m 30.5 -4 l\n(1 2 l) 7 8 c 1-2 l .5 +3 l 9 9 lx 123456789012345678 1 2 l";
+        let whole = lex(data, data.len());
+        let covered: Vec<usize> = whole.iter().flat_map(|t| check(data, t)).collect();
+        for chunk in 1..data.len() {
+            let got = lex(data, chunk);
+            let c: Vec<usize> = got.iter().flat_map(|t| check(data, t)).collect();
+            assert_eq!(c, covered, "chunk {chunk}");
+        }
+        assert_eq!(whole[0], (0, 10.0, 20.0, 8, true, b'm'));
+        assert_eq!(whole[1], (8, 30.5, -4.0, 10, false, b'l'));
+        // `1-2` and the 18-digit number are no fast numbers, and `lx` is no `l`.
+        assert!(!covered.contains(&35));
+        assert!(whole.iter().any(|t| t.1 == 9.0 && t.2 == 0.0 && t.5 == 0));
     }
 }

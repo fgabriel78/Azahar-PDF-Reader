@@ -1408,10 +1408,15 @@ impl<'a> MeshBitReader<'a> {
             return None;
         }
         let mut val = 0u64;
-        for _ in 0..n {
-            let b = (self.data[self.bit_pos / 8] >> (7 - (self.bit_pos % 8))) & 1;
-            val = (val << 1) | b as u64;
-            self.bit_pos += 1;
+        let mut left = n;
+        while left > 0 {
+            let byte = self.data[self.bit_pos / 8];
+            let off = self.bit_pos % 8;
+            let take = (8 - off).min(left);
+            let bits = (byte >> (8 - off - take)) & (0xFFu8 >> (8 - take));
+            val = (val << take) | bits as u64;
+            self.bit_pos += take;
+            left -= take;
         }
         Some(val)
     }
@@ -1450,17 +1455,23 @@ fn read_vertex_color(
     cs: &ColorSpace,
     func: Option<&PdfFunction>,
 ) -> Option<[f32; 3]> {
-    let mut comps = Vec::with_capacity(n_comp);
-    for i in 0..n_comp {
+    let mut buf = [0.0f64; 8];
+    let mut heap = Vec::new();
+    if n_comp > buf.len() {
+        heap.resize(n_comp, 0.0);
+    }
+    let comps: &mut [f64] = if n_comp > buf.len() { &mut heap } else { &mut buf[..n_comp] };
+    for (i, slot) in comps.iter_mut().enumerate() {
         let raw = r.read_bits(bpc)?;
         let (d0, d1) = decode.get(2 + i).copied().unwrap_or((0.0, 1.0));
-        comps.push(decode_val(raw, bpc, d0, d1));
+        *slot = decode_val(raw, bpc, d0, d1);
     }
+    let comps = &*comps;
     if let Some(f) = func {
-        let out = f.eval(&comps).ok()?;
+        let out = f.eval(comps).ok()?;
         Some(cs.to_rgb(&out))
     } else {
-        Some(cs.to_rgb(&comps))
+        Some(cs.to_rgb(comps))
     }
 }
 

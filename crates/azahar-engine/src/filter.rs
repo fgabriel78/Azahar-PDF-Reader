@@ -124,7 +124,9 @@ pub fn decode_jbig2(raw: &[u8], globals_data: Option<&[u8]>, limits: &Limits) ->
 }
 
 /// Decode a JPEG 2000 stream payload using pure-Rust `hayro-jpeg2000` (MIT/Apache-2.0, `#![forbid(unsafe_code)]`).
-pub fn decode_jpx(data: &[u8], limits: &Limits) -> Result<DecodedJpx> {
+/// `min_size`, as a fraction of the full image size per axis, lets the decoder skip wavelet
+/// resolution levels as long as its output still covers at least that fraction.
+pub fn decode_jpx(data: &[u8], min_size: Option<(f64, f64)>, limits: &Limits) -> Result<DecodedJpx> {
     let mut settings = hayro_jpeg2000::DecodeSettings {
         resolve_palette_indices: true,
         strict: false,
@@ -154,8 +156,15 @@ pub fn decode_jpx(data: &[u8], limits: &Limits) -> Result<DecodedJpx> {
     }
     let max_bytes = limits.max_stream_decode_bytes.min(256 * 1024 * 1024) as u64;
     let downsampled = (orig_w as u64).saturating_mul(orig_h as u64) > 16_000_000;
-    let (est_w, est_h) = if downsampled {
-        settings.target_resolution = Some((2048, 2048));
+    let reduced = min_size
+        .map(|(fx, fy)| (((orig_w as f64 * fx).ceil() as u32).max(1), ((orig_h as f64 * fy).ceil() as u32).max(1)))
+        .filter(|&(tw, th)| tw <= orig_w / 2 && th <= orig_h / 2);
+    let (est_w, est_h) = if downsampled || reduced.is_some() {
+        settings.target_resolution = Some(match reduced {
+            Some((tw, th)) if downsampled => (tw.min(2048), th.min(2048)),
+            Some(t) => t,
+            None => (2048, 2048),
+        });
         image = hayro_jpeg2000::Image::new(data, &settings)
             .map_err(|e| PdfError::FilterError(format!("JPX header: {e:?}")))?;
         (image.width(), image.height())

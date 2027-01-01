@@ -666,6 +666,58 @@ pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
     ]
 }
 
+/// `cmyk_to_rgb` for 8-bit samples: per byte and axis, the grid offset and interpolation
+/// weights are precomputed, so a pixel costs one branch-free quadrilinear blend.
+pub struct CmykByteLut {
+    axes: [[(u32, f32, f32); 256]; 4],
+}
+
+impl CmykByteLut {
+    /// `comp(byte, axis)` maps a sample byte to its component value (0-1) on that axis.
+    pub fn new(comp: impl Fn(u8, usize) -> f64) -> Self {
+        use crate::cmyk_lut::CMYK_LUT_N;
+        let n = CMYK_LUT_N;
+        let span = (n - 1) as f64;
+        let strides = [n * n * n * 3, n * n * 3, n * 3, 3];
+        let axes = std::array::from_fn(|a| {
+            std::array::from_fn(|b| {
+                let v = comp(b as u8, a);
+                let t = if v.is_finite() { v.clamp(0.0, 1.0) * span } else { 0.0 };
+                let i0 = (t.floor() as usize).min(n - 2);
+                let frac = (t - i0 as f64) as f32;
+                ((i0 * strides[a]) as u32, 1.0 - frac, frac)
+            })
+        });
+        CmykByteLut { axes }
+    }
+
+    pub fn eval(&self, raw: [u8; 4]) -> [u8; 3] {
+        use crate::cmyk_lut::{CMYK_LUT, CMYK_LUT_N};
+        let n = CMYK_LUT_N;
+        let (oc, c0, c1) = self.axes[0][raw[0] as usize];
+        let (om, m0, m1) = self.axes[1][raw[1] as usize];
+        let (oy, y0, y1) = self.axes[2][raw[2] as usize];
+        let (ok, k0, k1) = self.axes[3][raw[3] as usize];
+        let base = (oc + om + oy + ok) as usize;
+        let lut = &CMYK_LUT[..];
+        let mut acc = [0.0f32; 3];
+        for (dc, wc) in [(0, c0), (n * n * n * 3, c1)] {
+            for (dm, wm) in [(0, m0), (n * n * 3, m1)] {
+                let wcm = wc * wm;
+                for (dy, wy) in [(0, y0), (n * 3, y1)] {
+                    let w = wcm * wy;
+                    let p = base + dc + dm + dy;
+                    let q = &lut[p..p + 6];
+                    for ch in 0..3 {
+                        acc[ch] += w * (k0 * q[ch] as f32 + k1 * q[ch + 3] as f32);
+                    }
+                }
+            }
+        }
+        acc.map(|v| (v.clamp(0.0, 255.0) + 0.5) as u8)
+    }
+}
+
 fn xyz_to_srgb(x: f64, y: f64, z: f64, wp: [f64; 3]) -> [f32; 3] {
     let sx = x * (0.95047 / wp[0].max(1e-6));
     let sy = y * (1.00000 / wp[1].max(1e-6));
