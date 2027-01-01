@@ -41,6 +41,11 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
     - **PKCS#7 Detached (`adbe.pkcs7.detached`)**.
     - Optional visible signature stamp on the current page (`/AP /N`).
   - Full cryptographic verification of `/ByteRange`, `messageDigest`, and CMS signatures (RSA/ECDSA).
+  - **Signing keys from anywhere**: `.p12`/`.pfx` files, the OS certificate store (macOS Keychain identities; Windows "MY" store via CNG) and smart cards / DNIe / tokens via **PKCS#11** (OpenSC, DNIe or any user-chosen module, with PIN entry). The last choice is remembered.
+  - **PAdES-B-T**: optional RFC 3161 timestamp from a configurable TSA (default `http://timestamp.digicert.com`), embedded as `id-aa-signatureTimeStampToken`.
+  - **Signer trust validation**: builds the certificate chain from the CMS certificates and trust anchors (OS root store + user-trusted certificates), checks signatures, validity at signing time (trusted timestamp or claimed signing time), basic constraints and key usage. Timestamp tokens and document timestamps (`ETSI.RFC3161`) are verified.
+  - **Revocation**: embedded data first (DSS, `adbe-revocationInfoArchival`, CMS CRLs), then online **OCSP** with **CRL** fallback on a background thread — the offline result is shown instantly and refined when the network answers.
+  - Green / yellow / red status distinguishes "intact and trusted" from "intact but signer not trusted or revocation unknown" and "revoked / tampered"; the signatures panel shows chain, revocation and timestamp details and lets you trust a signer's root or import certificates (`.cer/.crt/.pem`) and EU/national **Trusted Lists (TSL XML)**. *The TSL's own XML signature is not verified, so importing a list is an explicit user decision.* User anchors live in `trusted-certs/` inside the app config folder.
 
 - **Multi-language UI (`azahar-i18n`)**
   - Built-in Spanish (`es`) and English (`en`) with automatic system locale detection and live language switching.
@@ -95,7 +100,7 @@ cargo build --release -p azahar-arena -p azahar-app
 - `crates/azahar-engine` — Pure-Rust PDF rendering engine
 - `crates/azahar-arena` — CLI adapter for PDF-Arena
 - `crates/azahar-i18n` — Typed translations (`es`, `en` + external JSON files)
-- `crates/azahar-sign` — PAdES-B / PKCS#7 electronic signing and verification
+- `crates/azahar-sign` — PAdES-B/B-T / PKCS#7 signing (files, OS store, PKCS#11), verification, trust and revocation
 - `crates/azahar-app` — Lightweight desktop UI (`egui`/`eframe`)
 - `arena/` — Azahar metadata and PDF-Arena submission guide
 

@@ -1061,6 +1061,16 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                         Icon::ShieldWarn,
                                         app.tr.t_fmt(TextKey::SigWarnBadge, &[("count", &n.to_string())]),
                                     ),
+                                    SigSummaryKind::Untrusted(n) => (
+                                        palette.status_warn,
+                                        Icon::ShieldWarn,
+                                        app.tr.t_fmt(TextKey::SigUntrustedBadge, &[("count", &n.to_string())]),
+                                    ),
+                                    SigSummaryKind::Checking(_) => (
+                                        palette.text_muted,
+                                        Icon::ShieldOk,
+                                        app.tr.t(TextKey::SigCheckingBadge).to_string(),
+                                    ),
                                     SigSummaryKind::Invalid => (
                                         palette.status_err,
                                         Icon::ShieldErr,
@@ -1208,6 +1218,18 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                 Icon::ShieldWarn,
                 app.tr
                     .t_fmt(TextKey::SigBannerModified, &[("count", &n.to_string())]),
+            )),
+            SigSummaryKind::Untrusted(n) => Some((
+                palette.status_warn,
+                Icon::ShieldWarn,
+                app.tr
+                    .t_fmt(TextKey::SigBannerUntrusted, &[("count", &n.to_string())]),
+            )),
+            SigSummaryKind::Checking(n) => Some((
+                palette.text_muted,
+                Icon::ShieldOk,
+                app.tr
+                    .t_fmt(TextKey::SigBannerChecking, &[("count", &n.to_string())]),
             )),
             SigSummaryKind::Invalid => Some((
                 palette.status_err,

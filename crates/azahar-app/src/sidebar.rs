@@ -3,7 +3,6 @@ use eframe::egui::{
     StrokeKind,
 };
 use azahar_i18n::TextKey;
-use azahar_sign::SignatureStatus;
 
 use crate::app::AzaharPdfApp;
 use crate::document_tab::{format_bytes, CacheKey, SigSummaryKind};
@@ -33,7 +32,8 @@ pub fn render_left_rail_and_sidebar(
         match tab.sig_summary() {
             SigSummaryKind::None => None,
             SigSummaryKind::Valid(_) => Some(palette.status_ok),
-            SigSummaryKind::Modified(_) => Some(palette.status_warn),
+            SigSummaryKind::Modified(_) | SigSummaryKind::Untrusted(_) => Some(palette.status_warn),
+            SigSummaryKind::Checking(_) => Some(palette.text_muted),
             SigSummaryKind::Invalid => Some(palette.status_err),
         }
     });
@@ -77,6 +77,7 @@ pub fn render_left_rail_and_sidebar(
 
     let mut close_drawer = false;
     let mut open_sign = false;
+    let mut trust_actions = crate::sig_trust_ui::SigTrustActions::default();
     let mut open_search = false;
     let mut render_requests: Vec<(u64, std::sync::Arc<azahar_engine::Document>, CacheKey, u32)> =
         Vec::new();
@@ -139,7 +140,8 @@ pub fn render_left_rail_and_sidebar(
                     render_bookmarks(tab, ui, palette, app.tr.t(TextKey::BookmarksEmpty));
                 }
                 SidebarTab::Signatures => {
-                    if render_signatures(tab, ui, palette, &app.tr) {
+                    let pending = app.trust_checker.is_pending(tab.id);
+                    if render_signatures(tab, ui, palette, &app.tr, pending, &mut trust_actions) {
                         open_sign = true;
                     }
                 }
@@ -165,6 +167,17 @@ pub fn render_left_rail_and_sidebar(
             tab.search_open = true;
             tab.search_focus_req = true;
         }
+    }
+    if let Some(der) = trust_actions.trust_cert.take() {
+        crate::trust_dialog::trust_certificate(app, &der);
+    }
+    if trust_actions.recheck {
+        if let Some(id) = app.active_tab.and_then(|i| app.tabs.get(i)).map(|t| t.id) {
+            app.trust_checker.recheck(id);
+        }
+    }
+    if trust_actions.manage {
+        app.trust_dialog.show();
     }
     if open_sign {
         if let Some(p) = app.active_tab.and_then(|i| app.tabs.get(i).map(|t| t.current_page)) {
@@ -568,6 +581,8 @@ fn render_signatures(
     ui: &mut egui::Ui,
     palette: &AppPalette,
     tr: &azahar_i18n::Translator,
+    trust_pending: bool,
+    actions: &mut crate::sig_trust_ui::SigTrustActions,
 ) -> bool {
     let mut sign_clicked = false;
     let mut jump_to_page: Option<usize> = None;
@@ -585,6 +600,16 @@ fn render_signatures(
             .min_size(vec2(ui.available_width(), 32.0));
             if ui.add(sign_btn).clicked() {
                 sign_clicked = true;
+            }
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    egui::Button::new(rich_regular(tr.t(TextKey::SigManageTrustBtn), 12.0, palette.text))
+                        .min_size(vec2(ui.available_width(), 26.0)),
+                )
+                .clicked()
+            {
+                actions.manage = true;
             }
             ui.add_space(10.0);
 
@@ -608,6 +633,16 @@ fn render_signatures(
                     palette.status_warn,
                     Icon::ShieldWarn,
                     tr.t_fmt(TextKey::SigSummaryModified, &[("count", &count_str)]),
+                ),
+                SigSummaryKind::Untrusted(_) => (
+                    palette.status_warn,
+                    Icon::ShieldWarn,
+                    tr.t(TextKey::SigSummaryUntrusted).to_string(),
+                ),
+                SigSummaryKind::Checking(n) => (
+                    palette.text_muted,
+                    Icon::ShieldOk,
+                    tr.t_fmt(TextKey::SigBannerChecking, &[("count", &n.to_string())]),
                 ),
                 _ => (
                     palette.status_ok,
@@ -638,31 +673,8 @@ fn render_signatures(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for sig in &report.signatures {
-                        let (badge_color, badge_icon, status_label) = match &sig.status {
-                            SignatureStatus::Valid => {
-                                (palette.status_ok, Icon::ShieldOk, tr.t(TextKey::SigStatusValid))
-                            }
-                            SignatureStatus::ValidWithPostModifications => (
-                                palette.status_warn,
-                                Icon::ShieldWarn,
-                                tr.t(TextKey::SigStatusModified),
-                            ),
-                            SignatureStatus::InvalidDigest => (
-                                palette.status_err,
-                                Icon::ShieldErr,
-                                tr.t(TextKey::SigStatusInvalidDigest),
-                            ),
-                            SignatureStatus::InvalidSignature => (
-                                palette.status_err,
-                                Icon::ShieldErr,
-                                tr.t(TextKey::SigStatusInvalidSig),
-                            ),
-                            SignatureStatus::Malformed(_) => (
-                                palette.status_err,
-                                Icon::ShieldErr,
-                                tr.t(TextKey::SigStatusMalformed),
-                            ),
-                        };
+                        let (badge_color, badge_icon, status_label) =
+                            crate::sig_trust_ui::sig_visual(sig, trust_pending, palette, tr);
                         egui::Frame::default()
                             .fill(palette.surface_subtle)
                             .stroke(Stroke::new(1.0_f32, badge_color.linear_multiply(0.45)))
@@ -772,6 +784,14 @@ fn render_signatures(
                                     11.5,
                                     palette.text_muted,
                                 ));
+                                crate::sig_trust_ui::render_trust_details(
+                                    ui,
+                                    sig,
+                                    trust_pending,
+                                    palette,
+                                    tr,
+                                    actions,
+                                );
                                 if let Some(p_idx) = sig.page_idx {
                                     ui.add_space(4.0);
                                     let p_str = (p_idx + 1).to_string();

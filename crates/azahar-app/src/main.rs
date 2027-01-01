@@ -17,9 +17,12 @@ mod recent;
 mod ribbon;
 mod shortcuts;
 mod sidebar;
+mod sig_trust_ui;
 mod sign_dialog;
 mod single_instance;
 mod theme;
+mod trust_check;
+mod trust_dialog;
 mod viewport;
 
 use std::path::PathBuf;

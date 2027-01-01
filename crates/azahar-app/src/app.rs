@@ -65,6 +65,8 @@ pub struct AzaharPdfApp {
     pub slideshow: bool,
     pub os_registered: bool,
     pub sign_dialog: SignDialogState,
+    pub trust_checker: crate::trust_check::TrustChecker,
+    pub trust_dialog: crate::trust_dialog::TrustDialogState,
     pub password_dialog: PasswordDialogState,
     pub shortcuts_open: bool,
     pub print_options: PrintOptionsDialog,
@@ -200,6 +202,8 @@ impl AzaharPdfApp {
             slideshow: false,
             os_registered: crate::os_integration::ensure_registered_if_allowed(),
             sign_dialog: SignDialogState::default(),
+            trust_checker: crate::trust_check::TrustChecker::default(),
+            trust_dialog: crate::trust_dialog::TrustDialogState::default(),
             password_dialog: PasswordDialogState::default(),
             shortcuts_open: false,
             print_options: PrintOptionsDialog::default(),
@@ -959,6 +963,13 @@ impl AzaharPdfApp {
             return;
         }
 
+        if self.trust_dialog.open {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.trust_dialog.open = false;
+            }
+            return;
+        }
+
         if self.shortcuts_open {
             if ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::F1)) {
                 self.shortcuts_open = false;
@@ -1201,6 +1212,7 @@ impl eframe::App for AzaharPdfApp {
         }
 
         self.drain_responses(&ctx);
+        self.trust_checker.poll(&mut self.tabs, &ctx);
         self.handle_shortcuts_and_drop(&ctx);
 
         render_top_chrome(self, ui, &palette);
@@ -1214,6 +1226,7 @@ impl eframe::App for AzaharPdfApp {
 
         self.sync_file_watcher();
         render_sign_dialog(self, &ctx, &palette);
+        crate::trust_dialog::render_trust_dialog(self, &ctx, &palette);
         render_shortcuts_dialog(&mut self.shortcuts_open, &self.tr, &palette, &ctx);
         match render_password_dialog(&mut self.password_dialog, &self.tr, &palette, &ctx) {
             PasswordDialogAction::Submit {

@@ -51,6 +51,10 @@ pub enum SigSummaryKind {
     None,
     Valid(usize),
     Modified(usize),
+    /// Intact, but signer trust / revocation not confirmed.
+    Untrusted(usize),
+    /// Intact; trust evaluation still running.
+    Checking(usize),
     Invalid,
 }
 
@@ -494,15 +498,32 @@ impl DocTab {
                     | SignatureStatus::Malformed(_)
             )
         });
-        if any_invalid {
+        let any_bad = report
+            .signatures
+            .iter()
+            .any(|s| s.verdict() == azahar_sign::trust::TrustVerdict::Bad);
+        if any_invalid || any_bad {
             return SigSummaryKind::Invalid;
         }
         let any_mod = report
             .signatures
             .iter()
             .any(|s| s.status == SignatureStatus::ValidWithPostModifications);
+        let n = report.signatures.len();
         if any_mod {
-            SigSummaryKind::Modified(report.signatures.len())
+            SigSummaryKind::Modified(n)
+        } else if report
+            .signatures
+            .iter()
+            .any(|s| s.trust == azahar_sign::trust::TrustStatus::NotChecked)
+        {
+            SigSummaryKind::Checking(n)
+        } else if report
+            .signatures
+            .iter()
+            .any(|s| s.verdict() != azahar_sign::trust::TrustVerdict::Good)
+        {
+            SigSummaryKind::Untrusted(n)
         } else {
             SigSummaryKind::Valid(report.signatures.len())
         }
