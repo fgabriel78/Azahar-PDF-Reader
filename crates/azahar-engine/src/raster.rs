@@ -2949,13 +2949,13 @@ impl Pixmap {
         // when downscaling (prevents aliasing/moiré on downscaled 1-bit masks and bitmaps).
         let src_dx = (inv[0].abs() + inv[2].abs()) * iw as f64;
         let src_dy = (inv[1].abs() + inv[3].abs()) * ih as f64;
-        let downscale = (src_dx > 1.15 || src_dy > 1.15) && iw > 1 && ih > 1;
+        let downscale = (src_dx > 1.02 || src_dy > 1.02) && iw > 1 && ih > 1;
         let half_du = 0.5 * (inv[0].abs() + inv[2].abs());
         let half_dv = 0.5 * (inv[1].abs() + inv[3].abs());
         let mask_downscale = hi_mask.is_some_and(|(mw, mh, _)| {
             let mdx = (inv[0].abs() + inv[2].abs()) * mw as f64;
             let mdy = (inv[1].abs() + inv[3].abs()) * mh as f64;
-            (mdx > 1.15 || mdy > 1.15) && mw > 1 && mh > 1
+            (mdx > 1.02 || mdy > 1.02) && mw > 1 && mh > 1
         });
 
         let start_byte = y0 * w * 4;
