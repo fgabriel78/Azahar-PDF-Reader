@@ -109,6 +109,37 @@ pub enum PreparedFill {
 
 /// Device-space edges of `user_path` under `ctm` that reach the rows `clip_y0..clip_y1`, with their
 /// bounding box `[min_x, min_y, max_x, max_y]`.
+/// `s` over `d` with coverage `a` (0..=255), rounded; a pixel still short of `s` moves at least one
+/// level, so many overlapping faint paints of one colour converge to it instead of stalling.
+#[inline]
+fn over_u8(s: u32, d: u8, a: u32) -> u8 {
+    let v = ((s * a + d as u32 * (255 - a) + 127) / 255) as u8;
+    if v != d || a == 0 {
+        v
+    } else if s > d as u32 {
+        d + 1
+    } else if s < d as u32 {
+        d - 1
+    } else {
+        d
+    }
+}
+
+#[inline]
+fn over_f32(c: f32, d: u8, a: f32) -> u8 {
+    let s = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let v = (c * 255.0 * a + d as f32 * (1.0 - a) + 0.5).clamp(0.0, 255.0) as u8;
+    if v != d || a <= 0.0 {
+        v
+    } else if s > d {
+        d + 1
+    } else if s < d {
+        d - 1
+    } else {
+        d
+    }
+}
+
 fn transformed_edges(user_path: &Path, ctm: [f64; 6], clip_y0: f64, clip_y1: f64) -> (Vec<Edge>, [f64; 4]) {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -409,10 +440,9 @@ impl Pixmap {
                     let da = self.data[off + 3];
                     if da == 255 {
                         let a = eff_a;
-                        let inv = 1.0 - a;
-                        self.data[off] = (color_rgb[0] * 255.0 * a + self.data[off] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
-                        self.data[off + 1] = (color_rgb[1] * 255.0 * a + self.data[off + 1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
-                        self.data[off + 2] = (color_rgb[2] * 255.0 * a + self.data[off + 2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        self.data[off] = over_f32(color_rgb[0], self.data[off], a);
+                        self.data[off + 1] = over_f32(color_rgb[1], self.data[off + 1], a);
+                        self.data[off + 2] = over_f32(color_rgb[2], self.data[off + 2], a);
                         continue;
                     }
                 }
@@ -524,10 +554,9 @@ impl Pixmap {
                             } else {
                                 let da = row[off + 3] as u32;
                                 if da == 255 {
-                                    let inv = 255 - a_u32;
-                                    row[off] = ((sr_u32 * a_u32 + row[off] as u32 * inv + 127) / 255) as u8;
-                                    row[off + 1] = ((sg_u32 * a_u32 + row[off + 1] as u32 * inv + 127) / 255) as u8;
-                                    row[off + 2] = ((sb_u32 * a_u32 + row[off + 2] as u32 * inv + 127) / 255) as u8;
+                                    row[off] = over_u8(sr_u32, row[off], a_u32);
+                                    row[off + 1] = over_u8(sg_u32, row[off + 1], a_u32);
+                                    row[off + 2] = over_u8(sb_u32, row[off + 2], a_u32);
                                 } else if da == 0 {
                                     row[off] = sr;
                                     row[off + 1] = sg;
@@ -595,10 +624,9 @@ impl Pixmap {
                                 } else {
                                     let da = row_data[off + 3] as u32;
                                     if da == 255 {
-                                        let inv = 255 - a_u32;
-                                        row_data[off] = ((sr_u32 * a_u32 + row_data[off] as u32 * inv + 127) / 255) as u8;
-                                        row_data[off + 1] = ((sg_u32 * a_u32 + row_data[off + 1] as u32 * inv + 127) / 255) as u8;
-                                        row_data[off + 2] = ((sb_u32 * a_u32 + row_data[off + 2] as u32 * inv + 127) / 255) as u8;
+                                        row_data[off] = over_u8(sr_u32, row_data[off], a_u32);
+                                        row_data[off + 1] = over_u8(sg_u32, row_data[off + 1], a_u32);
+                                        row_data[off + 2] = over_u8(sb_u32, row_data[off + 2], a_u32);
                                     } else if da == 0 {
                                         row_data[off] = sr;
                                         row_data[off + 1] = sg;
@@ -667,10 +695,9 @@ impl Pixmap {
                         } else {
                             let da = pixmap_data[off + 3] as u32;
                             if da == 255 {
-                                let inv = 255 - a_u32;
-                                pixmap_data[off] = ((sr_u32 * a_u32 + pixmap_data[off] as u32 * inv + 127) / 255) as u8;
-                                pixmap_data[off + 1] = ((sg_u32 * a_u32 + pixmap_data[off + 1] as u32 * inv + 127) / 255) as u8;
-                                pixmap_data[off + 2] = ((sb_u32 * a_u32 + pixmap_data[off + 2] as u32 * inv + 127) / 255) as u8;
+                                pixmap_data[off] = over_u8(sr_u32, pixmap_data[off], a_u32);
+                                pixmap_data[off + 1] = over_u8(sg_u32, pixmap_data[off + 1], a_u32);
+                                pixmap_data[off + 2] = over_u8(sb_u32, pixmap_data[off + 2], a_u32);
                             } else if da == 0 {
                                 pixmap_data[off] = sr;
                                 pixmap_data[off + 1] = sg;
@@ -6202,6 +6229,7 @@ impl ClipMask {
         ops: &[ClipBatchOp],
         pending_fill: &mut Option<[u8; 4]>,
         flush_final_fill: bool,
+        chain_prev: Option<[u8; 4]>,
     ) {
         if self.is_empty() {
             *pending_fill = None;
@@ -6280,6 +6308,7 @@ impl ClipMask {
                             std::slice::from_ref(op),
                             cur_pending,
                             false,
+                            None,
                         );
                         self.recompute_bounds_and_partials(self.bx0, self.by0, self.bx1, self.by1);
                     }
@@ -6343,6 +6372,7 @@ impl ClipMask {
                         ops,
                         init_pending,
                         flush_final_fill,
+                        chain_prev,
                     )
                 })
                 .reduce(
@@ -6364,6 +6394,7 @@ impl ClipMask {
                 ops,
                 init_pending,
                 flush_final_fill,
+                chain_prev,
             )
         };
 
@@ -6551,6 +6582,7 @@ fn process_clip_strip(
     ops: &[ClipBatchOp],
     mut pending: Option<[u8; 4]>,
     flush_final_fill: bool,
+    chain_prev: Option<[u8; 4]>,
 ) -> (usize, usize, usize, usize) {
     let w16 = w.min(u16::MAX as usize) as u16;
     // Compute initial tight local bounding box of this strip.
@@ -6656,7 +6688,7 @@ fn process_clip_strip(
                     }
                     partials_built = true;
                 }
-                paint_strip_partials(strip_alpha, strip_pix, &mut strip_partials, *rgba, pending);
+                paint_strip_partials(strip_alpha, strip_pix, &mut strip_partials, *rgba, pending.or(chain_prev));
                 pending = Some(*rgba);
             }
             ClipBatchOp::Intersect {

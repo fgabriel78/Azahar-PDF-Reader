@@ -652,6 +652,7 @@ pub(crate) fn render_page_internal(
                 current_path: Path::new(),
                 pending_clip: None,
                 pending_clip_fill: None,
+                clip_fill_chain: None,
                 clip_batch: Vec::new(),
                 clip_batch_bbox: [0; 4],
                 text_matrix: IDENTITY_MAT,
@@ -756,6 +757,7 @@ pub(crate) fn extract_page_text_internal(
             current_path: Path::new(),
             pending_clip: None,
             pending_clip_fill: None,
+            clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
             text_matrix: IDENTITY_MAT,
@@ -1022,6 +1024,7 @@ fn render_annotations(
                         current_path: Path::new(),
                         pending_clip: None,
             pending_clip_fill: None,
+            clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
                         text_matrix: IDENTITY_MAT,
@@ -1097,6 +1100,7 @@ fn render_annotations(
             current_path: Path::new(),
             pending_clip: None,
             pending_clip_fill: None,
+            clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
             text_matrix: IDENTITY_MAT,
@@ -1173,6 +1177,10 @@ struct Interpreter<'a> {
     current_path: Path,
     pending_clip: Option<FillRule>,
     pending_clip_fill: Option<[u8; 4]>,
+    /// Colour of the last full-clip opaque fill, kept while nothing else paints and the clip
+    /// (identified by its allocation; the `Weak` keeps the address from being reused) only
+    /// shrinks: every sample still inside the clip holds that colour.
+    clip_fill_chain: Option<([u8; 4], std::sync::Weak<ClipMask>)>,
     clip_batch: Vec<ClipBatchOp>,
     clip_batch_bbox: [usize; 4],
     text_matrix: [f64; 6],
@@ -3356,6 +3364,7 @@ impl<'a> Interpreter<'a> {
             return;
         }
         let ops = std::mem::take(&mut self.clip_batch);
+        let chain = self.clip_fill_chain.take();
         if let Some(ref mut clip_arc) = self.gstate.clip {
             let shared = Arc::strong_count(clip_arc) > 1;
             if shared
@@ -3364,6 +3373,17 @@ impl<'a> Interpreter<'a> {
             {
                 self.pending_clip_fill = None;
                 return;
+            }
+            let chain_prev = chain
+                .filter(|(_, weak)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(clip_arc)))
+                .map(|(rgba, _)| rgba);
+            let mut last_fill = self.pending_clip_fill.or(chain_prev);
+            for op in &ops {
+                match op {
+                    ClipBatchOp::FillAll(rgba) => last_fill = Some(*rgba),
+                    ClipBatchOp::ClearAll => last_fill = None,
+                    ClipBatchOp::Intersect { .. } => {}
+                }
             }
             let mask = Arc::make_mut(clip_arc);
             if shared {
@@ -3375,8 +3395,10 @@ impl<'a> Interpreter<'a> {
                 &ops,
                 &mut self.pending_clip_fill,
                 flush_final_fill,
+                chain_prev,
             );
             self.clip_batch_bbox = [mask.bx0, mask.by0, mask.bx1, mask.by1];
+            self.clip_fill_chain = last_fill.map(|rgba| (rgba, Arc::downgrade(clip_arc)));
         } else {
             self.pending_clip_fill = None;
             self.clip_batch_bbox = [0; 4];
@@ -3384,6 +3406,19 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_op(&mut self, op: &str, args: &[PdfObject], resources: &Dict) -> Result<()> {
+        // Anything that may paint breaks the chain of full-clip fills; fills that do not take the
+        // batched full-clip path break it in `paint_path`.
+        if self.clip_fill_chain.is_some()
+            && !matches!(
+                op,
+                "f" | "F" | "f*" | "n" | "W" | "W*" | "m" | "l" | "c" | "v" | "y" | "h" | "re" | "q" | "Q"
+                    | "cm" | "gs" | "ri" | "i" | "w" | "J" | "j" | "M" | "d" | "g" | "G" | "rg" | "RG"
+                    | "k" | "K" | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN" | "BMC" | "BDC" | "EMC"
+                    | "MP" | "DP"
+            )
+        {
+            self.clip_fill_chain = None;
+        }
         if self.cov_layer.is_some() && !op_keeps_cov_layer(op) {
             self.flush_cov_layer();
         }
@@ -3966,6 +4001,7 @@ impl<'a> Interpreter<'a> {
         }
         self.flush_text_knockout();
         let hidden = self.is_hidden();
+        let clip_fill_chain = if do_fill || do_stroke { self.clip_fill_chain.take() } else { None };
         if self.cov_layer.is_some()
             && (do_fill || do_stroke)
             && (do_fill || self.gstate.stroke_pattern.is_some() || self.gstate.stroke.dash_array.is_empty())
@@ -4459,6 +4495,7 @@ impl<'a> Interpreter<'a> {
                         (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
                         255u8,
                     ];
+                    self.clip_fill_chain = clip_fill_chain;
                     self.clip_batch.push(ClipBatchOp::FillAll(rgba));
                     if self.clip_batch.len() >= 8192 {
                         self.flush_clip_batch(false);
@@ -4728,6 +4765,32 @@ impl<'a> Interpreter<'a> {
 
         if let Some(clip_rule) = self.pending_clip.take() {
             self.apply_clip_path(&dev_path, clip_rule);
+            // An opaque solid fill of the path that also becomes the clip (`W f`, `W* f*`) painted
+            // exactly the samples of the new clip, so it starts a chain of full-clip fills.
+            if !hidden
+                && do_fill
+                && !do_stroke
+                && clip_rule == rule
+                && self.gstate.fill_pattern.is_none()
+                && !self.gstate.fill_cs.is_none()
+                && self.gstate.smask.is_none()
+                && !self.knockout
+                && self.group_alpha.is_none()
+                && self.group_shape.is_none()
+                && self.gstate.blend_mode == BlendMode::Normal
+                && self.gstate.fill_alpha >= 0.999
+            {
+                if let Some(ref clip_arc) = self.gstate.clip {
+                    let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+                    let rgba = [
+                        (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        255u8,
+                    ];
+                    self.clip_fill_chain = Some((rgba, Arc::downgrade(clip_arc)));
+                }
+            }
         }
         self.current_path.clear();
         Ok(())
@@ -5220,6 +5283,7 @@ impl<'a> Interpreter<'a> {
             current_path: Path::new(),
             pending_clip: None,
             pending_clip_fill: None,
+            clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
             text_matrix: IDENTITY_MAT,
@@ -5605,6 +5669,7 @@ impl<'a> Interpreter<'a> {
                                                 current_path: Path::new(),
                                                 pending_clip: None,
                                                 pending_clip_fill: None,
+                                                clip_fill_chain: None,
                                                 clip_batch: Vec::new(),
                                                 clip_batch_bbox: [0; 4],
                                                 text_matrix: IDENTITY_MAT,
@@ -5813,6 +5878,7 @@ impl<'a> Interpreter<'a> {
                                         current_path: Path::new(),
                                         pending_clip: None,
                                         pending_clip_fill: None,
+                                        clip_fill_chain: None,
                                         clip_batch: Vec::new(),
                                         clip_batch_bbox: [0; 4],
                                         text_matrix: IDENTITY_MAT,
@@ -6151,6 +6217,7 @@ form_pixels: self.form_pixels,
                                     current_path: Path::new(),
                                     pending_clip: None,
                                     pending_clip_fill: None,
+                                    clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
                                     text_matrix: IDENTITY_MAT,
@@ -6438,6 +6505,7 @@ form_pixels: self.form_pixels,
                                             current_path: Path::new(),
                                             pending_clip: None,
                                             pending_clip_fill: None,
+                                            clip_fill_chain: None,
                                             clip_batch: Vec::new(),
                                             clip_batch_bbox: [0; 4],
                                             text_matrix: IDENTITY_MAT,
@@ -7994,6 +8062,7 @@ form_pixels: self.form_pixels,
                                     current_path: Path::new(),
                                     pending_clip: None,
             pending_clip_fill: None,
+            clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
                                     text_matrix: IDENTITY_MAT,
@@ -8875,6 +8944,7 @@ form_pixels: self.form_pixels,
                                 current_path: Path::new(),
                                 pending_clip: None,
                                 pending_clip_fill: None,
+                                clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
                                 text_matrix: IDENTITY_MAT,
@@ -9185,6 +9255,7 @@ form_pixels: self.form_pixels,
                         current_path: Path::new(),
                         pending_clip: None,
                         pending_clip_fill: None,
+                        clip_fill_chain: None,
             clip_batch: Vec::new(),
             clip_batch_bbox: [0; 4],
                         text_matrix: IDENTITY_MAT,
