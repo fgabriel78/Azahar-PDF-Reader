@@ -19,10 +19,13 @@ mod ribbon;
 mod shortcuts;
 mod sidebar;
 mod settings_dialog;
+mod sig_trust_ui;
 mod sign_dialog;
 mod single_instance;
 mod system_actions;
 mod theme;
+mod trust_check;
+mod trust_dialog;
 mod viewport;
 
 use std::path::PathBuf;

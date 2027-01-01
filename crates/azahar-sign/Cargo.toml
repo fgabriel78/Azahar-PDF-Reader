@@ -23,3 +23,22 @@ p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 p12-keystore = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rand = "0.8"
+base64ct = { version = "1.6", features = ["alloc"] }
+rustls-native-certs = "0.8"
+cryptoki = "0.12"
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+] }
+
+[features]
+default = ["online"]
+# Network access for OCSP / CRL / AIA fetching and RFC 3161 timestamps.
+online = ["dep:ureq"]

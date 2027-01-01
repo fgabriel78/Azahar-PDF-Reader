@@ -12,8 +12,15 @@ use azahar_engine::object::{mat_mul, mat_transform_point, parse_rect, IDENTITY_M
 use azahar_engine::{Document, ObjRef, PageEntry, PdfObject};
 use x509_cert::Certificate as X509Cert;
 
+use crate::asn1::{parse_time, Tlv};
 use crate::pkcs12::extract_cn;
+use crate::raw::{RawSignedData, OID_SIGNING_TIME};
+use crate::trust::{ChainCert, RevocationStatus, TrustStatus, TrustVerdict};
+use crate::tsa::{verify_timestamp_token, TimestampInfo, OID_SIGNATURE_TIMESTAMP_TOKEN};
 use crate::{Result, SignError};
+
+const OID_ADBE_REVOCATION_ARCHIVAL: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113583.1.1.8");
 
 const OID_CONTENT_TYPE_SIGNED_DATA: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
@@ -66,6 +73,95 @@ pub struct SignatureInfo {
     /// Normalized `[x0, y0, x1, y1]` widget stamp rectangle in unrotated page space (`[0..1]`).
     pub widget_rect: Option<[f32; 4]>,
     pub status: SignatureStatus,
+    /// DER of the signer certificate (TSA certificate for document timestamps).
+    pub signer_cert_der: Option<Vec<u8>>,
+    /// Certificates embedded in the CMS and the PDF `/DSS`.
+    pub embedded_certs_der: Vec<Vec<u8>>,
+    /// OCSP responses from `adbe-revocationInfoArchival` and `/DSS /OCSPs`.
+    pub embedded_ocsps_der: Vec<Vec<u8>>,
+    /// CRLs from the CMS, `adbe-revocationInfoArchival` and `/DSS /CRLs`.
+    pub embedded_crls_der: Vec<Vec<u8>>,
+    /// Signer-claimed signing time (CMS `signingTime`, else `/M`), Unix seconds.
+    pub claimed_signing_time: Option<i64>,
+    /// RFC 3161 signature timestamp (PAdES-B-T) or document timestamp token.
+    pub timestamp: Option<TimestampInfo>,
+    /// `true` for `/SubFilter /ETSI.RFC3161` document timestamps.
+    pub is_document_timestamp: bool,
+    /// Signer trust (filled by [`crate::evaluate_trust`] / [`crate::check_revocation_online`]).
+    pub trust: TrustStatus,
+    /// Certificate path, leaf first (filled by trust evaluation).
+    pub chain: Vec<ChainCert>,
+    pub revocation: RevocationStatus,
+}
+
+impl SignatureInfo {
+    pub(crate) fn empty(field_name: &str) -> Self {
+        Self {
+            field_name: field_name.to_string(),
+            signer_name: None,
+            issuer_name: None,
+            serial_hex: None,
+            not_before: None,
+            not_after: None,
+            date: None,
+            reason: None,
+            location: None,
+            contact_info: None,
+            subfilter: None,
+            covers_whole_document: false,
+            page_idx: None,
+            widget_rect: None,
+            status: SignatureStatus::Malformed("missing /ByteRange or /Contents".to_string()),
+            signer_cert_der: None,
+            embedded_certs_der: Vec::new(),
+            embedded_ocsps_der: Vec::new(),
+            embedded_crls_der: Vec::new(),
+            claimed_signing_time: None,
+            timestamp: None,
+            is_document_timestamp: false,
+            trust: TrustStatus::NotChecked,
+            chain: Vec::new(),
+            revocation: RevocationStatus::NotChecked,
+        }
+    }
+
+    /// Timestamp time when the token is valid and its TSA is trusted.
+    pub fn trusted_timestamp_time(&self) -> Option<i64> {
+        self.timestamp
+            .as_ref()
+            .filter(|t| t.valid && t.tsa_trusted == Some(true))
+            .map(|t| t.time_unix)
+    }
+
+    /// Time at which certificates are validated: trusted timestamp, else the
+    /// claimed signing time, else now.
+    pub fn validation_time(&self) -> i64 {
+        self.trusted_timestamp_time()
+            .or(self.claimed_signing_time)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp())
+    }
+
+    /// Combined integrity + trust verdict for UI colouring.
+    pub fn verdict(&self) -> TrustVerdict {
+        match self.status {
+            SignatureStatus::Valid => {}
+            SignatureStatus::ValidWithPostModifications => {
+                if matches!(self.trust, TrustStatus::Revoked { .. }) {
+                    return TrustVerdict::Bad;
+                }
+                return TrustVerdict::Warning;
+            }
+            _ => return TrustVerdict::Bad,
+        }
+        if self.timestamp.as_ref().is_some_and(|t| !t.valid) {
+            return TrustVerdict::Warning;
+        }
+        match self.trust {
+            TrustStatus::Trusted => TrustVerdict::Good,
+            TrustStatus::Revoked { .. } => TrustVerdict::Bad,
+            _ => TrustVerdict::Warning,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -247,16 +343,15 @@ pub fn verify_pdf(pdf_bytes: &[u8]) -> Result<VerifyReport> {
         }
     }
 
+    let dss = collect_dss(&doc);
     let mut signatures = Vec::with_capacity(sig_fields.len());
     for (field_name, sig_obj, page_idx, widget_rect) in sig_fields {
-        signatures.push(verify_single_signature(
-            pdf_bytes,
-            &doc,
-            field_name,
-            &sig_obj,
-            page_idx,
-            widget_rect,
-        ));
+        let mut info =
+            verify_single_signature(pdf_bytes, &doc, field_name, &sig_obj, page_idx, widget_rect);
+        info.embedded_certs_der.extend(dss.certs.iter().cloned());
+        info.embedded_ocsps_der.extend(dss.ocsps.iter().cloned());
+        info.embedded_crls_der.extend(dss.crls.iter().cloned());
+        signatures.push(info);
     }
 
     Ok(VerifyReport { signatures })
@@ -270,17 +365,11 @@ fn verify_single_signature(
     page_idx: Option<usize>,
     widget_rect: Option<[f32; 4]>,
 ) -> SignatureInfo {
+    let raw_m = sig_obj.dict_get("M").and_then(|o| o.as_text_string());
     let mut info = SignatureInfo {
-        field_name,
         signer_name: sig_obj.dict_get("Name").and_then(|o| o.as_text_string()),
-        issuer_name: None,
-        serial_hex: None,
-        not_before: None,
-        not_after: None,
-        date: sig_obj
-            .dict_get("M")
-            .and_then(|o| o.as_text_string())
-            .map(format_pdf_date),
+        claimed_signing_time: raw_m.as_deref().and_then(parse_pdf_date_unix),
+        date: raw_m.map(format_pdf_date),
         reason: sig_obj.dict_get("Reason").and_then(|o| o.as_text_string()),
         location: sig_obj.dict_get("Location").and_then(|o| o.as_text_string()),
         contact_info: sig_obj
@@ -290,10 +379,9 @@ fn verify_single_signature(
             .dict_get("SubFilter")
             .and_then(|o| o.as_name())
             .map(str::to_owned),
-        covers_whole_document: false,
         page_idx,
         widget_rect,
-        status: SignatureStatus::Malformed("missing /ByteRange or /Contents".to_string()),
+        ..SignatureInfo::empty(&field_name)
     };
 
     let Some(br_obj) = sig_obj.dict_get("ByteRange") else {
@@ -335,6 +423,16 @@ fn verify_single_signature(
     // Trim trailing zero padding bytes placed inside fixed-size PDF /Contents slot.
     while cms_bytes.last() == Some(&0) {
         cms_bytes.pop();
+    }
+
+    if info.subfilter.as_deref() == Some("ETSI.RFC3161") {
+        let mut covered = Vec::with_capacity(l0 + l1);
+        covered.extend_from_slice(&pdf_bytes[b0..end0]);
+        covered.extend_from_slice(&pdf_bytes[b1..end1]);
+        let raw_full = sig_obj.dict_get("Contents").and_then(|o| o.as_bytes()).unwrap_or(&[]);
+        let token = der_element_len(raw_full).map(|n| &raw_full[..n]).unwrap_or(&cms_bytes);
+        verify_document_timestamp(&mut info, token, &covered);
+        return info;
     }
 
     let ci = match ContentInfo::from_der(&cms_bytes) {
@@ -459,6 +557,13 @@ fn verify_single_signature(
         sig_bytes,
     );
 
+    let raw_full = sig_obj.dict_get("Contents").and_then(|o| o.as_bytes()).unwrap_or(&[]);
+    let exact = der_element_len(raw_full).map(|n| &raw_full[..n]).unwrap_or(&cms_bytes);
+    if let Ok(der) = cert.to_der() {
+        info.signer_cert_der = Some(der);
+    }
+    fill_cms_extras(&mut info, exact);
+
     info.status = if ok {
         if info.covers_whole_document {
             SignatureStatus::Valid
@@ -470,6 +575,138 @@ fn verify_single_signature(
     };
 
     info
+}
+
+/// Certificates, CRLs, signingTime, revocation archival and timestamp from the raw CMS.
+fn fill_cms_extras(info: &mut SignatureInfo, cms_der: &[u8]) {
+    let Some(sd) = RawSignedData::parse_content_info(cms_der) else {
+        return;
+    };
+    info.embedded_certs_der.extend(sd.certs.iter().map(|c| c.to_vec()));
+    info.embedded_crls_der.extend(sd.crls.iter().map(|c| c.to_vec()));
+    let Some(si) = sd.signers.first() else {
+        return;
+    };
+    if let Some(t) = si
+        .signed_attr(OID_SIGNING_TIME)
+        .and_then(|a| a.values.first())
+        .and_then(parse_time)
+    {
+        info.claimed_signing_time = Some(t);
+    }
+    if let Some(arch) = si
+        .signed_attr(OID_ADBE_REVOCATION_ARCHIVAL)
+        .and_then(|a| a.values.first())
+    {
+        for part in arch.children() {
+            let Some(list) = Tlv::parse_one(part.value) else { continue };
+            let items = list.children().into_iter().map(|t| t.raw.to_vec());
+            match part.tag {
+                0xA0 => info.embedded_crls_der.extend(items),
+                0xA1 => info.embedded_ocsps_der.extend(items),
+                _ => {}
+            }
+        }
+    }
+    if let Some(tok) = si
+        .unsigned_attrs
+        .iter()
+        .find(|a| a.oid == OID_SIGNATURE_TIMESTAMP_TOKEN)
+        .and_then(|a| a.values.first())
+    {
+        let ts = verify_timestamp_token(tok.raw, si.signature);
+        info.embedded_certs_der.extend(ts.tsa_certs_der.iter().cloned());
+        info.timestamp = Some(ts);
+    }
+}
+
+/// `/SubFilter /ETSI.RFC3161`: the token's imprint covers the ByteRange bytes.
+fn verify_document_timestamp(info: &mut SignatureInfo, token: &[u8], covered: &[u8]) {
+    info.is_document_timestamp = true;
+    let ts = verify_timestamp_token(token, covered);
+    info.signer_name = ts.tsa_name.clone().or(info.signer_name.take());
+    info.signer_cert_der = ts.tsa_cert_der.clone();
+    if let Some(rc) = ts.tsa_cert_der.as_deref().and_then(crate::raw::RawCert::parse) {
+        info.issuer_name = Some(rc.issuer_cn());
+        info.serial_hex = Some(crate::asn1::hex(rc.serial));
+        info.not_before = Some(crate::asn1::format_unix(rc.not_before));
+        info.not_after = Some(crate::asn1::format_unix(rc.not_after));
+    }
+    info.embedded_certs_der.extend(ts.tsa_certs_der.iter().cloned());
+    if ts.error.is_none() || ts.time_unix != 0 {
+        info.claimed_signing_time = Some(ts.time_unix);
+        info.date = Some(ts.time.clone());
+    }
+    info.status = if ts.valid {
+        if info.covers_whole_document {
+            SignatureStatus::Valid
+        } else {
+            SignatureStatus::ValidWithPostModifications
+        }
+    } else if ts.error.as_deref().is_some_and(|e| e.contains("imprint")) {
+        SignatureStatus::InvalidDigest
+    } else {
+        SignatureStatus::InvalidSignature
+    };
+    info.timestamp = Some(ts);
+}
+
+#[derive(Default)]
+struct DssData {
+    certs: Vec<Vec<u8>>,
+    ocsps: Vec<Vec<u8>>,
+    crls: Vec<Vec<u8>>,
+}
+
+/// Document Security Store (PAdES-LT) `/DSS << /Certs /OCSPs /CRLs >>` streams.
+fn collect_dss(doc: &Document) -> DssData {
+    let mut out = DssData::default();
+    let Ok(catalog) = doc.catalog() else {
+        return out;
+    };
+    let Some(dss) = catalog.dict_get("DSS").and_then(|o| doc.resolve(o).ok()) else {
+        return out;
+    };
+    let read = |key: &str, into: &mut Vec<Vec<u8>>| {
+        let Some(PdfObject::Array(items)) = dss.dict_get(key).and_then(|o| doc.resolve(o).ok())
+        else {
+            return;
+        };
+        for it in items.iter().take(500) {
+            let r = it.as_ref();
+            if let Ok(obj) = doc.resolve(it) {
+                if let Some(stream) = obj.as_stream() {
+                    if let Ok(data) = doc.decode_stream(stream, r) {
+                        into.push(data);
+                    }
+                }
+            }
+        }
+    };
+    read("Certs", &mut out.certs);
+    read("OCSPs", &mut out.ocsps);
+    read("CRLs", &mut out.crls);
+    out
+}
+
+/// Parse a PDF date (`D:YYYYMMDDHHmmSS+HH'mm'`) into Unix seconds (UTC).
+fn parse_pdf_date_unix(raw: &str) -> Option<i64> {
+    let s = raw.strip_prefix("D:").unwrap_or(raw);
+    let num = |a: usize, b: usize| -> Option<u32> { s.get(a..b)?.parse().ok() };
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let date = chrono::NaiveDate::from_ymd_opt(year, num(4, 6).unwrap_or(1), num(6, 8).unwrap_or(1))?;
+    let dt = date.and_hms_opt(num(8, 10).unwrap_or(0), num(10, 12).unwrap_or(0), num(12, 14).unwrap_or(0))?;
+    let mut ts = dt.and_utc().timestamp();
+    if let Some(sign) = s.get(14..15) {
+        let off = (num(15, 17).unwrap_or(0) as i64) * 3600
+            + (s.get(18..20).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0)) * 60;
+        match sign {
+            "+" => ts -= off,
+            "-" => ts += off,
+            _ => {}
+        }
+    }
+    Some(ts)
 }
 
 fn find_signer_cert(sd: &SignedData, sid: &SignerIdentifier) -> Option<X509Cert> {

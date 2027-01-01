@@ -20,6 +20,15 @@ pub struct AppPrefs {
     pub confirm_links: bool,
     /// Author written into new annotations; empty uses the OS user name.
     pub author_name: String,
+    /// Last signing key source: "p12", "system" or "pkcs11".
+    pub sign_source: String,
+    /// Last certificate id chosen from the system store / token.
+    pub sign_cert_id: Option<String>,
+    /// PKCS#11 module path chosen by the user (auto-detected when empty).
+    pub pkcs11_module: Option<String>,
+    /// Add an RFC 3161 timestamp (PAdES-B-T) when signing.
+    pub tsa_enabled: bool,
+    pub tsa_url: String,
 }
 
 impl Default for AppPrefs {
@@ -34,26 +43,35 @@ impl Default for AppPrefs {
             high_contrast: false,
             confirm_links: true,
             author_name: String::new(),
+            sign_source: "p12".to_string(),
+            sign_cert_id: None,
+            pkcs11_module: None,
+            tsa_enabled: false,
+            tsa_url: azahar_sign::DEFAULT_TSA_URL.to_string(),
         }
     }
 }
 
 impl AppPrefs {
     fn config_path() -> Option<PathBuf> {
+        Self::config_dir().map(|d| d.join("prefs.json"))
+    }
+
+    pub fn config_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
-            std::env::var_os("APPDATA")
-                .map(|base| PathBuf::from(base).join("AzaharPDFReader").join("prefs.json"))
+            std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("AzaharPDFReader"))
         }
         #[cfg(not(target_os = "windows"))]
         {
-            std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("azahar-pdf-reader")
-                    .join("prefs.json")
-            })
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".config").join("azahar-pdf-reader"))
         }
+    }
+
+    /// Folder of user-trusted certificates (signature validation anchors).
+    pub fn trusted_certs_dir() -> Option<PathBuf> {
+        Self::config_dir().map(|d| d.join("trusted-certs"))
     }
 
     pub fn load() -> Self {
@@ -150,6 +168,7 @@ mod tests {
             reading_mode: "day".to_string(),
             show_sidebar: false,
             ribbon_collapsed: true,
+            tsa_enabled: true,
             ..Default::default()
         };
         prefs.set_reading_mode(ReadingMode::Parchment);

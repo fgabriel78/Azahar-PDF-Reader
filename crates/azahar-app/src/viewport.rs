@@ -9,7 +9,6 @@ use azahar_engine::{
     FormFieldValue, LinkTarget, ObjRef,
 };
 use azahar_i18n::TextKey;
-use azahar_sign::SignatureStatus;
 
 use crate::app::AzaharPdfApp;
 use crate::document_tab::{
@@ -1102,31 +1101,8 @@ fn draw_page_card(
             if srect.width() < 8.0 || srect.height() < 8.0 {
                 continue;
             }
-            let (col, icon, status_lbl) = match &sig.status {
-                SignatureStatus::Valid => {
-                    (palette.status_ok, Icon::ShieldOk, tr.t(TextKey::SigStatusValid))
-                }
-                SignatureStatus::ValidWithPostModifications => (
-                    palette.status_warn,
-                    Icon::ShieldWarn,
-                    tr.t(TextKey::SigStatusModified),
-                ),
-                SignatureStatus::InvalidDigest => (
-                    palette.status_err,
-                    Icon::ShieldErr,
-                    tr.t(TextKey::SigStatusInvalidDigest),
-                ),
-                SignatureStatus::InvalidSignature => (
-                    palette.status_err,
-                    Icon::ShieldErr,
-                    tr.t(TextKey::SigStatusInvalidSig),
-                ),
-                SignatureStatus::Malformed(_) => (
-                    palette.status_err,
-                    Icon::ShieldErr,
-                    tr.t(TextKey::SigStatusMalformed),
-                ),
-            };
+            let (col, icon, status_lbl) =
+                crate::sig_trust_ui::sig_visual(sig, true, palette, tr);
             let sresp = ui.interact(
                 srect,
                 ui.scope_id().with(("sig_overlay", tab.id, page_idx, si)),
