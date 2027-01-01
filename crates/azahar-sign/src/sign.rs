@@ -11,9 +11,13 @@ use azahar_engine::{Document, ObjRef, PdfObject};
 use x509_cert::Certificate as X509Cert;
 
 use crate::pkcs12::SigningIdentity;
+use crate::signer::CmsSigner;
+use crate::tsa::{TimestampProvider, OID_SIGNATURE_TIMESTAMP_TOKEN};
 use crate::{Result, SignError};
 
 const CONTENTS_RESERVED_BYTES: usize = 16384; // 32,768 hex chars (fits RSA-4096 + multi-cert chains)
+/// Extra `/Contents` room for an RFC 3161 token (TSA certificate chains are often 4-10 KB).
+const TIMESTAMP_RESERVED_BYTES: usize = 20480;
 const BYTERANGE_PLACEHOLDER: &str = "[0 0000000000 0000000000 0000000000]";
 
 const OID_ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
@@ -65,6 +69,20 @@ pub struct SignOptions {
 
 /// Sign a PDF document using an incremental update, preserving all original bytes and signatures.
 pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions) -> Result<Vec<u8>> {
+    sign_pdf_with(pdf_bytes, identity, opts, None)
+}
+
+/// Sign with any [`CmsSigner`] (PKCS#12, OS keystore, PKCS#11 token). When `tsa` is given, an
+/// RFC 3161 token over the signature value is embedded as `id-aa-signatureTimeStampToken`
+/// (PAdES-B-T).
+pub fn sign_pdf_with(
+    pdf_bytes: &[u8],
+    signer: &dyn CmsSigner,
+    opts: &SignOptions,
+    tsa: Option<&dyn TimestampProvider>,
+) -> Result<Vec<u8>> {
+    let subject_cn = signer.subject_cn();
+    let reserved = CONTENTS_RESERVED_BYTES + if tsa.is_some() { TIMESTAMP_RESERVED_BYTES } else { 0 };
     let doc = Document::from_bytes(Arc::new(pdf_bytes.to_vec()))?;
     let root_ref = doc
         .root_ref()
@@ -162,7 +180,7 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
         "{sig_num} 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /{} /M ({}) /Name {}",
         opts.subfilter.pdf_name(),
         pdf_date,
-        pdf_string_literal(&identity.subject_cn)
+        pdf_string_literal(&subject_cn)
     );
     if let Some(ref r) = opts.reason {
         if !r.trim().is_empty() {
@@ -184,7 +202,7 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
     sig_body.push_str(BYTERANGE_PLACEHOLDER);
     sig_body.push_str(" /Contents <");
     let contents_hex_start = out.len() + sig_body.len();
-    sig_body.push_str(&"0".repeat(CONTENTS_RESERVED_BYTES * 2));
+    sig_body.push_str(&"0".repeat(reserved * 2));
     let contents_hex_end = out.len() + sig_body.len();
     sig_body.push_str("> >>\nendobj\n");
     out.extend_from_slice(sig_body.as_bytes());
@@ -208,7 +226,7 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
             .unwrap_or("Digitally signed");
         let avail_w = (w - 12.0).max(20.0);
         let cn_size =
-            (avail_w / (identity.subject_cn.chars().count().max(1) as f64 * 0.62)).clamp(5.0, 8.0);
+            (avail_w / (subject_cn.chars().count().max(1) as f64 * 0.62)).clamp(5.0, 8.0);
         let reason_size =
             (avail_w / (reason_line.chars().count().max(1) as f64 * 0.55)).clamp(5.0, 6.5);
         let stream_txt = format!(
@@ -225,7 +243,7 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
             w - 1.2,
             h - 1.2,
             h - 12.0,
-            pdf_winansi_literal(&identity.subject_cn),
+            pdf_winansi_literal(&subject_cn),
             h - 22.0,
             pdf_winansi_literal(reason_line),
             (h - 31.0).max(4.0),
@@ -342,8 +360,8 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
     let message_digest: [u8; 32] = hasher.finalize().into();
 
     // 9. Build RFC 5652 CMS SignedData DER (PAdES-B or PKCS#7 detached).
-    let cms_der = build_cms_signed_data(identity, &message_digest, opts.subfilter, now)?;
-    if cms_der.len() > CONTENTS_RESERVED_BYTES {
+    let cms_der = build_cms_signed_data(signer, &message_digest, opts.subfilter, now, tsa)?;
+    if cms_der.len() > reserved {
         return Err(SignError::SignatureTooLarge);
     }
 
@@ -359,12 +377,14 @@ pub fn sign_pdf(pdf_bytes: &[u8], identity: &SigningIdentity, opts: &SignOptions
 }
 
 fn build_cms_signed_data(
-    identity: &SigningIdentity,
+    signer: &dyn CmsSigner,
     message_digest: &[u8; 32],
     subfilter: SignatureSubFilter,
     now: chrono::DateTime<Utc>,
+    tsa: Option<&dyn TimestampProvider>,
 ) -> Result<Vec<u8>> {
-    let cert = X509Cert::from_der(&identity.cert_der)
+    let leaf_der = signer.certificate_der().to_vec();
+    let cert = X509Cert::from_der(&leaf_der)
         .map_err(|e| SignError::Certificate(format!("invalid cert DER: {e}")))?;
 
     // Build signed attributes as DER SET OF Attribute (tag 0x31).
@@ -398,7 +418,7 @@ fn build_cms_signed_data(
 
     // Attribute (PAdES-B / ETSI.CAdES.detached): id-aa-signingCertificateV2
     if subfilter == SignatureSubFilter::PadesB {
-        let cert_hash = Sha256::digest(&identity.cert_der);
+        let cert_hash = Sha256::digest(&leaf_der);
         let ess_cert_id_v2 = der_seq(&[der_octet_string(&cert_hash)]);
         let signing_cert_v2 = der_seq(&[der_seq(&[ess_cert_id_v2])]);
         attrs.push(encode_attr(OID_SIGNING_CERT_V2, signing_cert_v2)?);
@@ -409,8 +429,7 @@ fn build_cms_signed_data(
     let signed_attrs_set = der_set_from_encoded(&attrs);
 
     // Sign the DER SET OF signed attributes.
-    let (sig_alg_oid, sig_bytes) =
-        sign_bytes_with_key(&identity.private_key_pkcs8_der, &signed_attrs_set)?;
+    let (sig_alg_oid, sig_bytes) = signer.sign(&signed_attrs_set)?;
 
     // Build SignerInfo.
     let issuer_der = cert
@@ -449,19 +468,28 @@ fn build_cms_signed_data(
         *first = 0xA0;
     }
 
-    let signer_info = der_seq(&[
+    let mut signer_info_parts = vec![
         der_int_u8(1), // CMSVersion v1
         issuer_and_serial,
         alg_sha256.clone(),
         implicit_attrs,
         alg_sig,
         der_octet_string(&sig_bytes),
-    ]);
+    ];
+    // PAdES-B-T: unsignedAttrs [1] IMPLICIT { id-aa-signatureTimeStampToken }
+    if let Some(tsa) = tsa {
+        let imprint: [u8; 32] = Sha256::digest(&sig_bytes).into();
+        let token = tsa.timestamp(&imprint)?;
+        let attr = encode_attr(OID_SIGNATURE_TIMESTAMP_TOKEN, token)?;
+        signer_info_parts.push(der_tag_wrap(0xA1, &attr));
+    }
+    let signer_info = der_seq(&signer_info_parts);
 
     // Build certificates [0] IMPLICIT CertificateSet
-    let mut cert_blobs: Vec<Vec<u8>> = Vec::with_capacity(1 + identity.chain_der.len());
-    cert_blobs.push(identity.cert_der.clone());
-    cert_blobs.extend(identity.chain_der.iter().cloned());
+    let chain = signer.chain_der();
+    let mut cert_blobs: Vec<Vec<u8>> = Vec::with_capacity(1 + chain.len());
+    cert_blobs.push(leaf_der.clone());
+    cert_blobs.extend(chain);
     let certs_ctx0 = der_tag_wrap(0xA0, &cert_blobs.concat());
 
     // EncapsulatedContentInfo (detached: id-data with no content)
@@ -486,7 +514,7 @@ fn build_cms_signed_data(
     Ok(content_info)
 }
 
-fn sign_bytes_with_key(pkcs8_der: &[u8], data: &[u8]) -> Result<(ObjectIdentifier, Vec<u8>)> {
+pub(crate) fn sign_bytes_with_key(pkcs8_der: &[u8], data: &[u8]) -> Result<(ObjectIdentifier, Vec<u8>)> {
     use signature::{SignatureEncoding, Signer};
 
     // Try RSA PKCS#8 first
@@ -744,5 +772,49 @@ mod tests {
         );
         assert_eq!(rep2.signatures[1].status, SignatureStatus::Valid);
         assert!(rep2.signatures[1].covers_whole_document);
+    }
+
+    #[test]
+    fn pades_b_t_with_chain_is_trusted_and_timestamped() {
+        use crate::trust::{evaluate_trust, AnchorSource, TrustStatus, TrustStore, TrustVerdict};
+        let pdf = azahar_engine::build_simple_pdf(300.0, 300.0, b"0 0 1 rg 10 10 50 50 re f");
+        let pki = crate::testutil::Pki::new();
+        let tsa = crate::tsa::LocalTsa::new();
+        let opts = SignOptions {
+            reason: None,
+            location: None,
+            contact_info: None,
+            subfilter: SignatureSubFilter::PadesB,
+            visible: None,
+        };
+        let signed = sign_pdf_with(&pdf, &pki.identity(), &opts, Some(&tsa)).unwrap();
+        let mut report = verify_pdf(&signed).unwrap();
+        let s = &report.signatures[0];
+        assert_eq!(s.status, SignatureStatus::Valid);
+        let ts = s.timestamp.as_ref().expect("timestamp attribute");
+        assert!(ts.valid, "{:?}", ts.error);
+        assert!(s.claimed_signing_time.is_some());
+        assert!(s.embedded_certs_der.contains(&pki.inter));
+
+        let mut store = TrustStore::empty();
+        store.add_anchor_der(pki.root.clone(), AnchorSource::User);
+        store.add_anchor_der(tsa.cert_der.clone(), AnchorSource::User);
+        evaluate_trust(&mut report, &store);
+        let s = &report.signatures[0];
+        assert_eq!(s.trust, TrustStatus::Trusted);
+        assert_eq!(s.chain.len(), 3);
+        assert_eq!(s.timestamp.as_ref().unwrap().tsa_trusted, Some(true));
+        assert_eq!(s.trusted_timestamp_time(), Some(ts_time(&report)));
+        assert_eq!(s.verdict(), TrustVerdict::Good);
+
+        // Untrusted root -> cryptographically valid but warning.
+        let mut report = verify_pdf(&signed).unwrap();
+        evaluate_trust(&mut report, &TrustStore::empty());
+        assert_eq!(report.signatures[0].trust, TrustStatus::UnknownIssuer);
+        assert_eq!(report.signatures[0].verdict(), TrustVerdict::Warning);
+    }
+
+    fn ts_time(r: &crate::VerifyReport) -> i64 {
+        r.signatures[0].timestamp.as_ref().unwrap().time_unix
     }
 }
