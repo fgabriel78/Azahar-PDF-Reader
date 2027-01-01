@@ -6919,7 +6919,9 @@ form_pixels: self.form_pixels,
         alpha: f32,
         clip: Option<&ClipMask>,
     ) -> bool {
-        if self.gstate.blend_mode != BlendMode::Normal
+        // Undashed strokes flush the layer in `paint_path`, so only dashed ones can share it.
+        if self.gstate.stroke.dash_array.is_empty()
+            || self.gstate.blend_mode != BlendMode::Normal
             || self.knockout
             || self.group_backdrop.is_some()
             || self.group_alpha.is_some()

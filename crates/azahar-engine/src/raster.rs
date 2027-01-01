@@ -2134,7 +2134,9 @@ impl Pixmap {
         let slice = &mut self.data[start_byte..end_byte];
         // With the active-edge list a row costs about its width plus the edges crossing it, so
         // small shapes (glyphs, stroked glyph outlines) finish faster than a thread-pool round trip.
-        let big_enough = fill_is_big(row_count, x_max - x_min);
+        // Rows only visit the span their edges reach, so a long thin diagonal shape costs about its
+        // area plus its edges' extent, not its bounding box.
+        let big_enough = fill_is_big(row_count, x_max - x_min) && edges_work_estimate(edges) >= 32_768.0;
         let parallel = !track_group && big_enough;
         let group_fits = |g: &Option<&mut [u8]>| g.as_ref().map_or(true, |s| s.len() >= y_max * w);
         let parallel_group = track_group && big_enough && group_fits(&group_alpha) && group_fits(&group_shape);
@@ -2148,13 +2150,19 @@ impl Pixmap {
                     let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
                     for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
                         let y = y_min + bi * BAND_H + dy;
+                        let idx = active.advance(y);
+                        let (lo, hi) = row_edge_span(edges, idx, y, x_min, x_max);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let cov = &mut cov[lo - x_min..hi - x_min];
                         cov.fill(0.0);
-                        rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
+                        rasterize_row_coverage_indexed(edges, idx, y, lo, hi, rule, cov, &mut xings);
                         composite_row_cov(
                             y,
                             w,
-                            x_min,
-                            &cov,
+                            lo,
+                            cov,
                             row_data,
                             clip_slice,
                             color_rgb,
@@ -2188,15 +2196,21 @@ impl Pixmap {
                     let mut active = ActiveEdges::new(edges, &order, y_min + bi * BAND_H);
                     for (dy, row_data) in band_data.chunks_mut(w * 4).enumerate() {
                         let y = y_min + bi * BAND_H + dy;
+                        let idx = active.advance(y);
+                        let (lo, hi) = row_edge_span(edges, idx, y, x_min, x_max);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let cov = &mut cov[lo - x_min..hi - x_min];
                         cov.fill(0.0);
-                        rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
+                        rasterize_row_coverage_indexed(edges, idx, y, lo, hi, rule, cov, &mut xings);
                         let ga_row = ga_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
                         let gs_row = gs_band.as_deref_mut().map(|g| &mut g[dy * w..(dy + 1) * w]);
                         composite_row_cov(
                             y,
                             w,
-                            x_min,
-                            &cov,
+                            lo,
+                            cov,
                             row_data,
                             clip_slice,
                             color_rgb,
@@ -2216,8 +2230,14 @@ impl Pixmap {
             for (dy, row_data) in slice.chunks_mut(w * 4).enumerate() {
                 let y = y_min + dy;
                 let row_off = y * w;
+                let idx = active.advance(y);
+                let (lo, hi) = row_edge_span(edges, idx, y, x_min, x_max);
+                if lo >= hi {
+                    continue;
+                }
+                let cov = &mut cov[lo - x_min..hi - x_min];
                 cov.fill(0.0);
-                rasterize_row_coverage_indexed(edges, active.advance(y), y, x_min, x_max, rule, &mut cov, &mut xings);
+                rasterize_row_coverage_indexed(edges, idx, y, lo, hi, rule, cov, &mut xings);
                 let ga_row = group_alpha
                     .as_deref_mut()
                     .and_then(|s| s.get_mut(row_off..row_off + w));
@@ -2227,8 +2247,8 @@ impl Pixmap {
                 composite_row_cov(
                     y,
                     w,
-                    x_min,
-                    &cov,
+                    lo,
+                    cov,
                     row_data,
                     clip_slice,
                     color_rgb,
@@ -3838,19 +3858,25 @@ impl Pixmap {
         if w == 0 || h == 0 || (wx <= 1.0 && wy <= 1.0) {
             return;
         }
+        let parallel = w * h >= 1 << 14;
         let mut planes = vec![0.0f64; w * h * 4];
-        for (i, px) in self.data.chunks_exact(4).enumerate() {
+        let to_planes = |(pl, px): (&mut [f64], &[u8])| {
             let a = px[3] as f64 / 255.0;
-            planes[i * 4] = px[0] as f64 * a;
-            planes[i * 4 + 1] = px[1] as f64 * a;
-            planes[i * 4 + 2] = px[2] as f64 * a;
-            planes[i * 4 + 3] = a;
+            pl[0] = px[0] as f64 * a;
+            pl[1] = px[1] as f64 * a;
+            pl[2] = px[2] as f64 * a;
+            pl[3] = a;
+        };
+        if parallel {
+            planes.par_chunks_mut(4).zip(self.data.par_chunks(4)).with_min_len(4096).for_each(to_planes);
+        } else {
+            planes.chunks_mut(4).zip(self.data.chunks(4)).for_each(to_planes);
         }
         // Average of `src` (period n) over [c - r, c + r) for each texel centre c, through the
         // running sum extended periodically: F(x) = (x div n) * total + prefix(x mod n).
-        fn blur_line(src: &[f64], dst: &mut [f64], width: f64) {
+        fn blur_line(src: &[f64], dst: &mut [f64], width: f64, prefix: &mut Vec<f64>) {
             let n = src.len();
-            let mut prefix = Vec::with_capacity(n + 1);
+            prefix.clear();
             let mut acc = 0.0;
             prefix.push(0.0);
             for &v in src {
@@ -3858,6 +3884,7 @@ impl Pixmap {
                 prefix.push(acc);
             }
             let total = acc;
+            let prefix = &prefix[..];
             let f = |x: f64| -> f64 {
                 let q = (x / n as f64).floor();
                 let rem = x - q * n as f64;
@@ -3870,48 +3897,75 @@ impl Pixmap {
                 *d = (f(c + half) - f(c - half)) / width;
             }
         }
-        let mut line = Vec::new();
-        let mut out = Vec::new();
         if wx > 1.0 {
-            line.resize(w, 0.0);
-            out.resize(w, 0.0);
-            for y in 0..h {
+            let row_pass = |row: &mut [f64]| {
+                let mut line = vec![0.0; w];
+                let mut out = vec![0.0; w];
+                let mut prefix = Vec::with_capacity(w + 1);
                 for ch in 0..4 {
                     for x in 0..w {
-                        line[x] = planes[(y * w + x) * 4 + ch];
+                        line[x] = row[x * 4 + ch];
                     }
-                    blur_line(&line, &mut out, wx);
+                    blur_line(&line, &mut out, wx, &mut prefix);
                     for x in 0..w {
-                        planes[(y * w + x) * 4 + ch] = out[x];
+                        row[x * 4 + ch] = out[x];
                     }
                 }
+            };
+            if parallel {
+                planes.par_chunks_mut(w * 4).for_each(row_pass);
+            } else {
+                planes.chunks_mut(w * 4).for_each(row_pass);
             }
         }
         if wy > 1.0 {
-            line.resize(h, 0.0);
-            out.resize(h, 0.0);
-            for x in 0..w {
-                for ch in 0..4 {
-                    for y in 0..h {
-                        line[y] = planes[(y * w + x) * 4 + ch];
-                    }
-                    blur_line(&line, &mut out, wy);
-                    for y in 0..h {
-                        planes[(y * w + x) * 4 + ch] = out[y];
-                    }
+            // Columns are filtered into a transposed buffer (one line of `h` per column and
+            // channel) so they can run independently.
+            let mut cols = vec![0.0f64; w * 4 * h];
+            let src = &planes;
+            let col_pass = |(k, out): (usize, &mut [f64])| {
+                let (x, ch) = (k / 4, k % 4);
+                let mut line = vec![0.0; h];
+                let mut prefix = Vec::with_capacity(h + 1);
+                for y in 0..h {
+                    line[y] = src[(y * w + x) * 4 + ch];
                 }
+                blur_line(&line, out, wy, &mut prefix);
+            };
+            if parallel {
+                cols.par_chunks_mut(h).enumerate().for_each(col_pass);
+            } else {
+                cols.chunks_mut(h).enumerate().for_each(col_pass);
             }
+            planes = cols;
         }
-        for (i, px) in self.data.chunks_exact_mut(4).enumerate() {
-            let a = planes[i * 4 + 3];
-            if a <= 1e-9 {
-                px.copy_from_slice(&[0, 0, 0, 0]);
-                continue;
+        // Texel (x, y), channel ch lives at `planes[idx(x, y, ch)]`.
+        let transposed = wy > 1.0;
+        let planes = &planes;
+        let idx = |x: usize, y: usize, ch: usize| {
+            if transposed {
+                (x * 4 + ch) * h + y
+            } else {
+                (y * w + x) * 4 + ch
             }
-            for ch in 0..3 {
-                px[ch] = (planes[i * 4 + ch] / a).round().clamp(0.0, 255.0) as u8;
+        };
+        let to_pixels = |(y, row): (usize, &mut [u8])| {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let a = planes[idx(x, y, 3)];
+                if a <= 1e-9 {
+                    px.copy_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+                for ch in 0..3 {
+                    px[ch] = (planes[idx(x, y, ch)] / a).round().clamp(0.0, 255.0) as u8;
+                }
+                px[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
-            px[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        };
+        if parallel {
+            self.data.par_chunks_mut(w * 4).enumerate().for_each(to_pixels);
+        } else {
+            self.data.chunks_mut(w * 4).enumerate().for_each(to_pixels);
         }
     }
 
@@ -6161,6 +6215,15 @@ impl ClipMask {
             }
             return;
         }
+        // Clipping a still-rectangular mask to nothing (an empty `W n` path) with no deferred
+        // fill to flush just empties it; no need to materialize the rectangle first.
+        if self.alpha.is_empty()
+            && pending_fill.is_none()
+            && matches!(ops.first(), Some(ClipBatchOp::ClearAll))
+        {
+            self.clear_all_with_flush(None);
+            return;
+        }
         // A still-rectangular clip (e.g. the full page before a first `W`) only needs
         // materializing where every intersected path can cover: outside the paths' bounds the
         // result is zero anyway, so shrink the box first instead of filling and then clearing it.
@@ -7816,6 +7879,41 @@ impl<'a> ActiveEdges<'a> {
     }
 }
 
+/// Pixel columns `[lo, hi)` of row `y` that the edges `idxs` can reach: no coverage lies outside.
+fn row_edge_span(edges: &[Edge], idxs: &[usize], y: usize, x_min: usize, x_max: usize) -> (usize, usize) {
+    let (fy0, fy1) = (y as f64, y as f64 + 1.0);
+    let mut xa = f64::INFINITY;
+    let mut xb = f64::NEG_INFINITY;
+    for &i in idxs {
+        let e = &edges[i];
+        let (ya, yb) = (e.y0.max(fy0), e.y1.min(fy1));
+        if ya > yb {
+            continue;
+        }
+        let (p, q) = (e.x0 + (ya - e.y0) * e.inv_slope, e.x0 + (yb - e.y0) * e.inv_slope);
+        xa = xa.min(p.min(q));
+        xb = xb.max(p.max(q));
+    }
+    if !(xa <= xb) {
+        return (x_min, x_min);
+    }
+    let lo = (xa.floor().max(x_min as f64) as usize).min(x_max);
+    let hi = ((xb.floor() + 1.0).max(0.0) as usize).clamp(lo, x_max);
+    (lo, hi)
+}
+
+/// Rough raster work of a fill: the enclosed area plus the pixels its edges pass through.
+fn edges_work_estimate(edges: &[Edge]) -> f64 {
+    let mut area = 0.0;
+    let mut extent = 0.0;
+    for e in edges {
+        let dy = e.y1 - e.y0;
+        area += e.dir as f64 * dy * (e.x0 + 0.5 * dy * e.inv_slope);
+        extent += dy * (1.0 + e.inv_slope.abs());
+    }
+    area.abs() + extent
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_row_coverage_indexed(
     edges: &[Edge],
@@ -7909,6 +8007,8 @@ pub struct CoverageLayer {
     cov: Vec<f32>,
     acc: Vec<[f32; 4]>,
     dirty: [usize; 4],
+    /// Touched x-range of each row, so a flush only visits what was painted.
+    spans: Vec<(u32, u32)>,
     rows: Vec<(usize, usize, usize, usize)>,
     scratch: Vec<f32>,
     xings: Vec<(f64, i32)>,
@@ -7930,6 +8030,7 @@ impl CoverageLayer {
             cov: vec![0.0; n],
             acc: vec![[0.0; 4]; n],
             dirty: [w, h, 0, 0],
+            spans: vec![(u32::MAX, 0); h],
             rows: Vec::new(),
             scratch: Vec::new(),
             xings: Vec::with_capacity(16),
@@ -8023,6 +8124,9 @@ impl CoverageLayer {
                 s[3] += ca;
             }
             if any {
+                let sp = &mut self.spans[y];
+                sp.0 = sp.0.min(x0 as u32);
+                sp.1 = sp.1.max(x1 as u32);
                 self.dirty[0] = self.dirty[0].min(x0);
                 self.dirty[1] = self.dirty[1].min(y);
                 self.dirty[2] = self.dirty[2].max(x1);
@@ -8037,12 +8141,16 @@ impl CoverageLayer {
         if self.is_empty() {
             return;
         }
-        let [x0, y0, x1, y1] = self.dirty;
-        let pw = pm.width as usize;
-        if pw == self.w && pm.height as usize == self.h {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = y * self.w + x;
+        let (y0, y1) = (self.dirty[1], self.dirty[3]);
+        let same_size = pm.width as usize == self.w && pm.height as usize == self.h;
+        for y in y0..y1 {
+            let (sx0, sx1) = std::mem::replace(&mut self.spans[y], (u32::MAX, 0));
+            if sx0 >= sx1 {
+                continue;
+            }
+            let r = y * self.w + sx0 as usize..y * self.w + sx1 as usize;
+            if same_size {
+                for p in r.clone() {
                     let s = self.acc[p];
                     if s[3] <= 0.0 {
                         continue;
@@ -8062,9 +8170,6 @@ impl CoverageLayer {
                     d[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
             }
-        }
-        for y in y0..y1 {
-            let r = y * self.w + x0..y * self.w + x1;
             self.cov[r.clone()].fill(0.0);
             self.acc[r].fill([0.0; 4]);
         }
