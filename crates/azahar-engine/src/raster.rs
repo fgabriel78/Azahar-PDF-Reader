@@ -1705,6 +1705,7 @@ impl Pixmap {
         if edges.is_empty() {
             return;
         }
+        let transpose = || build_edges_clipped(&path.transform([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]), x_min as f64, x_max as f64);
 
         self.fill_edges_ex(
             &edges,
@@ -1721,6 +1722,7 @@ impl Pixmap {
             backdrop,
             group_alpha,
             group_shape,
+            Some(&transpose),
         );
     }
 
@@ -2014,6 +2016,8 @@ impl Pixmap {
         if x_min >= x_max || y_min >= y_max {
             return;
         }
+        let swapped = [ctm[1], ctm[0], ctm[3], ctm[2], ctm[5], ctm[4]];
+        let transpose = || transformed_edges(user_path, swapped, x_min as f64, x_max as f64).0;
         self.fill_edges_ex(
             &edges,
             x_min,
@@ -2029,6 +2033,7 @@ impl Pixmap {
             backdrop,
             group_alpha,
             group_shape,
+            Some(&transpose),
         );
     }
 
@@ -2050,12 +2055,41 @@ impl Pixmap {
         clip_slice: ClipRef<'_>,
         knockout: bool,
         backdrop: Option<&Pixmap>,
+        transpose: Option<&dyn Fn() -> Vec<Edge>>,
     ) {
         const STRIP_H: usize = 8;
         const SUB_X: usize = 256;
         // Hundreds of thousands of edges mean sub-pixel slivers piled on each other: a few scanlines per
         // pixel would see each one fully or not at all, so sample them much more densely.
         let sub_y = if edges.len() >= HUGE_FILL_EDGES { SUB_Y_HUGE } else { 4 };
+        // Slivers nearly parallel to the sample rows are still seen by few of them; sample columns
+        // see those well. Both estimates are kept and each pixel weighs them by the inverse of their
+        // (locally smoothed) variance.
+        let (sw, rows) = (x_max - x_min, y_max - y_min);
+        if let Some(tr) = transpose.filter(|_| edges.len() >= HUGE_FILL_EDGES && sw * rows <= 1 << 22) {
+            let (h_cov, h_var) = fine_coverage(edges, x_min, x_max, y_min, y_max, rule, sub_y);
+            let t_edges = tr();
+            let (t_cov, t_var) = fine_coverage(&t_edges, y_min, y_max, x_min, x_max, rule, sub_y);
+            drop(t_edges);
+            let h_var = box_mean_9(&h_var, sw, rows);
+            let t_var = box_mean_9(&t_var, rows, sw);
+            let w = self.width as usize;
+            let slice = &mut self.data[y_min * w * 4..y_max * w * 4];
+            slice.par_chunks_mut(w * 4).enumerate().for_each(|(dy, row_data)| {
+                let cov: Vec<f32> = (0..sw)
+                    .map(|dx| {
+                        let (i, t) = (dy * sw + dx, dx * rows + dy);
+                        let (vh, vt) = (h_var[i] + 1e-9, t_var[t] + 1e-9);
+                        (h_cov[i] * vt + t_cov[t] * vh) / (vh + vt)
+                    })
+                    .collect();
+                composite_row_cov(
+                    y_min + dy, w, x_min, &cov, row_data, clip_slice, color_rgb, alpha, blend_mode, knockout,
+                    backdrop, None, None,
+                );
+            });
+            return;
+        }
         let sub_x = SUB_X;
         let w = self.width as usize;
         let row_count = y_max - y_min;
@@ -2166,6 +2200,7 @@ impl Pixmap {
         backdrop: Option<&Pixmap>,
         mut group_alpha: Option<&mut [u8]>,
         mut group_shape: Option<&mut [u8]>,
+        transpose: Option<&dyn Fn() -> Vec<Edge>>,
     ) {
         let w = self.width as usize;
         let track_group = group_alpha.is_some() || group_shape.is_some();
@@ -2177,7 +2212,7 @@ impl Pixmap {
         if !track_group && fill_uses_fine(edges.len(), row_count) {
             self.fill_edges_fine(
                 edges, x_min, x_max, y_min, y_max, rule, color_rgb, alpha, blend_mode, clip_slice, knockout,
-                backdrop,
+                backdrop, transpose,
             );
             return;
         }
@@ -2315,6 +2350,46 @@ impl Pixmap {
                     ga_row,
                     gs_row,
                 );
+            }
+        }
+    }
+
+    /// Adds `src`, box-downsampled by `k` per axis, at `(x, y)` as premultiplied colour, for content
+    /// whose coverage is disjoint from what is already there (abutting pattern cells): shared
+    /// anti-aliased edges then sum to full coverage.
+    pub fn add_disjoint_at(&mut self, src: &Pixmap, x: u32, y: u32, k: usize) {
+        let k = k.max(1);
+        let dw = self.width as usize;
+        let sw = src.width as usize;
+        let (x, y) = (x as usize, y as usize);
+        let cols = (sw / k).min(dw.saturating_sub(x));
+        let rows = (src.height as usize / k).min((self.height as usize).saturating_sub(y));
+        let inv = 1.0 / (k * k) as f32;
+        for r in 0..rows {
+            let d_off = ((y + r) * dw + x) * 4;
+            let d_row = &mut self.data[d_off..d_off + cols * 4];
+            for (c, d) in d_row.chunks_exact_mut(4).enumerate() {
+                let mut acc = [0.0f32; 4];
+                for sy in r * k..(r + 1) * k {
+                    let row = &src.data[(sy * sw + c * k) * 4..(sy * sw + (c + 1) * k) * 4];
+                    for s in row.chunks_exact(4) {
+                        let a = s[3] as f32;
+                        acc[0] += s[0] as f32 * a;
+                        acc[1] += s[1] as f32 * a;
+                        acc[2] += s[2] as f32 * a;
+                        acc[3] += a;
+                    }
+                }
+                if acc[3] <= 0.0 {
+                    continue;
+                }
+                let da = d[3] as f32;
+                let sa = acc[3] * inv;
+                let tot = sa + da;
+                for i in 0..3 {
+                    d[i] = ((acc[i] * inv + d[i] as f32 * da) / tot + 0.5).min(255.0) as u8;
+                }
+                d[3] = (tot + 0.5).min(255.0) as u8;
             }
         }
     }
@@ -3507,6 +3582,21 @@ impl Pixmap {
         mode: BlendMode,
         clip: Option<&ClipMask>,
     ) {
+        self.draw_pixmap_affine_ex(src, mat, alpha, mode, clip, false);
+    }
+
+    /// Like [`Self::draw_pixmap_affine`]; with `point` each device pixel takes the nearest texel
+    /// instead of a filtered footprint, so that non-linear blends are not applied to averages
+    /// when the destination is itself an oversampled intermediate to be averaged later.
+    pub fn draw_pixmap_affine_ex(
+        &mut self,
+        src: &Pixmap,
+        mat: [f64; 6],
+        alpha: f32,
+        mode: BlendMode,
+        clip: Option<&ClipMask>,
+        point: bool,
+    ) {
         if src.width == 0 || src.height == 0 || alpha <= 0.0005 {
             return;
         }
@@ -3647,7 +3737,7 @@ impl Pixmap {
 
         let src_dx = (inv[0].abs() + inv[2].abs()) * iw as f64;
         let src_dy = (inv[1].abs() + inv[3].abs()) * ih as f64;
-        let downscale = (src_dx > 1.35 || src_dy > 1.35) && iw > 1 && ih > 1;
+        let downscale = !point && (src_dx > 1.35 || src_dy > 1.35) && iw > 1 && ih > 1;
         let half_du = 0.5 * (inv[0].abs() + inv[2].abs());
         let half_dv = 0.5 * (inv[1].abs() + inv[3].abs());
         // A rotated/skewed pixel's source footprint is not a box: its bounding box would blur
@@ -3884,6 +3974,19 @@ impl Pixmap {
                         acc_g / acc_a,
                         acc_b / acc_a,
                         acc_a / foot_area.max(total_w),
+                    )
+                } else if point {
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                        continue;
+                    }
+                    let tx = ((u * iw as f64) as usize).min(iw - 1);
+                    let ty = (((1.0 - v) * ih as f64) as usize).min(ih - 1);
+                    let ioff = (ty * iw + tx) * 4;
+                    (
+                        src_data[ioff] as f32 / 255.0,
+                        src_data[ioff + 1] as f32 / 255.0,
+                        src_data[ioff + 2] as f32 / 255.0,
+                        src_data[ioff + 3] as f32 / 255.0,
                     )
                 } else {
                     if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
@@ -7883,6 +7986,148 @@ fn path_as_axis_rect_mat(path: &Path, ctm: [f64; 6]) -> Option<[f64; 4]> {
     }
 }
 
+/// Coverage of each pixel of rows `y_min..y_max`, columns `x_min..x_max` (row-major) by the
+/// winding of `edges` at `sub_y` sample rows × 256 sample columns per pixel, and the variance of
+/// the per-sample-row coverages (how unsure the estimate is: slivers nearly parallel to the
+/// sample rows are seen by few of them).
+fn fine_coverage(
+    edges: &[Edge],
+    x_min: usize,
+    x_max: usize,
+    y_min: usize,
+    y_max: usize,
+    rule: FillRule,
+    sub_y: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    const STRIP_H: usize = 8;
+    const SUB_X: usize = 256;
+    let sw = x_max - x_min;
+    let rows = y_max - y_min;
+    let mut cov_all = vec![0.0f32; sw * rows];
+    let mut var_all = vec![0.0f32; sw * rows];
+    if sw == 0 || rows == 0 {
+        return (cov_all, var_all);
+    }
+    let n_strips = rows.div_ceil(STRIP_H);
+    let mut strip_edges: Vec<Vec<u32>> = vec![Vec::new(); n_strips];
+    for (ei, e) in edges.iter().enumerate() {
+        let s0 = ((e.y0.floor() as isize - y_min as isize).max(0) as usize) / STRIP_H;
+        let s1 = (((e.y1.ceil() as isize - 1 - y_min as isize).max(0) as usize) / STRIP_H).min(n_strips - 1);
+        for slot in &mut strip_edges[s0.min(n_strips - 1)..=s1] {
+            slot.push(ei as u32);
+        }
+    }
+    let x_min_f = x_min as f64;
+    let sx_f = SUB_X as f64;
+    let max_rel = (sw * SUB_X) as f64;
+    let even_odd = rule == FillRule::EvenOdd;
+    let inv_sx = 1.0 / SUB_X as f32;
+    let inv_sy = 1.0 / sub_y as f32;
+    cov_all
+        .par_chunks_mut(sw * STRIP_H)
+        .zip(var_all.par_chunks_mut(sw * STRIP_H))
+        .enumerate()
+        .for_each(|(si, (cov_strip, var_strip))| {
+            let idxs = &strip_edges[si];
+            if idxs.is_empty() {
+                return;
+            }
+            let sy0 = y_min + si * STRIP_H;
+            let sh = cov_strip.len() / sw;
+            let words = SUB_X.div_ceil(64);
+            let mut deltas = vec![0i32; sw * SUB_X];
+            let mut mask = vec![0u64; sw * words];
+            let mut touched = vec![false; sw];
+            let on = |acc: i32| if even_odd { acc & 1 != 0 } else { acc != 0 };
+            for dy in 0..sh {
+                let cov = &mut cov_strip[dy * sw..(dy + 1) * sw];
+                let sq = &mut var_strip[dy * sw..(dy + 1) * sw];
+                for k in 0..sub_y {
+                    let y = (sy0 + dy) as f64 + (k as f64 + 0.5) / sub_y as f64;
+                    for &ei in idxs {
+                        let e = &edges[ei as usize];
+                        if y < e.y0 || y >= e.y1 {
+                            continue;
+                        }
+                        let rel = (e.x0 + (y - e.y0) * e.inv_slope - x_min_f) * sx_f + 0.5;
+                        if rel < max_rel {
+                            let slot = if rel <= 0.0 { 0 } else { rel as usize };
+                            deltas[slot] += if even_odd { 1 } else { e.dir };
+                            let px = slot / SUB_X;
+                            let local = slot - px * SUB_X;
+                            mask[px * words + local / 64] |= 1u64 << (local % 64);
+                            touched[px] = true;
+                        }
+                    }
+                    let mut acc = 0i32;
+                    for px in 0..sw {
+                        if !touched[px] {
+                            if on(acc) {
+                                cov[px] += 1.0;
+                                sq[px] += 1.0;
+                            }
+                            continue;
+                        }
+                        touched[px] = false;
+                        let base = px * SUB_X;
+                        let mut pos = 0usize;
+                        let mut hits = 0usize;
+                        for wi in 0..words {
+                            let mut bits = std::mem::take(&mut mask[px * words + wi]);
+                            while bits != 0 {
+                                let local = wi * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if on(acc) {
+                                    hits += local - pos;
+                                }
+                                acc += std::mem::take(&mut deltas[base + local]);
+                                pos = local;
+                            }
+                        }
+                        if on(acc) {
+                            hits += SUB_X - pos;
+                        }
+                        let c = hits as f32 * inv_sx;
+                        cov[px] += c;
+                        sq[px] += c * c;
+                    }
+                }
+                for (c, v) in cov.iter_mut().zip(sq.iter_mut()) {
+                    *c *= inv_sy;
+                    *v = (*v * inv_sy - *c * *c).max(0.0);
+                }
+            }
+        });
+    (cov_all, var_all)
+}
+
+/// Mean of `m` (`w` × `h`, row-major) over the 9×9 pixels around each pixel (edges repeated).
+fn box_mean_9(m: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let pad = |i: isize, n: usize| i.clamp(0, n as isize - 1) as usize;
+    let mut tmp = vec![0.0f32; w * h];
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let src = &m[y * w..(y + 1) * w];
+        let mut acc: f64 = (-4..=4).map(|d| src[pad(d, w)] as f64).sum();
+        for x in 0..w {
+            row[x] = acc as f32;
+            acc += src[pad(x as isize + 5, w)] as f64 - src[pad(x as isize - 4, w)] as f64;
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (dy, t) in (-4..=4).map(|d| &tmp[pad(y as isize + d, h) * w..][..w]).enumerate() {
+            let _ = dy;
+            for x in 0..w {
+                row[x] += t[x];
+            }
+        }
+        for v in row.iter_mut() {
+            *v *= 1.0 / 81.0;
+        }
+    });
+    out
+}
+
 fn build_edges_clipped(path: &Path, clip_y0: f64, clip_y1: f64) -> Vec<Edge> {
     let mut edges = Vec::with_capacity(path.total_points());
     for (sp_pts, _) in path.iter_subpaths() {
@@ -8006,8 +8251,40 @@ fn rasterize_row_coverage_indexed(
     xings: &mut Vec<(f64, i32)>,
 ) {
     const SAMPLES_Y: usize = 4;
-    for sy in 0..SAMPLES_Y {
-        let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES_Y as f64;
+    const MAX_CUTS: usize = 12;
+    // Each sample row stands for a band of the pixel row. Vertices inside the row split those bands
+    // at their exact heights, so horizontal edges at fractional y get exact coverage instead of
+    // being rounded to a quarter pixel.
+    let yf = y as f64;
+    let mut cuts = [0.0f64; MAX_CUTS + SAMPLES_Y + 1];
+    let mut n = 0;
+    for k in 0..=SAMPLES_Y {
+        cuts[n] = yf + k as f64 / SAMPLES_Y as f64;
+        n += 1;
+    }
+    'scan: for &ei in idxs {
+        let e = &edges[ei];
+        for v in [e.y0, e.y1] {
+            if v > yf && v < yf + 1.0 {
+                if n == cuts.len() {
+                    n = SAMPLES_Y + 1;
+                    break 'scan;
+                }
+                cuts[n] = v;
+                n += 1;
+            }
+        }
+    }
+    let cuts = &mut cuts[..n];
+    if n > SAMPLES_Y + 1 {
+        cuts.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    for i in 0..n - 1 {
+        let (a, b) = (cuts[i], cuts[i + 1]);
+        if b - a <= 1e-9 {
+            continue;
+        }
+        let fy = 0.5 * (a + b);
         xings.clear();
         for &ei in idxs {
             let e = &edges[ei];
@@ -8016,7 +8293,7 @@ fn rasterize_row_coverage_indexed(
                 xings.push((x, e.dir));
             }
         }
-        accumulate_xings(xings, x_min, x_max, rule, out_cov, 1.0 / SAMPLES_Y as f32);
+        accumulate_xings(xings, x_min, x_max, rule, out_cov, (b - a) as f32);
     }
     for c in out_cov.iter_mut() {
         if *c > 1.0 {
@@ -8075,6 +8352,194 @@ fn accumulate_xings(
     }
 }
 
+/// Sample-exact union of many tiny opaque marks of one colour (sub-pixel dots and squares, e.g.
+/// CAD hatch point clouds). Painting each mark with its own anti-aliased coverage compounds
+/// the coverage of overlapping marks (conflation), hardening the edges of the area they fill;
+/// here every mark sets bits of an 8×8 sample mask per pixel and the union is composited once.
+pub struct DotLayer {
+    w: usize,
+    h: usize,
+    mask: Vec<u64>,
+    /// Touched x-range of each row.
+    spans: Vec<(u32, u32)>,
+    y_lo: usize,
+    y_hi: usize,
+    rgb: [f32; 3],
+    clip: Option<Arc<ClipMask>>,
+}
+
+impl DotLayer {
+    pub const MAX_PIXELS: usize = 1 << 22;
+    const SS: f64 = 8.0;
+
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let (w, h) = (width as usize, height as usize);
+        let n = w.checked_mul(h)?;
+        if n == 0 || n > Self::MAX_PIXELS {
+            return None;
+        }
+        Some(Self {
+            w,
+            h,
+            mask: vec![0; n],
+            spans: vec![(u32::MAX, 0); h],
+            y_lo: h,
+            y_hi: 0,
+            rgb: [0.0; 3],
+            clip: None,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.y_lo >= self.y_hi
+    }
+
+    pub fn fits(&self, width: u32, height: u32) -> bool {
+        self.w == width as usize && self.h == height as usize
+    }
+
+    /// Whether marks painted with `rgb` under `clip` can join what the layer holds.
+    pub fn accepts(&self, rgb: [f32; 3], clip: Option<&Arc<ClipMask>>) -> bool {
+        self.is_empty()
+            || (self.rgb == rgb
+                && match (&self.clip, clip) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                })
+    }
+
+    /// Call after `accepts` (flushing first when it fails).
+    pub fn set_paint(&mut self, rgb: [f32; 3], clip: Option<&Arc<ClipMask>>) {
+        if self.is_empty() {
+            self.rgb = rgb;
+            self.clip = clip.cloned();
+        }
+    }
+
+    #[inline]
+    fn set_row_bits(&mut self, j: i64, i0: i64, i1: i64) {
+        // Samples (i, j) for i in i0..=i1 of sample row j, clamped to the page.
+        let ss = Self::SS as i64;
+        let max_i = (self.w as i64) * ss - 1;
+        let (i0, i1) = (i0.max(0), i1.min(max_i));
+        if i0 > i1 || j < 0 || j >= (self.h as i64) * ss {
+            return;
+        }
+        let y = (j / ss) as usize;
+        let shift = ((j % ss) * 8) as u32;
+        let row = y * self.w;
+        let (px0, px1) = ((i0 / ss) as usize, (i1 / ss) as usize);
+        for px in px0..=px1 {
+            let lo = if px == px0 { i0 - px as i64 * ss } else { 0 };
+            let hi = if px == px1 { i1 - px as i64 * ss } else { ss - 1 };
+            let bits = ((1u64 << (hi - lo + 1)) - 1) << lo;
+            self.mask[row + px] |= bits << shift;
+        }
+        let sp = &mut self.spans[y];
+        sp.0 = sp.0.min(px0 as u32);
+        sp.1 = sp.1.max(px1 as u32 + 1);
+        self.y_lo = self.y_lo.min(y);
+        self.y_hi = self.y_hi.max(y + 1);
+    }
+
+    /// Adds the disk of radius `r` centred at device point (`cx`, `cy`).
+    pub fn add_disk(&mut self, cx: f64, cy: f64, r: f64) {
+        if !(cx.is_finite() && cy.is_finite()) {
+            return;
+        }
+        let ss = Self::SS;
+        let j0 = ((cy - r) * ss - 0.5).ceil() as i64;
+        let j1 = ((cy + r) * ss - 0.5).floor() as i64;
+        let r2 = r * r;
+        for j in j0..=j1 {
+            let dy = (j as f64 + 0.5) / ss - cy;
+            let hw2 = r2 - dy * dy;
+            if hw2 < 0.0 {
+                continue;
+            }
+            let hw = hw2.sqrt();
+            let i0 = ((cx - hw) * ss - 0.5).ceil() as i64;
+            let i1 = ((cx + hw) * ss - 0.5).floor() as i64;
+            self.set_row_bits(j, i0, i1);
+        }
+    }
+
+    /// Adds the axis-aligned device rectangle [`x0`, `x1`] × [`y0`, `y1`].
+    pub fn add_rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return;
+        }
+        let ss = Self::SS;
+        let j0 = (y0 * ss - 0.5).ceil() as i64;
+        let j1 = (y1 * ss - 0.5).floor() as i64;
+        let i0 = (x0 * ss - 0.5).ceil() as i64;
+        let i1 = (x1 * ss - 0.5).floor() as i64;
+        for j in j0..=j1 {
+            self.set_row_bits(j, i0, i1);
+        }
+    }
+
+    /// Composites the union over `pm` (Normal blend, opaque paint) and empties the layer.
+    pub fn flush_into(&mut self, pm: &mut Pixmap) {
+        if self.is_empty() {
+            self.clip = None;
+            return;
+        }
+        let clip = self.clip.take();
+        let clip_ref = clip.as_deref().map_or(ClipRef::None, |c| c.clip_ref_all());
+        let w = self.w;
+        let same_size = pm.width as usize == w && pm.height as usize == self.h;
+        let rgb = self.rgb;
+        let su = rgb.map(|c| (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+        for y in self.y_lo..self.y_hi {
+            let (x0, x1) = std::mem::replace(&mut self.spans[y], (u32::MAX, 0));
+            if x0 >= x1 {
+                continue;
+            }
+            let row = y * w;
+            for x in x0 as usize..x1 as usize {
+                let m = std::mem::take(&mut self.mask[row + x]);
+                if m == 0 || !same_size {
+                    continue;
+                }
+                let ca = clip_ref.at(row, x, y);
+                if ca == 0 {
+                    continue;
+                }
+                let off = (row + x) * 4;
+                let d = &mut pm.data[off..off + 4];
+                if m == u64::MAX && ca == 255 {
+                    d[0] = su[0];
+                    d[1] = su[1];
+                    d[2] = su[2];
+                    d[3] = 255;
+                    continue;
+                }
+                let a = m.count_ones() as f32 * (1.0 / 64.0) * (ca as f32 / 255.0);
+                if d[3] == 255 {
+                    d[0] = over_f32(rgb[0], d[0], a);
+                    d[1] = over_f32(rgb[1], d[1], a);
+                    d[2] = over_f32(rgb[2], d[2], a);
+                } else {
+                    let bd = [
+                        d[0] as f32 / 255.0,
+                        d[1] as f32 / 255.0,
+                        d[2] as f32 / 255.0,
+                        d[3] as f32 / 255.0,
+                    ];
+                    let out = blend_pixel(bd, rgb, a, BlendMode::Normal);
+                    for k in 0..4 {
+                        d[k] = (out[k] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        self.y_lo = self.h;
+        self.y_hi = 0;
+    }
+}
+
 /// Conflation-free accumulation of non-overlapping translucent shapes.
 ///
 /// Shapes that tile an area (abutting strips, a mesh of cells) are summed by coverage in a
@@ -8092,6 +8557,10 @@ pub struct CoverageLayer {
     rows: Vec<(usize, usize, usize, usize)>,
     scratch: Vec<f32>,
     xings: Vec<(f64, i32)>,
+    /// Unrounded colour of opaque pixels as last flushed, reused as the backdrop of the next
+    /// flush while the page still holds its rounding, so layers stacked over each other round
+    /// once instead of once per layer. Allocated on the first flush.
+    shadow: Vec<[f32; 3]>,
 }
 
 impl CoverageLayer {
@@ -8114,6 +8583,7 @@ impl CoverageLayer {
             rows: Vec::new(),
             scratch: Vec::new(),
             xings: Vec::with_capacity(16),
+            shadow: Vec::new(),
         })
     }
 
@@ -8223,6 +8693,9 @@ impl CoverageLayer {
         }
         let (y0, y1) = (self.dirty[1], self.dirty[3]);
         let same_size = pm.width as usize == self.w && pm.height as usize == self.h;
+        if same_size && self.shadow.is_empty() {
+            self.shadow = vec![[-1.0; 3]; self.w * self.h];
+        }
         for y in y0..y1 {
             let (sx0, sx1) = std::mem::replace(&mut self.spans[y], (u32::MAX, 0));
             if sx0 >= sx1 {
@@ -8243,11 +8716,20 @@ impl CoverageLayer {
                     if out_a <= 0.0 {
                         continue;
                     }
+                    let sh = &mut self.shadow[p];
+                    let mut bd = [d[0] as f32, d[1] as f32, d[2] as f32];
+                    if d[3] == 255 && (0..3).all(|k| sh[k] >= 0.0 && (sh[k] + 0.5) as u8 == d[k]) {
+                        bd = *sh;
+                    }
                     for k in 0..3 {
-                        let v = (s[k] + d[k] as f32 * (1.0 / 255.0) * dw) / out_a;
-                        d[k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        let v = ((s[k] + bd[k] * (1.0 / 255.0) * dw) / out_a * 255.0).clamp(0.0, 255.0);
+                        d[k] = (v + 0.5) as u8;
+                        sh[k] = v;
                     }
                     d[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    if d[3] != 255 {
+                        *sh = [-1.0; 3];
+                    }
                 }
             }
             self.cov[r.clone()].fill(0.0);

@@ -17,7 +17,7 @@ use crate::object::{
     PdfStream, IDENTITY_MAT,
 };
 use crate::path::{stroke_to_path, FillRule, LineCap, LineJoin, Path, StrokeStyle};
-use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, CoverageLayer, Pixmap, PreparedFill, TextKnockout};
+use crate::raster::{CachedGlyphMask, ClipBatchOp, ClipMask, ClipRef, CoverageLayer, DotLayer, Pixmap, PreparedFill, TextKnockout};
 use crate::shading::{parse_patch_mesh, parse_type4_mesh, parse_type4_mesh_parametric, Shading};
 use crate::text::{PageText, TextCollector};
 
@@ -40,6 +40,9 @@ const FORM_GROUP_MAX_DIM: f64 = 2048.0;
 const FORM_GROUP_BLEND_OVERSAMPLE: f64 = 8.0;
 const FORM_GROUP_BLEND_MIN_TEX: f64 = 4096.0;
 const FORM_GROUP_BLEND_MAX_DIM: f64 = 4096.0;
+/// Texels per device pixel from which nested groups drawn with a non-Normal blend mode are
+/// point-sampled into their parent group texture instead of filtered.
+const FORM_GROUP_POINT_SAMPLE_OVER: f64 = 24.0;
 const MAX_FORM_PIX_ENTRIES: usize = 512;
 const MAX_FORM_PIX_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_PATTERN_DEPTH: usize = 64;
@@ -104,7 +107,29 @@ struct CachedImage {
 
 type ImageCacheKey = (ObjRef, u64, Option<(u32, u32)>);
 
-type PendingJpeg = std::sync::mpsc::Receiver<Option<crate::filter::DecodedJpeg>>;
+/// A pre-decoded JPEG, and whether its `data` already holds the image's RGBA pixels.
+type PrefetchedJpeg = (crate::filter::DecodedJpeg, bool);
+type PendingJpeg = std::sync::mpsc::Receiver<Option<PrefetchedJpeg>>;
+type PendingStream = std::sync::mpsc::Receiver<Option<Vec<u8>>>;
+
+enum PrefetchJob {
+    Jpeg {
+        raw: Vec<u8>,
+        prefix_dict: Option<Dict>,
+        color_transform: Option<i64>,
+        size: (u32, u32),
+        target: Option<(u32, u32)>,
+        /// Convert CMYK output to RGBA too: nothing but the samples (no /Decode, color key
+        /// /Mask or soft-mask /Matte) determines its colors.
+        cmyk_rgba: bool,
+        tx: std::sync::mpsc::SyncSender<Option<PrefetchedJpeg>>,
+    },
+    Stream {
+        raw: Vec<u8>,
+        dict: Dict,
+        tx: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+    },
+}
 
 type GlyphMaskKey = (u64, u32, u8, [u32; 4], u8, u8);
 type GlyphStrokePathKey = (u64, u32, u8, [u32; 4], u64);
@@ -145,6 +170,9 @@ pub(crate) struct RenderCache {
     /// thread, keyed by image and reduced decode size, with the decoded bytes each will hold.
     jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), (PendingJpeg, usize)>,
     jpeg_prefetch_bytes: usize,
+    /// Filtered (non-DCT) image and soft-mask streams being decoded ahead of their `Do` by
+    /// [`Interpreter::prefetch_jpegs`], with the decoded bytes each is expected to hold.
+    stream_prefetch: HashMap<ObjRef, (PendingStream, usize)>,
     /// Fonts of the page being loaded on a helper thread by [`render_page_internal`]; whichever of
     /// it and `resolve_font_object` gets to a font first loads it.
     font_prefetch: HashMap<ObjRef, Arc<FontSlot>>,
@@ -723,6 +751,7 @@ pub(crate) fn render_page_internal(
     let form_cache = &mut session.form_cache;
     // Pre-decoded JPEGs a previous page never drew would only hold memory.
     form_cache.jpeg_prefetch.clear();
+    form_cache.stream_prefetch.clear();
     form_cache.jpeg_prefetch_bytes = 0;
     let smask_img_cache = &mut session.smask_img_cache;
     let fonts_ahead = if contents_sources.is_empty() {
@@ -810,6 +839,7 @@ pub(crate) fn render_page_internal(
                 pending_text_clip: None,
                 pending_text_ko: false,
                 cov_layer: None,
+                dot_layer: None,
             };
             let _ = interp.execute_page_contents(&contents_sources, &page.resources);
             interp.flush_cov_layer();
@@ -912,6 +942,7 @@ pub(crate) fn extract_page_text_internal(
             active_type3: Vec::new(),
             text_collector: Some(&mut collector),
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -1179,6 +1210,7 @@ fn render_annotations(
                         active_type3: Vec::new(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -1255,6 +1287,7 @@ fn render_annotations(
             active_type3: Vec::new(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -1341,6 +1374,8 @@ struct Interpreter<'a> {
     active_type3: Vec<String>,
     text_collector: Option<&'a mut TextCollector>,
     cov_layer: Option<Box<CoverageLayer>>,
+    /// Union of consecutive tiny opaque marks of one colour, composited once (see `DotLayer`).
+    dot_layer: Option<Box<DotLayer>>,
     /// Cached-glyph text paints not yet composited, kept across text operators so the masks
     /// and coverage of consecutive runs are prepared in parallel; all share `pending_text_clip`.
     pending_text: Vec<TextOp>,
@@ -3037,10 +3072,10 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    /// Decode in parallel the JPEG image XObjects that `data` paints with `Do`, at the reduced
-    /// size `draw_image_xobject` will ask for, so pages with several photos do not decode them
-    /// one after another. Only a cache warm-up: anything it misses or mispredicts is decoded
-    /// normally when drawn.
+    /// Decode in parallel the image XObjects that `data` paints with `Do`: JPEGs at the reduced
+    /// size `draw_image_xobject` will ask for, and the filtered bytes of other images and of their
+    /// soft masks, so pages with several images do not decode them one after another. Only a
+    /// cache warm-up: anything it misses or mispredicts is decoded normally when drawn.
     fn prefetch_jpegs(&mut self, data: &[u8], resources: &Dict) {
         use rayon::prelude::*;
         if self.text_collector.is_some() {
@@ -3053,9 +3088,7 @@ impl<'a> Interpreter<'a> {
         if draws.is_empty() {
             return;
         }
-        #[allow(clippy::type_complexity)]
-        let mut jobs: Vec<(Vec<u8>, Option<Dict>, Option<i64>, (u32, u32), Option<(u32, u32)>, std::sync::mpsc::SyncSender<_>)> =
-            Vec::new();
+        let mut jobs: Vec<PrefetchJob> = Vec::new();
         // Decoded bytes the pre-decode may hold at once, counting entries still waiting for
         // their `Do`; sized from each JPEG's own frame header, not the PDF's /Width /Height.
         let mut budget = PREFETCH_JPEG_BYTES.saturating_sub(self.form_cache.jpeg_prefetch_bytes);
@@ -3070,36 +3103,71 @@ impl<'a> Interpreter<'a> {
             {
                 continue;
             }
-            let dim = |key: &str| {
-                dict.get(key)
+            let dim = |d: &Dict, key: &str| {
+                d.get(key)
                     .and_then(|o| self.doc.resolve(o).ok())
                     .and_then(|o| o.as_int())
                     .unwrap_or(0)
                     .max(0) as u32
             };
-            let (w, h) = (dim("Width"), dim("Height"));
+            let (w, h) = (dim(dict, "Width"), dim(dict, "Height"));
             let px = u64::from(w) * u64::from(h);
             if px == 0 || px > self.limits.max_image_pixels.min(16_000_000) {
                 continue;
             }
+            // The soft mask's filtered bytes, unless its decoded mask is cached already.
+            if let Some(sm_obj) = dict.get("SMask") {
+                if let Some(sr) = sm_obj.as_ref() {
+                    if !self.smask_img_cache.contains_key(&sr) && !self.form_cache.stream_prefetch.contains_key(&sr) {
+                        if let Ok(PdfObject::Stream(sm)) = self.doc.resolve(sm_obj) {
+                            let sm_px = u64::from(dim(&sm.dict, "Width")) * u64::from(dim(&sm.dict, "Height"));
+                            let bpc = u64::from(dim(&sm.dict, "BitsPerComponent").clamp(1, 16));
+                            let bytes = sm_px * bpc / 8 + 1;
+                            if sm_px > 0 && sm_px <= 16_000_000 && bytes <= budget as u64 {
+                                if let Some(job) = self.stream_prefetch_job(&sm, sr, bytes as usize) {
+                                    budget -= bytes as usize;
+                                    jobs.push(job);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let resolved = self.doc.resolve_stream_filter_dict(dict);
             let (filters, parms) = extract_filters(&resolved);
+            let reducible = !dict.contains_key("Mask");
+            let img_scope = self.image_cache_scope(dict.get("ColorSpace"), resources);
             // DCT streams, possibly behind other filters (e.g. Flate): a bare one's frame header
             // is checked here, a wrapped one's by the worker once unwrapped.
             let bare = matches!(filters.as_slice(), ["DCTDecode" | "DCT"]);
-            if !matches!(filters.last(), Some(&("DCTDecode" | "DCT")))
-                || filters[..filters.len() - 1].iter().any(|f| matches!(*f, "DCTDecode" | "DCT" | "JPXDecode" | "JBIG2Decode"))
-            {
+            if !matches!(filters.last(), Some(&("DCTDecode" | "DCT"))) {
+                // Other filtered images (Flate, LZW, ...): their bytes, unfiltered.
+                let bpc = u64::from(dim(dict, "BitsPerComponent").clamp(1, 16));
+                let bytes = px * 4 * bpc / 8 + 1;
+                let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
+                if filters.is_empty()
+                    || filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT" | "JPXDecode" | "JBIG2Decode"))
+                    || bytes > budget as u64
+                    || self.form_cache.stream_prefetch.contains_key(&r)
+                    || self.form_cache.images.contains_key(&(r, img_scope, reduce_to))
+                {
+                    continue;
+                }
+                if let Some(job) = self.stream_prefetch_job(&stm, r, bytes as usize) {
+                    budget -= bytes as usize;
+                    jobs.push(job);
+                }
                 continue;
             }
-            let reducible = !dict.contains_key("Mask");
+            if filters[..filters.len() - 1].iter().any(|f| matches!(*f, "DCTDecode" | "DCT" | "JPXDecode" | "JBIG2Decode")) {
+                continue;
+            }
             let target = reducible
                 .then(|| image_target_size(w, h, ctm, 1.25))
                 .flatten()
                 .filter(|&(tw, th)| tw <= w / 2 && th <= h / 2);
             let reduce_to = reducible.then(|| reduced_image_size(w, h, ctm, 2.0)).flatten();
             let key = (r, target);
-            let img_scope = self.image_cache_scope(dict.get("ColorSpace"), resources);
             if self.form_cache.jpeg_prefetch.contains_key(&key)
                 || self.form_cache.images.contains_key(&(r, img_scope, target.or(reduce_to)))
             {
@@ -3125,7 +3193,13 @@ impl<'a> Interpreter<'a> {
             self.form_cache.jpeg_prefetch_bytes += bytes as usize;
             self.form_cache.jpeg_prefetch.insert(key, (rx, bytes as usize));
             let prefix_dict = (!bare).then(|| resolved.clone());
-            jobs.push((raw, prefix_dict, color_transform, (w, h), target, tx));
+            let cmyk_rgba = !dict.contains_key("Decode")
+                && !dict.contains_key("Mask")
+                && dict.get("SMask").is_none_or(|sm| match self.doc.resolve(sm) {
+                    Ok(PdfObject::Stream(sm)) => !sm.dict.contains_key("Matte"),
+                    _ => true,
+                });
+            jobs.push(PrefetchJob::Jpeg { raw, prefix_dict, color_transform, size: (w, h), target, cmyk_rgba, tx });
         }
         if jobs.is_empty() {
             return;
@@ -3134,27 +3208,67 @@ impl<'a> Interpreter<'a> {
         // images) proceeds meanwhile; the `Do` waits for its own result.
         let limits = self.limits.clone();
         let spawned = std::thread::Builder::new().name("azahar-jpeg".into()).spawn(move || {
-            jobs.into_par_iter().for_each(|(raw, prefix_dict, color_transform, (w, h), target, tx)| {
-                let data = match &prefix_dict {
-                    Some(d) => {
-                        let data = decode_prefix_filters(&raw, d, &["DCTDecode", "DCT"], &limits);
-                        let frame = crate::filter::jpeg_frame_size(&data);
-                        if frame.map(|(fw, fh, _)| (fw, fh)) != Some((w, h)) {
-                            let _ = tx.send(None);
-                            return;
+            jobs.into_par_iter().for_each(|job| match job {
+                PrefetchJob::Jpeg { raw, prefix_dict, color_transform, size: (w, h), target, cmyk_rgba, tx } => {
+                    let data = match &prefix_dict {
+                        Some(d) => {
+                            let data = decode_prefix_filters(&raw, d, &["DCTDecode", "DCT"], &limits);
+                            let frame = crate::filter::jpeg_frame_size(&data);
+                            if frame.map(|(fw, fh, _)| (fw, fh)) != Some((w, h)) {
+                                let _ = tx.send(None);
+                                return;
+                            }
+                            data
                         }
-                        data
-                    }
-                    None => raw,
-                };
-                let min_size = target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
-                let _ = tx.send(crate::filter::decode_jpeg_scaled(&data, color_transform, min_size, &limits).ok());
+                        None => raw,
+                    };
+                    let min_size = target.map(|(tw, th)| (tw as f64 / w as f64, th as f64 / h as f64));
+                    let jpeg = crate::filter::decode_jpeg_scaled(&data, color_transform, min_size, &limits).ok();
+                    let _ = tx.send(jpeg.map(|mut j| {
+                        let rgba = cmyk_rgba && j.channels == 4;
+                        if rgba {
+                            j.data = jpeg_to_rgba(&j, None, None, None, None);
+                        }
+                        (j, rgba)
+                    }));
+                }
+                PrefetchJob::Stream { raw, dict, tx } => {
+                    let _ = tx.send(crate::filter::decode_stream_bytes(&raw, &dict, &limits).ok());
+                }
             });
         });
         if spawned.is_err() {
             self.form_cache.jpeg_prefetch.clear();
+            self.form_cache.stream_prefetch.clear();
             self.form_cache.jpeg_prefetch_bytes = 0;
         }
+    }
+
+    /// Queue the unfiltering of stream `r` (see [`Self::prefetch_jpegs`]), expected to yield
+    /// `bytes` bytes.
+    fn stream_prefetch_job(&mut self, stm: &PdfStream, r: ObjRef, bytes: usize) -> Option<PrefetchJob> {
+        let dict = self.doc.resolve_stream_filter_dict(&stm.dict);
+        let (filters, _) = extract_filters(&dict);
+        if filters.is_empty() || filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT" | "JPXDecode" | "JBIG2Decode")) {
+            return None;
+        }
+        let raw = self.doc.raw_stream_bytes(stm, Some(r));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.form_cache.jpeg_prefetch_bytes += bytes;
+        self.form_cache.stream_prefetch.insert(r, (rx, bytes));
+        Some(PrefetchJob::Stream { raw, dict, tx })
+    }
+
+    /// The decoded bytes of image or soft-mask stream `stm`, from [`Self::prefetch_jpegs`] when
+    /// it decoded them ahead.
+    fn decode_image_stream(&mut self, stm: &PdfStream, obj_ref: Option<ObjRef>) -> Result<Vec<u8>> {
+        if let Some((rx, bytes)) = obj_ref.and_then(|r| self.form_cache.stream_prefetch.remove(&r)) {
+            self.form_cache.jpeg_prefetch_bytes = self.form_cache.jpeg_prefetch_bytes.saturating_sub(bytes);
+            if let Ok(Some(data)) = rx.recv() {
+                return Ok(data);
+            }
+        }
+        self.doc.decode_stream(stm, obj_ref)
     }
 
     fn execute_stream(&mut self, data: &[u8], resources: &Dict) -> Result<()> {
@@ -3797,6 +3911,8 @@ impl<'a> Interpreter<'a> {
         }
         if self.cov_layer.is_some() && !op_keeps_cov_layer(op) {
             self.flush_cov_layer();
+        } else if self.dot_layer.is_some() && (op == "n" || !op_keeps_cov_layer(op)) {
+            self.flush_dot_layer();
         }
         // Operators that neither paint nor read the page may run before queued glyphs land.
         if !self.pending_text.is_empty()
@@ -4355,7 +4471,7 @@ impl<'a> Interpreter<'a> {
         let sx = self.gstate.ctm[0].hypot(self.gstate.ctm[1]);
         let sy = self.gstate.ctm[2].hypot(self.gstate.ctm[3]);
         let scale = (sx * sy).sqrt().max(1e-6);
-        (0.1 / scale).clamp(1e-4, 2.0)
+        (0.05 / scale).clamp(1e-4, 2.0)
     }
 
     fn paint_path(
@@ -4382,7 +4498,7 @@ impl<'a> Interpreter<'a> {
             && (do_fill || do_stroke)
             && (do_fill || self.gstate.stroke_pattern.is_some() || self.gstate.stroke.dash_array.is_empty())
         {
-            self.flush_cov_layer();
+            self.flush_cov_only();
         }
         let mut path_dev_area: u64 = 0;
         if !hidden && (self.depth > 0 || (do_stroke && !do_fill)) && (do_fill || do_stroke) {
@@ -4512,6 +4628,29 @@ impl<'a> Interpreter<'a> {
                         }
                     };
                     let r_dev = dev_w * 0.5;
+                    // Marks at least one sample apart wide join the sample-exact dot layer.
+                    let r_true = self.gstate.stroke.width * scale * 0.5;
+                    if (0.0625..=2.0).contains(&r_true) {
+                        self.flush_pending_clip_fill();
+                        let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
+                        let path = std::mem::take(&mut self.current_path);
+                        let queued = self.try_dot_layer(rgb, self.gstate.stroke_alpha, |layer| {
+                            for (pts, _) in path.iter_subpaths() {
+                                let (ux, uy) = if pts.len() == 2 {
+                                    ((pts[0].0 + pts[1].0) * 0.5, (pts[0].1 + pts[1].1) * 0.5)
+                                } else {
+                                    pts[0]
+                                };
+                                let (cx, cy) = mat_transform_point(ctm, ux, uy);
+                                layer.add_disk(cx, cy, r_true);
+                            }
+                        });
+                        self.current_path = path;
+                        if queued {
+                            self.current_path.clear();
+                            return Ok(());
+                        }
+                    }
                     if r_dev <= 8.0 {
                         self.flush_pending_clip_fill();
                         let rgb = self.gstate.stroke_cs.to_rgb(&self.gstate.stroke_color);
@@ -4591,6 +4730,16 @@ impl<'a> Interpreter<'a> {
                         if (dx1 - dx0) <= 32.0 && (dy1 - dy0) <= 32.0 {
                             self.flush_pending_clip_fill();
                             let rgb = self.gstate.fill_cs.to_rgb(&self.gstate.fill_color);
+                            let side = (dx1 - dx0).min(dy1 - dy0);
+                            if (0.125..=2.0).contains(&side)
+                                && (dx1 - dx0).max(dy1 - dy0) <= 2.0
+                                && self.try_dot_layer(rgb, self.gstate.fill_alpha, |layer| {
+                                    layer.add_rect(dx0, dy0, dx1, dy1)
+                                })
+                            {
+                                self.current_path.clear();
+                                return Ok(());
+                            }
                             if (dx1 - dx0) < 0.35 && (dy1 - dy0) < 0.35 {
                                 let cx = (dx0 + dx1) * 0.5;
                                 let cy = (dy0 + dy1) * 0.5;
@@ -4619,6 +4768,8 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        self.flush_dot_layer();
+
         // Fast exact analytical box-coverage path for single-segment axis-aligned strokes
         // (e.g. table rules, underlines, and `guiones` subpixel-dashed horizontal/vertical lines).
         if !hidden
@@ -4646,11 +4797,14 @@ impl<'a> Interpreter<'a> {
                     let sx = ctm[0].hypot(ctm[1]);
                     let sy = ctm[2].hypot(ctm[3]);
                     let scale = (sx * sy).sqrt().max(1e-12);
+                    let (q0x, q0y) = mat_transform_point(ctm, p0.0, p0.1);
+                    let (q1x, q1y) = mat_transform_point(ctm, p1.0, p1.1);
+                    let dev_axis = (q0x - q1x).abs() < 1e-9 || (q0y - q1y).abs() < 1e-9;
                     let (user_w, subpx_alpha) = if self.gstate.stroke.width <= 0.0 {
                         (1.0 / scale, 1.0f32)
                     } else {
                         let dw = self.gstate.stroke.width * scale;
-                        if dw < 0.5 {
+                        if dw < 0.5 && !dev_axis {
                             (0.5 / scale, (dw / 0.5).clamp(0.1, 1.0) as f32)
                         } else {
                             (self.gstate.stroke.width.min(16_000.0 / scale), 1.0f32)
@@ -5703,6 +5857,7 @@ impl<'a> Interpreter<'a> {
             active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -5990,7 +6145,7 @@ impl<'a> Interpreter<'a> {
                         if dev_step < 16.0 {
                             self.form_cache.fine_patterns += 1;
                         }
-                        if self.in_pattern_mean || (dev_step < 0.65 && nx.saturating_mul(ny) >= 4) {
+                        if (self.in_pattern_mean && max_step < 16.0) || (dev_step < 0.65 && nx.saturating_mul(ny) >= 4) {
                             let cached_mean = pat_ref.and_then(|r| {
                                 self.form_cache.pattern_mean.get(&(r, color_key)).copied()
                             });
@@ -6068,7 +6223,7 @@ impl<'a> Interpreter<'a> {
                                                 image_pixels_decoded: self.image_pixels_decoded,
                                                 depth: self.depth + 1,
                                                 pattern_depth: self.pattern_depth,
-                                                in_pattern_mean: false,
+                                                in_pattern_mean: true,
                                                 in_compat: false,
                                                 text_clip_path: Path::new(),
                                                 text_fill_path: None,
@@ -6089,6 +6244,7 @@ impl<'a> Interpreter<'a> {
                                                 active_type3: self.active_type3.clone(),
                                                 text_collector: None,
                                                 cov_layer: None,
+                                                dot_layer: None,
                                                 pending_text: Vec::new(),
                                                 pending_text_clip: None,
                                                 pending_text_ko: false,
@@ -6302,6 +6458,7 @@ form_pixels: self.form_pixels,
                                         active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -6637,6 +6794,7 @@ form_pixels: self.form_pixels,
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -6805,6 +6963,10 @@ form_pixels: self.form_pixels,
                                 let _ = bp.rect(bb_x0, bb_y0, bb_x1 - bb_x0, bb_y1 - bb_y0, self.limits);
 
                                 let mut overdraw_px: u64 = 0;
+                                // Cells that cannot overlap are each drawn on their own and summed: the
+                                // anti-aliased edges they share then add up to full coverage, where
+                                // painting one over the other would leave a lighter seam (conflation).
+                                let disjoint = !wrap_x && !wrap_y;
                                 'pat_fallback: for iy in iy0..=iy1 {
                                     for ix in ix0..=ix1 {
                                         let t = [
@@ -6815,8 +6977,9 @@ form_pixels: self.form_pixels,
                                             ix as f64 * x_step,
                                             iy as f64 * y_step,
                                         ];
-                                        let cell_ctm = mat_mul(t, roi_base_ctm);
-                                        let dev_bp = bp.transform(cell_ctm);
+                                        let mut cell_ctm = mat_mul(t, roi_base_ctm);
+                                        let mut dev_bp = bp.transform(cell_ctm);
+                                        let (mut lx, mut ly, mut lw, mut lh) = (0u32, 0u32, roi_w, roi_h);
                                         if let Some(bb) = dev_bp.bounds() {
                                             if bb[2] <= 0.0
                                                 || bb[0] >= roi_w as f64
@@ -6835,6 +6998,15 @@ form_pixels: self.form_pixels,
                                             if overdraw_px > 24_000_000 {
                                                 break 'pat_fallback;
                                             }
+                                            if disjoint {
+                                                lx = cx0.floor() as u32;
+                                                ly = cy0.floor() as u32;
+                                                lw = (cx1.ceil() as u32).min(roi_w).saturating_sub(lx).max(1);
+                                                lh = (cy1.ceil() as u32).min(roi_h).saturating_sub(ly).max(1);
+                                                let local = [1.0, 0.0, 0.0, 1.0, -(lx as f64), -(ly as f64)];
+                                                cell_ctm = mat_mul(cell_ctm, local);
+                                                dev_bp = bp.transform(cell_ctm);
+                                            }
                                         } else {
                                             continue;
                                         }
@@ -6842,11 +7014,11 @@ form_pixels: self.form_pixels,
                                             &dev_bp,
                                             0.0,
                                             0.0,
-                                            roi_w as f64,
-                                            roi_h as f64,
+                                            lw as f64,
+                                            lh as f64,
                                         ) {
                                             None
-                                        } else if let Some(mut cell_clip) = ClipMask::full(roi_w, roi_h) {
+                                        } else if let Some(mut cell_clip) = ClipMask::full(lw, lh) {
                                             cell_clip.intersect_path(&dev_bp, FillRule::NonZero);
                                             Some(Arc::new(cell_clip))
                                         } else {
@@ -6872,9 +7044,17 @@ form_pixels: self.form_pixels,
                                             gs.stroke_cs = pcs.clone();
                                             gs.stroke_color = pcol.clone();
                                         }
+                                        let mut cell_pix = if disjoint { Pixmap::new_transparent(lw, lh) } else { None };
+                                        if disjoint && cell_pix.is_none() {
+                                            continue;
+                                        }
+                                        let target = match cell_pix.as_mut() {
+                                            Some(p) => p,
+                                            None => &mut temp_pix,
+                                        };
                                         let mut sub = Interpreter {
                                             doc: self.doc,
-                                            pixmap: &mut temp_pix,
+                                            pixmap: target,
                                             initial_ctm: cell_ctm,
                                             gstate: gs,
                                             gstate_stack: Vec::new(),
@@ -6925,6 +7105,7 @@ form_pixels: self.form_pixels,
                                             active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -6936,6 +7117,9 @@ form_pixels: self.form_pixels,
         self.form_pixels = sub.form_pixels;
                                         self.smask_calls = sub.smask_calls;
                                         self.glyph_draws = sub.glyph_draws;
+                                        if let Some(cp) = cell_pix.as_ref() {
+                                            temp_pix.add_disjoint_at(cp, lx, ly, 1);
+                                        }
                                         if self.op_count > self.limits.max_content_ops {
                                             break;
                                         }
@@ -7349,9 +7533,58 @@ form_pixels: self.form_pixels,
 
 
     fn flush_cov_layer(&mut self) {
+        self.flush_cov_only();
+        self.flush_dot_layer();
+    }
+
+    fn flush_cov_only(&mut self) {
         if let Some(layer) = self.cov_layer.as_mut() {
             layer.flush_into(self.pixmap);
         }
+    }
+
+    fn flush_dot_layer(&mut self) {
+        if let Some(layer) = self.dot_layer.as_mut() {
+            layer.flush_into(self.pixmap);
+        }
+    }
+
+    /// Queues tiny opaque marks in the dot layer when the paint allows it (Normal blend, opaque,
+    /// no soft mask or group state); `add` draws them. Returns `false`, having flushed the layer,
+    /// when the marks must be painted individually.
+    fn try_dot_layer(&mut self, rgb: [f32; 3], alpha: f32, add: impl FnOnce(&mut DotLayer)) -> bool {
+        let ok = alpha >= 1.0
+            && self.gstate.blend_mode == BlendMode::Normal
+            && self.gstate.smask.is_none()
+            && !self.knockout
+            && self.group_backdrop.is_none()
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none();
+        if !ok {
+            self.flush_dot_layer();
+            return false;
+        }
+        let (w, h) = (self.pixmap.width, self.pixmap.height);
+        if self.dot_layer.as_ref().is_some_and(|l| !l.fits(w, h)) {
+            self.flush_dot_layer();
+            self.dot_layer = None;
+        }
+        if self.dot_layer.is_none() {
+            match DotLayer::new(w, h) {
+                Some(l) => self.dot_layer = Some(Box::new(l)),
+                None => return false,
+            }
+        }
+        let clip = self.gstate.clip.clone();
+        let Some(layer) = self.dot_layer.as_mut() else {
+            return false;
+        };
+        if !layer.accepts(rgb, clip.as_ref()) {
+            layer.flush_into(self.pixmap);
+        }
+        layer.set_paint(rgb, clip.as_ref());
+        add(layer);
+        true
     }
 
     /// Sub-pixel dashed strokes are translucent strips that typically tile an area; summing them
@@ -8615,6 +8848,7 @@ form_pixels: self.form_pixels,
                                     active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -9498,6 +9732,7 @@ form_pixels: self.form_pixels,
                                 active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -9607,12 +9842,20 @@ form_pixels: self.form_pixels,
                                     sub_by0,
                                 ];
                                 let img_ctm = mat_mul(unit_to_bbox, self.gstate.ctm);
-                                self.pixmap.draw_pixmap_affine(
+                                // Deep inside an oversampled group chain, the texels painted here
+                                // are averaged down later anyway: filtering now would feed
+                                // averages to the non-linear blend (ISO 32000 §11.3.5), so take
+                                // point samples and leave all averaging to the coarser levels.
+                                let point = self.form_cache.in_oversampled_group
+                                    && cur_over >= FORM_GROUP_POINT_SAMPLE_OVER
+                                    && saved.blend_mode != BlendMode::Normal;
+                                self.pixmap.draw_pixmap_affine_ex(
                                     &pix_arc,
                                     img_ctm,
                                     saved.fill_alpha,
                                     saved.blend_mode,
                                     comp_clip.as_deref(),
+                                    point,
                                 );
                             }
                             if obj_ref.is_some() {
@@ -9809,6 +10052,7 @@ form_pixels: self.form_pixels,
                         active_type3: self.active_type3.clone(),
             text_collector: None,
             cov_layer: None,
+            dot_layer: None,
             pending_text: Vec::new(),
             pending_text_clip: None,
             pending_text_ko: false,
@@ -10319,9 +10563,12 @@ form_pixels: self.form_pixels,
                 .and_then(|(rx, bytes)| {
                     self.form_cache.jpeg_prefetch_bytes = self.form_cache.jpeg_prefetch_bytes.saturating_sub(bytes);
                     rx.recv().ok().flatten()
+                })
+                .filter(|&(_, ready)| {
+                    !ready || (decode_arr.is_none() && color_key_mask.is_none() && smask_matte.is_none())
                 });
-            let jpeg = if let Some(jpeg) = prefetched {
-                jpeg
+            let (jpeg, rgba_ready) = if let Some(p) = prefetched {
+                p
             } else {
                 let raw = self.doc.raw_stream_bytes(stm, obj_ref);
                 let pre_jpeg = decode_prefix_filters(
@@ -10337,19 +10584,23 @@ form_pixels: self.form_pixels,
                 else {
                     return Ok(());
                 };
-                jpeg
+                (jpeg, false)
             };
             if jpeg.width > 0 && jpeg.height > 0 {
                 w = jpeg.width;
                 h = jpeg.height;
             }
-            jpeg_to_rgba(
-                &jpeg,
-                pdf_cs.as_ref(),
-                decode_arr.as_deref(),
-                color_key_mask.as_deref(),
-                smask_matte,
-            )
+            if rgba_ready {
+                jpeg.data
+            } else {
+                jpeg_to_rgba(
+                    &jpeg,
+                    pdf_cs.as_ref(),
+                    decode_arr.as_deref(),
+                    color_key_mask.as_deref(),
+                    smask_matte,
+                )
+            }
         } else if is_jpx {
             let raw = self.doc.raw_stream_bytes(stm, obj_ref);
             let pre_jpx = decode_prefix_filters(&raw, &resolved_stm_dict, &["JPXDecode"], self.limits);
@@ -10419,7 +10670,7 @@ form_pixels: self.form_pixels,
                 smask_matte,
             )
         } else {
-            let Ok(pixels) = self.doc.decode_stream(stm, obj_ref) else {
+            let Ok(pixels) = self.decode_image_stream(stm, obj_ref) else {
                 return Ok(());
             };
             let cs = stm
@@ -10664,7 +10915,7 @@ form_pixels: self.form_pixels,
     }
 
     fn decode_smask_image(
-        &self,
+        &mut self,
         sm_stm: &PdfStream,
         sm_ref: Option<ObjRef>,
     ) -> Option<DecodedSMask> {
@@ -10790,7 +11041,7 @@ form_pixels: self.form_pixels,
             });
         }
 
-        let raw = self.doc.decode_stream(sm_stm, sm_ref).ok()?;
+        let raw = self.decode_image_stream(sm_stm, sm_ref).ok()?;
         let row_bytes = ((sw as usize) * bpc + 7) / 8;
         let max_val = ((1u32 << bpc) - 1).max(1) as f64;
         // Downsample oversized soft masks directly during unpacking to stay fast and bounded.
@@ -10803,6 +11054,13 @@ form_pixels: self.form_pixels,
         } else {
             (sw, sh)
         };
+        if bpc == 8 && (out_w, out_h) == (sw, sh) {
+            let lut: [u8; 256] = std::array::from_fn(|v| apply_dec(v as f64 / 255.0));
+            let n = (sw as usize) * (sh as usize);
+            let mut buf: Vec<u8> = raw.iter().take(n).map(|&v| lut[v as usize]).collect();
+            buf.resize(n, lut[0]);
+            return Some(DecodedSMask { width: sw, height: sh, alpha: buf, matte });
+        }
         let mut buf = Vec::with_capacity((out_w as usize) * (out_h as usize));
         for oy in 0..out_h as usize {
             let sy = ((oy as u64 * sh as u64) / out_h as u64) as usize;
@@ -11667,13 +11925,51 @@ fn decode_raw_image_to_rgba(
         && smask_matte.is_none()
         && pixels.len() >= n * 3
     {
-        let mut out = vec![255u8; n * 4];
-        for (dst, src) in out.chunks_exact_mut(4).zip(pixels.chunks_exact(3)) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
+        return par_fill_rgba(n, w as usize, |px0, dst| {
+            for (d, s) in dst.chunks_exact_mut(4).zip(pixels[px0 * 3..].chunks_exact(3)) {
+                d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+            }
+        });
+    }
+    // 8-bit DeviceGray or DeviceRGB premultiplied by a soft mask's /Matte: the generic path's
+    // arithmetic without its per-sample dispatch.
+    if let Some((matte, sm_w, sm_h, sm_alpha)) = smask_matte {
+        let nc = match cs {
+            ColorSpace::DeviceGray => 1,
+            ColorSpace::DeviceRGB => 3,
+            _ => 0,
+        };
+        if nc > 0 && !is_mask && bpc == 8 && decode.is_none() && color_key_mask.is_none() && sm_w > 0 && sm_h > 0 {
+            let w_u = w as usize;
+            let h_u = h as usize;
+            let nm = nc.min(matte.len());
+            return par_fill_rgba(n, w_u, |px0, dst| {
+                let mut c = [0.0f64; 3];
+                for (i, o) in dst.chunks_exact_mut(4).enumerate() {
+                    let x = (px0 + i) % w_u;
+                    let y = (px0 + i) / w_u;
+                    let base = (px0 + i) * nc;
+                    for j in 0..nc {
+                        c[j] = pixels.get(base + j).copied().unwrap_or(0) as f64 / 255.0;
+                    }
+                    let sx = (x * sm_w as usize) / w_u;
+                    let sy = (y * sm_h as usize) / h_u;
+                    let a = sm_alpha.get(sy * sm_w as usize + sx).copied().unwrap_or(255) as f64 / 255.0;
+                    if a > 1e-6 {
+                        for j in 0..nm {
+                            c[j] = (matte[j] + (c[j] - matte[j]) / a).clamp(0.0, 1.0);
+                        }
+                    }
+                    let q = |v: f64| (v.clamp(0.0, 1.0) as f32 * 255.0 + 0.5) as u8;
+                    if nc == 1 {
+                        let g = q(c[0]);
+                        o.copy_from_slice(&[g, g, g, 255]);
+                    } else {
+                        o.copy_from_slice(&[q(c[0]), q(c[1]), q(c[2]), 255]);
+                    }
+                }
+            });
         }
-        return out;
     }
     let mut out = Vec::with_capacity(n * 4);
     if is_mask {

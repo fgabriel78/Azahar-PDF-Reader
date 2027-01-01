@@ -371,6 +371,21 @@ fn mid(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 /// by `ctm` per ISO 32000 §8.5.3.2, so non-uniform scaling and skew (`deforme`) render
 /// accurately. Returns `(outline_path, effective_alpha_multiplier)` so subpixel dash
 /// patterns blend with the exact ink duty cycle instead of exploding into billions of segments.
+/// Whether every segment of `path` is horizontal or vertical on the device. Such strokes are filled
+/// at their true sub-pixel width: their edges get exact coverage, with no dropouts to widen against.
+fn device_axis_aligned(path: &Path, ctm: [f64; 6]) -> bool {
+    let axis = |a: (f64, f64), b: (f64, f64)| {
+        let (ax, ay) = mat_transform_point(ctm, a.0, a.1);
+        let (bx, by) = mat_transform_point(ctm, b.0, b.1);
+        (ax - bx).abs() < 1e-9 || (ay - by).abs() < 1e-9
+    };
+    (0..path.subpath_count()).all(|i| {
+        let pts = path.subpath_points(i);
+        pts.windows(2).all(|w| axis(w[0], w[1]))
+            && (!path.subpath_closed(i) || pts.len() < 2 || axis(pts[pts.len() - 1], pts[0]))
+    })
+}
+
 pub fn stroke_to_path(
     user_path: &Path,
     ctm: [f64; 6],
@@ -388,7 +403,7 @@ pub fn stroke_to_path(
         (1.0 / scale, 1.0f32)
     } else {
         let dev_w = style.width * scale;
-        if dev_w < 0.5 {
+        if dev_w < 0.5 && !device_axis_aligned(user_path, ctm) {
             // Detect tightly stacked/adjacent parallel thin strokes (e.g. sheet music beams
             // and staves drawn as many adjacent 0.06pt lines in a single `S` stroke): their
             // union forms a solid thick bar and must NOT be attenuated to faint gray.

@@ -1975,12 +1975,32 @@ fn tessellate_bicubic(
     }
 }
 
+/// `(num, den)` with `num / den == v` exactly (as rounded doubles) and `den` small, when `v` is
+/// such a ratio (device pixels per point are usually one: 992 px over a 1000 pt page).
+fn small_ratio(v: f64) -> Option<(f64, f64)> {
+    if !(v.is_finite() && v > 0.0) {
+        return None;
+    }
+    for den in 1..=4096u32 {
+        let den = den as f64;
+        let num = (v * den).round();
+        if num >= 1.0 && num <= 1e6 && num / den == v {
+            return Some((num, den));
+        }
+    }
+    None
+}
+
 /// Maps device points back through a matrix with as few roundings as the matrix allows.
 #[derive(Clone, Copy)]
 enum PointInverse {
     /// `u = p / a − e / a` per axis (an axis-aligned CTM: each coordinate is one correctly
     /// rounded quotient plus a constant).
     AxisDiv { a: f64, d: f64, tx: f64, ty: f64 },
+    /// As `AxisDiv` for a scale that is exactly the ratio of small integers `num / den` (e.g.
+    /// device width over page width): `u = p·den / num − e / a`, one rounding of the exact
+    /// quotient instead of dividing by an already rounded scale.
+    AxisRatio { nx: f64, ny: f64, den: f64, tx: f64, ty: f64 },
     /// `u = L⁻¹ (p − t)`: the translation is removed first, then the inverse linear part (exact
     /// reciprocals for axis-aligned or quarter-turn matrices).
     Solve { m: [f64; 6], lin: [f64; 4] },
@@ -1990,6 +2010,18 @@ enum PointInverse {
 impl PointInverse {
     fn of_ctm(ctm: [f64; 6], inv: [f64; 6]) -> Self {
         if ctm[1] == 0.0 && ctm[2] == 0.0 && ctm[0] != 0.0 && ctm[3] != 0.0 {
+            if ctm[0].abs() == ctm[3].abs() {
+                if let Some((num, den)) = small_ratio(ctm[0].abs()) {
+                    let (nx, ny) = (num * ctm[0].signum(), num * ctm[3].signum());
+                    return PointInverse::AxisRatio {
+                        nx,
+                        ny,
+                        den,
+                        tx: ctm[4] * den / nx,
+                        ty: ctm[5] * den / ny,
+                    };
+                }
+            }
             PointInverse::AxisDiv {
                 a: ctm[0],
                 d: ctm[3],
@@ -2018,6 +2050,7 @@ impl PointInverse {
     fn apply(&self, x: f64, y: f64) -> (f64, f64) {
         match *self {
             PointInverse::AxisDiv { a, d, tx, ty } => (x / a - tx, y / d - ty),
+            PointInverse::AxisRatio { nx, ny, den, tx, ty } => (x * den / nx - tx, y * den / ny - ty),
             PointInverse::Solve { m, lin } => {
                 let (dx, dy) = (x - m[4], y - m[5]);
                 (lin[0] * dx + lin[1] * dy, lin[2] * dx + lin[3] * dy)
