@@ -13,7 +13,7 @@ azahar-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 Emite una línea JSON por paso con `flush()` inmediato a `stdout`:
 
 ```json
-{"paso":"motor","nombre":"Azahar PDF Reader","version":"0.4.3"}
+{"paso":"motor","nombre":"Azahar PDF Reader","version":"0.4.4"}
 {"paso":"abrir","s":0.002140,"paginas":1}
 {"paso":"pagina","n":1,"s":0.008420,"pt":[612.000,792.000],"px":[773,1000]}
 ```
@@ -29,7 +29,7 @@ cargo build --release -p azahar-arena
 En `medir/arena.py` puedes añadir el paso de compilación instalando desde tu etiqueta/commit fijado:
 
 ```sh
-cargo install --git https://github.com/fgabriel78/Azahar-PDF-Reader --tag v0.4.3 --bin azahar-arena --locked
+cargo install --git https://github.com/fgabriel78/Azahar-PDF-Reader --tag v0.4.4 --bin azahar-arena --locked
 ```
 
 ## Probar localmente contra la suite de PDF-Arena
