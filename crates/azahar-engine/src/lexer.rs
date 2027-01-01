@@ -650,6 +650,15 @@ pub const POW10: [f64; 16] = [
     1_000_000_000_000_000.0,
 ];
 
+/// Value of a PDF numeric token, parsed as by the content stream lexer.
+pub(crate) fn parse_pdf_number(raw: &[u8]) -> Option<f64> {
+    match parse_number_fast(raw)? {
+        ContentToken::Int(v) => Some(v as f64),
+        ContentToken::Real(v) => Some(v),
+        _ => None,
+    }
+}
+
 /// Fast exact parser for PDF integers and fixed-point decimals (<= 15 significant digits
 /// divide an exact `u64` mantissa by an exact `f64` power of 10 -> 0.5 ULP IEEE-754 exact).
 #[inline]

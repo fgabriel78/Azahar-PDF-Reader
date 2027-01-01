@@ -45,6 +45,10 @@ impl CachedGlyphMask {
     /// Rasterize a path already in local pixel coordinates (e.g. a stroked glyph outline)
     /// into a compact 8-bit coverage mask.
     pub fn rasterize_ctm(outline: &Path, ctm: [f64; 6]) -> Option<Self> {
+        Self::rasterize_ctm_rule(outline, ctm, FillRule::NonZero)
+    }
+
+    pub fn rasterize_ctm_rule(outline: &Path, ctm: [f64; 6], rule: FillRule) -> Option<Self> {
         let Some((edges, ox, oy, gw, gh)) = glyph_edges(outline, ctm) else {
             return Some(Self::empty());
         };
@@ -58,7 +62,7 @@ impl CachedGlyphMask {
         let mut active = ActiveEdges::new(&edges, &order, 0);
         for y in 0..gh {
             cov.fill(0.0);
-            rasterize_row_coverage_indexed(&edges, active.advance(y), y, 0, gw, FillRule::NonZero, &mut cov, &mut xings);
+            rasterize_row_coverage_indexed(&edges, active.advance(y), y, 0, gw, rule, &mut cov, &mut xings);
             let row = &mut alpha[y * gw..(y + 1) * gw];
             for (dst, &c) in row.iter_mut().zip(cov.iter()) {
                 if c > 0.0 {
@@ -75,6 +79,9 @@ impl CachedGlyphMask {
         })
     }
 }
+
+const HUGE_FILL_EDGES: usize = 262_144;
+const SUB_Y_HUGE: usize = 16;
 
 fn fill_uses_fine(n_edges: usize, rows: usize) -> bool {
     n_edges >= 2048 && rows >= 8
@@ -2025,9 +2032,11 @@ impl Pixmap {
         backdrop: Option<&Pixmap>,
     ) {
         const STRIP_H: usize = 8;
-        const SUB_Y: usize = 4;
         const SUB_X: usize = 256;
-        let (sub_y, sub_x) = (SUB_Y, SUB_X);
+        // Hundreds of thousands of edges mean sub-pixel slivers piled on each other: a few scanlines per
+        // pixel would see each one fully or not at all, so sample them much more densely.
+        let sub_y = if edges.len() >= HUGE_FILL_EDGES { SUB_Y_HUGE } else { 4 };
+        let sub_x = SUB_X;
         let w = self.width as usize;
         let row_count = y_max - y_min;
         let sw = x_max - x_min;
@@ -3142,31 +3151,38 @@ impl Pixmap {
         }
 
         // Axis-aligned downscales: the box filter's source columns and weights depend only on
-        // the device column (and its rows only on the device row), so tabulate them once.
-        let col_tab = (downscale && inv[1] == 0.0 && inv[2] == 0.0).then(|| {
+        // the device column (and its rows only on the device row), so tabulate them once. A
+        // quarter-turned image swaps them: the device column picks the source rows.
+        let swapped = inv[0] == 0.0 && inv[3] == 0.0;
+        let col_tab = (downscale && ((inv[1] == 0.0 && inv[2] == 0.0) || swapped)).then(|| {
             let mut spans = Vec::with_capacity(x1 - x0);
             let mut taps = Vec::new();
             for x in x0..x1 {
-                let u = mat_transform_point(inv, x as f64 + 0.5, 0.0).0;
+                let (u, v) = mat_transform_point(inv, x as f64 + 0.5, 0.0);
                 let start = taps.len();
-                let one = box_taps(u, half_du, iw, false, &mut taps);
+                let one = if swapped {
+                    box_taps(v, half_dv, ih, true, &mut taps)
+                } else {
+                    box_taps(u, half_du, iw, false, &mut taps)
+                };
                 spans.push((start, taps.len(), one));
             }
             (spans, taps)
         });
 
-        slice
-            .par_chunks_mut(w * 4)
-            .enumerate()
-            .for_each(|(dy, row_data)| {
+        let paint_row = |(dy, row_data): (usize, &mut [u8])| {
                 let y = y0 + dy;
                 let row_off = y * w;
                 let py = y as f64 + 0.5;
                 let mut row_taps: Vec<(usize, f32)> = Vec::new();
                 let mut row_one = None;
                 if col_tab.is_some() {
-                    let v = mat_transform_point(inv, x0 as f64 + 0.5, py).1;
-                    row_one = box_taps(v, half_dv, ih, true, &mut row_taps);
+                    let (u, v) = mat_transform_point(inv, x0 as f64 + 0.5, py);
+                    row_one = if swapped {
+                        box_taps(u, half_du, iw, false, &mut row_taps)
+                    } else {
+                        box_taps(v, half_dv, ih, true, &mut row_taps)
+                    };
                     if row_one.is_none() {
                         return;
                     }
@@ -3184,9 +3200,10 @@ impl Pixmap {
                         let mut acc_b = 0.0f32;
                         let mut acc_a = 0.0f32;
                         let mut total_w = 0.0f32;
-                        for &(sy, wy) in &row_taps {
+                        let (ys, xs) = if swapped { (&taps[c0..c1], &row_taps[..]) } else { (&row_taps[..], &taps[c0..c1]) };
+                        for &(sy, wy) in ys {
                             let row_base = sy * iw;
-                            for &(sx, wx) in &taps[c0..c1] {
+                            for &(sx, wx) in xs {
                                 let wt = wx * wy;
                                 let ioff = (row_base + sx) * 4;
                                 if wt > 0.0 && ioff + 3 < img_rgba.len() {
@@ -3369,7 +3386,18 @@ impl Pixmap {
                     row_data[off + 2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     row_data[off + 3] = (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
-            });
+            };
+        // Small draws (icons, rules, thin strips) finish sooner than a thread-pool round trip.
+        let taps_per_px = if downscale {
+            ((2.0 * half_du * iw as f64).ceil().min(8.0) * (2.0 * half_dv * ih as f64).ceil().min(8.0)).max(1.0)
+        } else {
+            1.0
+        };
+        if ((x1 - x0) * (y1 - y0)) as f64 * taps_per_px >= 65_536.0 {
+            slice.par_chunks_mut(w * 4).enumerate().for_each(paint_row);
+        } else {
+            slice.chunks_mut(w * 4).enumerate().for_each(paint_row);
+        }
     }
 
     /// Compute the exact premultiplied-area average RGBA `[r, g, b, a]` in `[0, 1]` of this pixmap.

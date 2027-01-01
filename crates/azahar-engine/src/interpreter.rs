@@ -137,8 +137,10 @@ pub(crate) struct RenderCache {
     glyph_masks: HashMap<GlyphMaskKey, Arc<CachedGlyphMask>>,
     glyph_masks_bytes: usize,
     glyph_stroke_paths: HashMap<GlyphStrokePathKey, (Arc<Path>, f32)>,
-    images: HashMap<ImageCacheKey, Arc<CachedImage>>,
+    /// Decoded images with the tick of their last use, evicted least recently used first.
+    images: HashMap<ImageCacheKey, (Arc<CachedImage>, u64)>,
     images_bytes: usize,
+    images_tick: u64,
     /// JPEGs being decoded ahead of their `Do` by [`Interpreter::prefetch_jpegs`] on a helper
     /// thread, keyed by image and reduced decode size, with the decoded bytes each will hold.
     jpeg_prefetch: HashMap<(ObjRef, Option<(u32, u32)>), (PendingJpeg, usize)>,
@@ -150,6 +152,8 @@ pub(crate) struct RenderCache {
     /// Decoded Type 3 glyph procedures, up to `TYPE3_PROC_BYTES` in total.
     type3_procs: HashMap<ObjRef, Arc<Vec<u8>>>,
     type3_procs_bytes: usize,
+    /// Glyph procedures that only fill one path, parsed once (`None`: not of that form).
+    type3_shapes: HashMap<ObjRef, Option<Arc<Type3Shape>>>,
     /// JPEG frame sizes read by [`Interpreter::jpeg_frame_dims`].
     jpeg_dims: HashMap<ObjRef, Option<(u32, u32)>>,
     oc_cache: HashMap<(u64, String), bool>,
@@ -360,6 +364,113 @@ struct Type3Font {
     first_char: usize,
     widths: Vec<f64>,
     code_names: HashMap<u8, String>,
+}
+
+/// A Type 3 glyph procedure of the form `wx wy llx lly urx ury d1`, path construction, one fill:
+/// ISO 32000 §9.6.5 — a `d1` glyph is a shape painted in the current fill colour, so its coverage
+/// can be rasterised once per glyph matrix and reused like any other glyph mask.
+struct Type3Shape {
+    wx: f64,
+    segs: Vec<Type3Seg>,
+    rule: FillRule,
+}
+
+enum Type3Seg {
+    Move(f64, f64),
+    Line(f64, f64),
+    Curve([f64; 6]),
+    Close,
+    Rect([f64; 4]),
+}
+
+impl Type3Shape {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut nums: Vec<f64> = Vec::with_capacity(8);
+        let mut segs = Vec::new();
+        let mut wx = None;
+        let mut rule = None;
+        let mut cur = (0.0, 0.0);
+        let mut start = (0.0, 0.0);
+        let mut pos = 0;
+        while pos < data.len() {
+            pos = skip_whitespace(data, pos, data.len());
+            if pos >= data.len() {
+                break;
+            }
+            if data[pos] == b'%' {
+                while pos < data.len() && data[pos] != b'\n' && data[pos] != b'\r' {
+                    pos += 1;
+                }
+                continue;
+            }
+            let begin = pos;
+            while pos < data.len() && !is_ws_or_delim(data[pos]) {
+                pos += 1;
+            }
+            if pos == begin {
+                return None;
+            }
+            let tok = &data[begin..pos];
+            if matches!(tok[0], b'0'..=b'9' | b'+' | b'-' | b'.') {
+                let v = crate::lexer::parse_pdf_number(tok)?;
+                if !v.is_finite() || nums.len() >= 6 {
+                    return None;
+                }
+                nums.push(v);
+                continue;
+            }
+            if rule.is_some() || (wx.is_none() && tok != b"d1") {
+                return None;
+            }
+            let n = &nums[..];
+            match (tok, n.len()) {
+                (b"d1", 6) if wx.is_none() => wx = Some(n[0]),
+                (b"m", 2) => {
+                    cur = (n[0], n[1]);
+                    start = cur;
+                    segs.push(Type3Seg::Move(n[0], n[1]));
+                }
+                (b"l", 2) => {
+                    cur = (n[0], n[1]);
+                    segs.push(Type3Seg::Line(n[0], n[1]));
+                }
+                (b"c", 6) => {
+                    cur = (n[4], n[5]);
+                    segs.push(Type3Seg::Curve([n[0], n[1], n[2], n[3], n[4], n[5]]));
+                }
+                (b"v", 4) => {
+                    segs.push(Type3Seg::Curve([cur.0, cur.1, n[0], n[1], n[2], n[3]]));
+                    cur = (n[2], n[3]);
+                }
+                (b"y", 4) => {
+                    cur = (n[2], n[3]);
+                    segs.push(Type3Seg::Curve([n[0], n[1], n[2], n[3], n[2], n[3]]));
+                }
+                (b"h", 0) => {
+                    cur = start;
+                    segs.push(Type3Seg::Close);
+                }
+                (b"re", 4) => {
+                    cur = (n[0], n[1]);
+                    start = cur;
+                    segs.push(Type3Seg::Rect([n[0], n[1], n[2], n[3]]));
+                }
+                (b"f" | b"F", 0) => rule = Some(FillRule::NonZero),
+                (b"f*", 0) => rule = Some(FillRule::EvenOdd),
+                _ => return None,
+            }
+            nums.clear();
+        }
+        if !nums.is_empty() {
+            return None;
+        }
+        let rule = match rule {
+            Some(r) => r,
+            None if segs.is_empty() => FillRule::NonZero,
+            None => return None,
+        };
+        Some(Self { wx: wx?, segs, rule })
+    }
 }
 
 /// A pattern selected with `scn`/`SCN`, captured where it was selected: ISO 32000 §8.7.3.1 —
@@ -7971,6 +8082,109 @@ form_pixels: self.form_pixels,
         Some(data)
     }
 
+    fn type3_shape(&mut self, r: ObjRef, data: &[u8]) -> Option<Arc<Type3Shape>> {
+        if let Some(sh) = self.form_cache.type3_shapes.get(&r) {
+            return sh.clone();
+        }
+        let sh = Type3Shape::parse(data).map(Arc::new);
+        if self.form_cache.type3_shapes.len() < 65_536 {
+            self.form_cache.type3_shapes.insert(r, sh.clone());
+        }
+        sh
+    }
+
+    /// Paints a `d1` glyph through the glyph mask cache. Returns `false`, having painted nothing,
+    /// when the glyph is too large for a cached mask.
+    fn draw_type3_shape(
+        &mut self,
+        shape: &Type3Shape,
+        r: ObjRef,
+        glyph_ctm: [f64; 6],
+        rgb: [f32; 3],
+        clip: Option<&ClipMask>,
+    ) -> bool {
+        self.op_count = self.op_count.saturating_add(shape.segs.len() + 2);
+        if shape.segs.is_empty() {
+            return true;
+        }
+        if !glyph_ctm.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        #[inline]
+        fn bits(v: f64) -> u32 {
+            let f = v as f32;
+            if f == 0.0 { 0 } else { f.to_bits() }
+        }
+        let fx = glyph_ctm[4].floor();
+        let fy = glyph_ctm[5].floor();
+        if fx.abs() > 1e9 || fy.abs() > 1e9 {
+            return false;
+        }
+        let sub_x = ((glyph_ctm[4] - fx) * 4.0).floor().clamp(0.0, 3.0) as u8;
+        let sub_y = ((glyph_ctm[5] - fy) * 4.0).floor().clamp(0.0, 3.0) as u8;
+        // Keys of ordinary glyphs carry a font id below 2^63 and a code length of 1..=4.
+        let key: GlyphMaskKey = (
+            (1u64 << 63) | ((r.num as u64) << 16) | r.gen as u64,
+            0,
+            0x80 | (shape.rule == FillRule::EvenOdd) as u8,
+            [glyph_ctm[0], glyph_ctm[1], glyph_ctm[2], glyph_ctm[3]].map(bits),
+            sub_x,
+            sub_y,
+        );
+        let mask = match self.form_cache.glyph_masks.get(&key) {
+            Some(m) => Arc::clone(m),
+            None => {
+                let sx = glyph_ctm[0].hypot(glyph_ctm[1]);
+                let sy = glyph_ctm[2].hypot(glyph_ctm[3]);
+                let tol = (0.1 / (sx * sy).sqrt().max(1e-6)).clamp(1e-4, 2.0);
+                let mut path = Path::new();
+                for seg in &shape.segs {
+                    let res = match *seg {
+                        Type3Seg::Move(x, y) => {
+                            path.move_to(x, y);
+                            Ok(())
+                        }
+                        Type3Seg::Line(x, y) => path.line_to(x, y, self.limits),
+                        Type3Seg::Curve(c) => {
+                            path.cubic_to(c[0], c[1], c[2], c[3], c[4], c[5], tol, self.limits)
+                        }
+                        Type3Seg::Close => {
+                            path.close();
+                            Ok(())
+                        }
+                        Type3Seg::Rect(q) => path.rect(q[0], q[1], q[2], q[3], self.limits),
+                    };
+                    if res.is_err() {
+                        return false;
+                    }
+                }
+                let lin_ctm = [
+                    glyph_ctm[0],
+                    glyph_ctm[1],
+                    glyph_ctm[2],
+                    glyph_ctm[3],
+                    (sub_x as f64 + 0.5) * 0.25,
+                    (sub_y as f64 + 0.5) * 0.25,
+                ];
+                let Some(mask) = CachedGlyphMask::rasterize_ctm_rule(&path, lin_ctm, shape.rule) else {
+                    return false;
+                };
+                let entry_bytes = mask.alpha.len() + 64;
+                let cache = &mut *self.form_cache;
+                if cache.glyph_masks.len() >= 8192 || cache.glyph_masks_bytes + entry_bytes > 12 * 1024 * 1024 {
+                    cache.glyph_masks.clear();
+                    cache.glyph_masks_bytes = 0;
+                }
+                cache.glyph_masks_bytes += entry_bytes;
+                let mask = Arc::new(mask);
+                cache.glyph_masks.insert(key, Arc::clone(&mask));
+                mask
+            }
+        };
+        self.pixmap.blit_glyph_mask(&mask, fx as i32, fy as i32, rgb, self.gstate.fill_alpha, clip);
+        true
+    }
+
     fn draw_type3_text(
         &mut self,
         fdict: &Dict,
@@ -7997,6 +8211,21 @@ form_pixels: self.form_pixels,
         let tfs = self.gstate.font_size;
         let th = self.gstate.horiz_scale / 100.0;
         let tr = self.gstate.text_rise;
+        // `d1` glyphs painted with an opaque-compositing-equivalent state go through the glyph
+        // mask cache instead of a sub-interpreter per glyph.
+        let shape_fast = !self.knockout
+            && self.gstate.blend_mode == BlendMode::Normal
+            && self.group_alpha.is_none()
+            && self.group_shape.is_none()
+            && self.gstate.fill_pattern.is_none()
+            && !self.gstate.fill_cs.is_none()
+            && !self.is_hidden()
+            && self.gstate.text_render_mode != 3;
+        let (shape_rgb, shape_clip) = if shape_fast {
+            (self.gstate.fill_cs.to_rgb(&self.gstate.fill_color), self.effective_clip())
+        } else {
+            ([0.0f32; 3], None)
+        };
 
         for &b in bytes {
             let mut proc_wx: Option<f64> = None;
@@ -8016,11 +8245,26 @@ form_pixels: self.form_pixels,
                         let proc_ref = proc_obj.as_ref();
                         if let Ok(PdfObject::Stream(stm)) = self.doc.resolve(proc_obj) {
                             if let Some(data) = self.type3_proc(&stm, proc_ref) {
-                                self.active_type3.push(proc_key);
                                 let t_state = [tfs * th, 0.0, 0.0, tfs, 0.0, tr];
                                 let glyph_to_user =
                                     mat_mul(mat_mul(font_mat, t_state), self.text_matrix);
                                 let glyph_ctm = mat_mul(glyph_to_user, self.gstate.ctm);
+                                let shape = match proc_ref {
+                                    Some(r) if shape_fast => self.type3_shape(r, &data).map(|sh| (r, sh)),
+                                    _ => None,
+                                };
+                                if let Some((_, shape)) = shape.filter(|(r, sh)| {
+                                    self.draw_type3_shape(
+                                        sh,
+                                        *r,
+                                        glyph_ctm,
+                                        shape_rgb,
+                                        shape_clip.as_deref(),
+                                    )
+                                }) {
+                                    proc_wx = Some(shape.wx);
+                                } else {
+                                self.active_type3.push(proc_key);
                                 // ISO 32000 §9.6.5: Type 3 charprocs inherit graphics state stroke
                                 // parameters (line width, cap, join, miter, dash) from user space;
                                 // rescale from user space into glyph space so final width matches.
@@ -8121,6 +8365,7 @@ form_pixels: self.form_pixels,
                                 self.group_alpha = sub.group_alpha;
                                 self.group_shape = sub.group_shape;
                                 self.active_type3.pop();
+                                }
                             }
                         }
                     }
@@ -9528,7 +9773,12 @@ form_pixels: self.form_pixels,
         // Reuse decoded Image XObject across repeated `Do` invocations (`fotos`, icons, stamps).
         if !is_mask {
             if let Some(key) = cache_key {
-                if let Some(cached) = self.form_cache.images.get(&key).cloned() {
+                self.form_cache.images_tick += 1;
+                let tick = self.form_cache.images_tick;
+                if let Some(cached) = self.form_cache.images.get_mut(&key).map(|e| {
+                    e.1 = tick;
+                    e.0.clone()
+                }) {
                     // ISO 32000-1 Table 89: an image's /SMask overrides the graphics state /SMask.
                     let eff_clip = if cached.smask.is_some() || stm.dict.get("SMask").is_some() {
                         self.clip_only()
@@ -10113,27 +10363,32 @@ form_pixels: self.form_pixels,
             );
         }
 
-        // Populate Image XObject cache (up to 64 MiB total, 16 entries) for repeated `Do` calls.
+        // Populate the Image XObject cache for repeated `Do` calls on this and later pages,
+        // evicting the least recently used entries beyond its budget.
         if !is_mask && !oversized_streaming {
             if let Some(key) = cache_key {
+                const MAX_ENTRIES: usize = 256;
+                const MAX_BYTES: usize = 256 * 1024 * 1024;
                 let entry_bytes = rgba.len()
                     + hi_mask.as_ref().map(|(_, _, b)| b.len()).unwrap_or(0);
-                if entry_bytes <= 48 * 1024 * 1024
-                    && self.form_cache.images.len() < 16
-                    && self.form_cache.images_bytes.saturating_add(entry_bytes)
-                        <= 64 * 1024 * 1024
-                {
-                    self.form_cache.images_bytes += entry_bytes;
-                    self.form_cache.images.insert(
-                        key,
-                        Arc::new(CachedImage {
-                            w,
-                            h,
-                            rgba,
-                            hi_mask,
-                            smask: hi_mask_arc,
-                        }),
-                    );
+                if entry_bytes <= 48 * 1024 * 1024 {
+                    let cache = &mut self.form_cache;
+                    while !cache.images.is_empty()
+                        && (cache.images.len() >= MAX_ENTRIES
+                            || cache.images_bytes.saturating_add(entry_bytes) > MAX_BYTES)
+                    {
+                        let oldest = cache.images.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k);
+                        let Some(e) = oldest.and_then(|k| cache.images.remove(&k)) else {
+                            break;
+                        };
+                        cache.images_bytes -= e.0.rgba.len() + e.0.hi_mask.as_ref().map_or(0, |(_, _, b)| b.len());
+                    }
+                    cache.images_tick += 1;
+                    cache.images_bytes += entry_bytes;
+                    let img = Arc::new(CachedImage { w, h, rgba, hi_mask, smask: hi_mask_arc });
+                    if let Some(old) = cache.images.insert(key, (img, cache.images_tick)) {
+                        cache.images_bytes -= old.0.rgba.len() + old.0.hi_mask.as_ref().map_or(0, |(_, _, b)| b.len());
+                    }
                 }
             }
         }
@@ -11452,7 +11707,7 @@ fn scan_xobject_draws(data: &[u8], ctm: [f64; 6], max: usize) -> Vec<(String, [f
                 }
                 let tok = &data[st..i];
                 if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.') {
-                    match std::str::from_utf8(tok).ok().and_then(|t| t.parse::<f64>().ok()) {
+                    match crate::lexer::parse_pdf_number(tok) {
                         Some(v) => nums.push(v),
                         None => nums.clear(),
                     }
