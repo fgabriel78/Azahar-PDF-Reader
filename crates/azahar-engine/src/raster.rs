@@ -960,18 +960,38 @@ impl Pixmap {
         let mut cov = [0.0f32; 16];
         let mut xings = [(0.0f64, 0i32); 32];
 
+        // Each edge's sub-scanline range as integers, so the per-sub-scanline scan below is
+        // branch-free; `fy_of` is the exact sample height the range was derived from.
+        let n_sub = span_h * 4;
+        let fy_of = |k: usize| (y0 + k / 4) as f64 + ((k % 4) as f64 + 0.5) * 0.25;
+        let mut krange = [(0u32, 0u32); 32];
+        for (e, kr) in edges[..ne].iter().zip(krange.iter_mut()) {
+            let first = |lim: f64, strict: bool| {
+                let mut k = ((lim - y0 as f64) * 4.0 - 0.5).ceil().clamp(0.0, n_sub as f64) as usize;
+                let below = |fy: f64| if strict { fy < lim } else { fy <= lim };
+                while k > 0 && !below(fy_of(k - 1)) {
+                    k -= 1;
+                }
+                while k < n_sub && below(fy_of(k)) {
+                    k += 1;
+                }
+                k as u32
+            };
+            // Active where `e.y0 <= fy < e.y1`.
+            *kr = (first(e.y0, true), first(e.y1, true));
+        }
+
         for y in y0..y1 {
             let cov_slice = &mut cov[..span_w];
             cov_slice.fill(0.0);
             for sy in 0..4 {
-                let fy = y as f64 + (sy as f64 + 0.5) * 0.25;
+                let k = (y - y0) * 4 + sy;
+                let fy = fy_of(k);
+                let kk = k as u32;
                 let mut nx = 0usize;
-                for e in &edges[..ne] {
-                    if fy >= e.y0 && fy < e.y1 {
-                        let x = e.x0 + (fy - e.y0) * e.inv_slope;
-                        xings[nx] = (x, e.dir);
-                        nx += 1;
-                    }
+                for (e, &(ks, ke)) in edges[..ne].iter().zip(krange.iter()) {
+                    xings[nx] = (e.x0 + (fy - e.y0) * e.inv_slope, e.dir);
+                    nx += usize::from(kk >= ks && kk < ke);
                 }
                 if nx > 0 {
                     accumulate_xings(&mut xings[..nx], x0, x1, rule, cov_slice, 0.25);
