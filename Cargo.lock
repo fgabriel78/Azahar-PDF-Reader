@@ -508,7 +508,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "azahar-app"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "azahar-engine",
  "azahar-i18n",
@@ -524,14 +524,14 @@ dependencies = [
 
 [[package]]
 name = "azahar-arena"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "azahar-engine",
 ]
 
 [[package]]
 name = "azahar-engine"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aes 0.8.4",
  "flate2",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "azahar-i18n"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "azahar-sign"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "azahar-engine",
  "chrono",
