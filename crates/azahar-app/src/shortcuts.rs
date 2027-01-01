@@ -12,7 +12,8 @@ fn shortcut_rows(tr: &Translator) -> Vec<(String, &str)> {
     vec![
         (c("O"), tr.t(TextKey::ShortcutOpen)),
         (c("W"), tr.t(TextKey::ShortcutCloseTab)),
-        (c("S"), tr.t(TextKey::ShortcutSaveCopy)),
+        (c("S"), tr.t(TextKey::ShortcutSave)),
+        (format!("{CMD}+Shift+S"), tr.t(TextKey::ShortcutSaveCopy)),
         (c("P"), tr.t(TextKey::ShortcutPrint)),
         (c("F"), tr.t(TextKey::ShortcutFind)),
         ("F3 / Shift+F3".to_owned(), tr.t(TextKey::ShortcutFindNextPrev)),
@@ -27,6 +28,7 @@ fn shortcut_rows(tr: &Translator) -> Vec<(String, &str)> {
         (format!("{CMD}+{wheel}"), tr.t(TextKey::ShortcutZoomWheel)),
         (c("0"), tr.t(TextKey::ShortcutZoomReset)),
         ("PgDn / PgUp, → / ←".to_owned(), tr.t(TextKey::ShortcutPageNav)),
+        ("↑ / ↓".to_owned(), tr.t(TextKey::ShortcutScrollKeys)),
         ("Home / End".to_owned(), tr.t(TextKey::ShortcutFirstLast)),
         (
             if cfg!(target_os = "macos") {
@@ -38,6 +40,10 @@ fn shortcut_rows(tr: &Translator) -> Vec<(String, &str)> {
         ),
         ("F5".to_owned(), tr.t(TextKey::ShortcutReload)),
         ("F11".to_owned(), tr.t(TextKey::ShortcutSlideshow)),
+        (
+            "Del / ⌫".to_owned(),
+            tr.t(TextKey::ShortcutDeleteAnnotation),
+        ),
         ("Esc".to_owned(), tr.t(TextKey::ShortcutEscape)),
         ("F1".to_owned(), tr.t(TextKey::ShortcutHelp)),
     ]

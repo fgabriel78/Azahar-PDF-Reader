@@ -113,7 +113,7 @@ fn normalize_widget_rect(page: &PageEntry, raw: [f64; 4]) -> Option<[f32; 4]> {
 }
 
 /// Format an ISO 32000 PDF date string (`D:YYYYMMDDHHmmSS+HH'mm'`) into a readable timestamp.
-fn format_pdf_date(raw: String) -> String {
+pub(crate) fn format_pdf_date(raw: String) -> String {
     let s = raw.strip_prefix("D:").unwrap_or(&raw);
     let bytes = s.as_bytes();
     if bytes.len() < 8 || !bytes[..8].iter().all(|b| b.is_ascii_digit()) {

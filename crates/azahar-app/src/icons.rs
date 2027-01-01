@@ -1,6 +1,6 @@
 use eframe::egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui,
+    self, pos2, vec2, Align2, Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, WidgetInfo,
 };
 
 use crate::theme::{font_regular, font_semibold, AppPalette};
@@ -63,6 +63,21 @@ pub enum Icon {
     Keyboard,
     NavBack,
     NavForward,
+    Square,
+    Arrow,
+    TextBox,
+    Stamp,
+    Camera,
+    ZoomArea,
+    Paperclip,
+    Layers,
+    Mail,
+    Reveal,
+    Comments,
+    Settings,
+    Eraser,
+    Eye,
+    EyeOff,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -616,6 +631,156 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(-6.0 * d, 0.0), p(-1.5 * d, -4.5)], st);
             painter.line_segment([p(-6.0 * d, 0.0), p(-1.5 * d, 4.5)], st);
         }
+        Icon::Square => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-6.5, -5.0), p(6.5, 5.0)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::Arrow => {
+            painter.line_segment([p(-6.0, 6.0), p(6.0, -6.0)], st);
+            painter.line_segment([p(6.0, -6.0), p(0.5, -6.0)], st);
+            painter.line_segment([p(6.0, -6.0), p(6.0, -0.5)], st);
+        }
+        Icon::TextBox => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-7.0, -6.0), p(7.0, 6.0)),
+                CornerRadius::same(1),
+                thin,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-3.5, -3.0), p(3.5, -3.0)], st);
+            painter.line_segment([p(0.0, -3.0), p(0.0, 3.6)], st);
+        }
+        Icon::Stamp => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-6.5, 2.0), p(6.5, 5.5)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-7.0, 7.2), p(7.0, 7.2)], thin);
+            painter.line_segment([p(-1.6, 2.0), p(-1.6, -2.5)], st);
+            painter.line_segment([p(1.6, 2.0), p(1.6, -2.5)], st);
+            painter.circle_stroke(p(0.0, -4.5), 2.6 * u, st);
+        }
+        Icon::Camera => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-7.5, -3.8), p(7.5, 6.0)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-3.0, -3.8), p(-1.8, -6.0)], st);
+            painter.line_segment([p(-1.8, -6.0), p(1.8, -6.0)], st);
+            painter.line_segment([p(1.8, -6.0), p(3.0, -3.8)], st);
+            painter.circle_stroke(p(0.0, 1.2), 2.8 * u, st);
+        }
+        Icon::ZoomArea => {
+            let dash = |a: egui::Pos2, b: egui::Pos2| {
+                painter.add(egui::Shape::dashed_line(&[a, b], thin, 1.8 * u, 1.6 * u));
+            };
+            dash(p(-7.0, -7.0), p(3.0, -7.0));
+            dash(p(-7.0, -7.0), p(-7.0, 3.0));
+            dash(p(-7.0, 3.0), p(-3.0, 3.0));
+            dash(p(3.0, -7.0), p(3.0, -3.0));
+            painter.circle_stroke(p(1.5, 1.5), 3.6 * u, st);
+            painter.line_segment([p(4.2, 4.2), p(7.2, 7.2)], st);
+        }
+        Icon::Paperclip => {
+            painter.line_segment([p(2.8, -3.0), p(2.8, 4.0)], st);
+            painter.line_segment([p(-2.8, -5.0), p(-2.8, 5.0)], st);
+            painter.line_segment([p(0.0, -1.5), p(0.0, 3.0)], st);
+            painter.add(egui::Shape::line(
+                vec![p(-2.8, -5.0), p(-2.0, -6.8), p(0.0, -7.5), p(2.0, -6.8), p(2.8, -5.0), p(2.8, -3.0)],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(-2.8, 5.0), p(-1.8, 6.6), p(0.0, 7.2), p(1.8, 6.6), p(2.8, 5.0), p(2.8, 4.0)],
+                st,
+            ));
+        }
+        Icon::Layers => {
+            for dy in [-3.5_f32, 0.0, 3.5] {
+                painter.add(egui::Shape::closed_line(
+                    vec![p(0.0, dy - 3.2), p(7.0, dy), p(0.0, dy + 3.2), p(-7.0, dy)],
+                    if dy < -1.0 { st } else { thin },
+                ));
+            }
+        }
+        Icon::Mail => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-7.5, -5.0), p(7.5, 5.0)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-7.5, -5.0), p(0.0, 1.0)], st);
+            painter.line_segment([p(0.0, 1.0), p(7.5, -5.0)], st);
+        }
+        Icon::Reveal => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(-7.5, -5.5), p(-2.5, -5.5), p(-1.0, -3.8), p(7.5, -3.8), p(7.5, 6.0), p(-7.5, 6.0)],
+                st,
+            ));
+            painter.circle_stroke(p(-0.5, 1.2), 2.2 * u, thin);
+            painter.line_segment([p(1.1, 2.8), p(3.2, 4.9)], thin);
+        }
+        Icon::Comments => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(-7.0, -6.0), p(7.0, -6.0), p(7.0, 3.0), p(-1.0, 3.0), p(-4.5, 6.5), p(-4.5, 3.0), p(-7.0, 3.0)],
+                st,
+            ));
+            painter.line_segment([p(-4.0, -3.0), p(4.0, -3.0)], thin);
+            painter.line_segment([p(-4.0, 0.0), p(2.0, 0.0)], thin);
+        }
+        Icon::Settings => {
+            painter.circle_stroke(c, 2.6 * u, st);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment([p(cs * 4.6, sn * 4.6), p(cs * 7.2, sn * 7.2)], st);
+            }
+            painter.circle_stroke(c, 4.6 * u, thin);
+        }
+        Icon::Eraser => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(-7.0, 2.5), p(1.5, -6.0), p(7.0, -0.5), p(1.5, 5.0), p(-1.5, 5.0)],
+                st,
+            ));
+            painter.line_segment([p(-3.0, -1.5), p(3.5, 5.0)], thin);
+            painter.line_segment([p(-1.5, 6.8), p(7.0, 6.8)], thin);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            painter.add(egui::Shape::line(
+                vec![p(-7.5, 0.0), p(-4.0, -3.8), p(0.0, -5.0), p(4.0, -3.8), p(7.5, 0.0)],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(-7.5, 0.0), p(-4.0, 3.8), p(0.0, 5.0), p(4.0, 3.8), p(7.5, 0.0)],
+                st,
+            ));
+            painter.circle_stroke(c, 2.2 * u, st);
+            if icon == Icon::EyeOff {
+                painter.line_segment([p(-6.5, 6.5), p(6.5, -6.5)], st);
+            }
+        }
+    }
+}
+
+/// Expose a custom-painted button to screen readers and draw a keyboard focus ring.
+pub fn finish_a11y(ui: &Ui, resp: &Response, rect: Rect, label: &str, enabled: bool, accent: Color32) {
+    let label = label.to_string();
+    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(6),
+            Stroke::new(2.0, accent),
+            StrokeKind::Outside,
+        );
     }
 }
 
@@ -684,6 +849,7 @@ pub fn ribbon_button(
         font,
         fg,
     );
+    finish_a11y(ui, &resp, rect, label, enabled, palette.accent);
 
     resp
 }
@@ -724,6 +890,7 @@ pub fn icon_button(
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(size * 0.62, size * 0.62));
     paint_icon(ui.painter(), icon_rect, icon, fg);
+    finish_a11y(ui, &resp, rect, tooltip, enabled, palette.accent);
     if !tooltip.is_empty() {
         resp = resp.on_hover_text(tooltip);
     }
@@ -767,6 +934,7 @@ pub fn rail_button(
         ui.painter()
             .circle_filled(pos2(rect.right() - 8.0, rect.top() + 8.0), 4.0, dot);
     }
+    finish_a11y(ui, &resp, rect, tooltip, true, palette.accent);
     resp.on_hover_text(tooltip)
 }
 

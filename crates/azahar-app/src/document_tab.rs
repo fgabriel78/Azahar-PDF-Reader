@@ -5,10 +5,15 @@ use std::sync::Arc;
 use eframe::egui::TextureHandle;
 use azahar_engine::{
     extract_form_fields, extract_page_labels, extract_page_links, extract_page_text_notes,
-    Document, DocumentInfo, FormField, FormFieldValue, PageLink, PageText, PageTextNote,
-    SearchOptions,
+    Document, DocumentInfo, FormField, FormFieldValue, Limits, ObjRef, PageLink, PageText,
+    PageTextNote, SearchOptions,
 };
-use azahar_sign::{SignatureStatus, VerifyReport};
+use azahar_i18n::TextKey;
+use azahar_sign::{
+    apply_layer_visibility, form_field_meta, list_annotations, list_attachments, list_layers,
+    remove_annotations, ExistingAnnotation, FormFieldMeta, PdfAttachment, PdfLayer,
+    SignatureStatus, VerifyReport,
+};
 
 use crate::file_watch::FileStamp;
 use crate::outline::OutlineItem;
@@ -79,7 +84,94 @@ pub enum AnnotationTool {
     None,
     Ink,
     TextNote,
+    Rect,
+    Arrow,
+    FreeText,
+    Stamp(StampKind),
+    /// Drag a rectangle to copy that area as an image.
+    Snapshot,
+    /// Drag a rectangle to zoom into it.
+    ZoomArea,
 }
+
+impl AnnotationTool {
+    /// Tools that are driven by dragging a rectangle (or line) on the page.
+    pub fn is_drag_shape(self) -> bool {
+        matches!(
+            self,
+            AnnotationTool::Rect
+                | AnnotationTool::Arrow
+                | AnnotationTool::FreeText
+                | AnnotationTool::Stamp(_)
+                | AnnotationTool::Snapshot
+                | AnnotationTool::ZoomArea
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StampKind {
+    Approved,
+    Reviewed,
+    Received,
+    Confidential,
+    Draft,
+    Rejected,
+}
+
+impl StampKind {
+    pub const ALL: [StampKind; 6] = [
+        StampKind::Approved,
+        StampKind::Reviewed,
+        StampKind::Received,
+        StampKind::Confidential,
+        StampKind::Draft,
+        StampKind::Rejected,
+    ];
+
+    pub fn pdf_name(self) -> &'static str {
+        match self {
+            StampKind::Approved => "Approved",
+            StampKind::Reviewed => "Reviewed",
+            StampKind::Received => "Received",
+            StampKind::Confidential => "Confidential",
+            StampKind::Draft => "Draft",
+            StampKind::Rejected => "NotApproved",
+        }
+    }
+
+    pub fn text_key(self) -> TextKey {
+        match self {
+            StampKind::Approved => TextKey::StampApproved,
+            StampKind::Reviewed => TextKey::StampReviewed,
+            StampKind::Received => TextKey::StampReceived,
+            StampKind::Confidential => TextKey::StampConfidential,
+            StampKind::Draft => TextKey::StampDraft,
+            StampKind::Rejected => TextKey::StampRejected,
+        }
+    }
+
+    pub fn color(self) -> [u8; 3] {
+        match self {
+            StampKind::Approved => [22, 128, 61],
+            StampKind::Reviewed => [29, 78, 216],
+            StampKind::Received => [109, 40, 217],
+            StampKind::Confidential | StampKind::Rejected => [196, 30, 30],
+            StampKind::Draft => [90, 100, 115],
+        }
+    }
+}
+
+/// Colour swatches offered for new and selected annotations.
+pub const ANNOTATION_COLORS: [[u8; 3]; 7] = [
+    [255, 218, 0],
+    [46, 204, 113],
+    [0, 170, 255],
+    [25, 82, 205],
+    [205, 38, 38],
+    [232, 62, 140],
+    [20, 20, 20],
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingAnnotationKind {
@@ -88,20 +180,166 @@ pub enum PendingAnnotationKind {
     StrikeOut { rects: Vec<[f32; 4]> },
     Ink { points: Vec<[f32; 2]> },
     TextNote { point: [f32; 2], contents: String },
+    Square { rect: [f32; 4] },
+    Arrow { start: [f32; 2], end: [f32; 2] },
+    FreeText { rect: [f32; 4], text: String },
+    Stamp {
+        rect: [f32; 4],
+        stamp: StampKind,
+        label: String,
+        date: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAnnotation {
     pub page_idx: usize,
     pub kind: PendingAnnotationKind,
+    /// Explicit colour; `None` uses the kind's default.
+    pub color: Option<[u8; 3]>,
+}
+
+impl PendingAnnotation {
+    pub fn new(page_idx: usize, kind: PendingAnnotationKind) -> Self {
+        Self {
+            page_idx,
+            kind,
+            color: None,
+        }
+    }
+
+    pub fn with_color(mut self, color: Option<[u8; 3]>) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn default_color(&self) -> [u8; 3] {
+        match &self.kind {
+            PendingAnnotationKind::Highlight { .. } => [255, 218, 0],
+            PendingAnnotationKind::Underline { .. } | PendingAnnotationKind::Ink { .. } => {
+                [25, 82, 205]
+            }
+            PendingAnnotationKind::StrikeOut { .. }
+            | PendingAnnotationKind::Square { .. }
+            | PendingAnnotationKind::Arrow { .. } => [205, 38, 38],
+            PendingAnnotationKind::TextNote { .. } => [255, 230, 97],
+            PendingAnnotationKind::FreeText { .. } => [20, 20, 20],
+            PendingAnnotationKind::Stamp { stamp, .. } => stamp.color(),
+        }
+    }
+
+    pub fn effective_color(&self) -> [u8; 3] {
+        self.color.unwrap_or_else(|| self.default_color())
+    }
+
+    /// Whether the colour can be changed (text notes keep the classic yellow icon).
+    pub fn supports_color(&self) -> bool {
+        !matches!(self.kind, PendingAnnotationKind::TextNote { .. })
+    }
+
+    /// Bounding box in unrotated normalized page coordinates.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        fn union(rects: impl Iterator<Item = [f32; 4]>) -> Option<[f32; 4]> {
+            rects.fold(None, |acc, r| {
+                Some(match acc {
+                    None => r,
+                    Some(a) => [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])],
+                })
+            })
+        }
+        match &self.kind {
+            PendingAnnotationKind::Highlight { rects }
+            | PendingAnnotationKind::Underline { rects }
+            | PendingAnnotationKind::StrikeOut { rects } => union(rects.iter().copied()),
+            PendingAnnotationKind::Ink { points } => {
+                union(points.iter().map(|p| [p[0], p[1], p[0], p[1]]))
+            }
+            PendingAnnotationKind::TextNote { point, .. } => {
+                Some([point[0], point[1], point[0] + 0.03, point[1] + 0.03])
+            }
+            PendingAnnotationKind::Square { rect }
+            | PendingAnnotationKind::FreeText { rect, .. }
+            | PendingAnnotationKind::Stamp { rect, .. } => Some(*rect),
+            PendingAnnotationKind::Arrow { start, end } => Some([
+                start[0].min(end[0]),
+                start[1].min(end[1]),
+                start[0].max(end[0]),
+                start[1].max(end[1]),
+            ]),
+        }
+    }
+
+    /// Move the annotation by `(dx, dy)` in normalized page units, keeping it on the page.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        let Some(b) = self.bounds() else { return };
+        let dx = dx.clamp(-b[0], 1.0 - b[2]);
+        let dy = dy.clamp(-b[1], 1.0 - b[3]);
+        let mv_rect = |r: &mut [f32; 4]| {
+            r[0] += dx;
+            r[2] += dx;
+            r[1] += dy;
+            r[3] += dy;
+        };
+        let mv_point = |p: &mut [f32; 2]| {
+            p[0] += dx;
+            p[1] += dy;
+        };
+        match &mut self.kind {
+            PendingAnnotationKind::Highlight { rects }
+            | PendingAnnotationKind::Underline { rects }
+            | PendingAnnotationKind::StrikeOut { rects } => rects.iter_mut().for_each(mv_rect),
+            PendingAnnotationKind::Ink { points } => points.iter_mut().for_each(mv_point),
+            PendingAnnotationKind::TextNote { point, .. } => mv_point(point),
+            PendingAnnotationKind::Square { rect }
+            | PendingAnnotationKind::FreeText { rect, .. }
+            | PendingAnnotationKind::Stamp { rect, .. } => mv_rect(rect),
+            PendingAnnotationKind::Arrow { start, end } => {
+                mv_point(start);
+                mv_point(end);
+            }
+        }
+    }
+
+    /// Short text shown in the comments list.
+    pub fn summary_text(&self) -> Option<&str> {
+        match &self.kind {
+            PendingAnnotationKind::TextNote { contents, .. } => Some(contents),
+            PendingAnnotationKind::FreeText { text, .. } => Some(text),
+            PendingAnnotationKind::Stamp { label, .. } => Some(label),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DraftTarget {
+    /// New sticky note at a point.
+    TextNote { point: [f32; 2] },
+    /// New text box in a rectangle.
+    FreeText { rect: [f32; 4] },
+    /// Edit the text of an existing pending text box.
+    EditFreeText { index: usize },
 }
 
 #[derive(Debug, Clone)]
 pub struct NoteDraft {
     pub tab_id: u64,
     pub page_idx: usize,
-    pub point: [f32; 2],
+    pub target: DraftTarget,
     pub contents: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LayerState {
+    pub layer: PdfLayer,
+    pub visible: bool,
+}
+
+/// How the zoom is chosen when a document is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitMode {
+    Width,
+    Page,
 }
 
 pub struct DocTab {
@@ -153,9 +391,27 @@ pub struct DocTab {
     pub search_current: usize,
     pub selection: Option<TextSelection>,
     pub annotations: Vec<PendingAnnotation>,
-    pub annotations_saved: bool,
+    /// True once the current pending changes were written to a copy (nothing left to lose).
+    pub changes_saved: bool,
     pub annotation_tool: AnnotationTool,
+    /// Colour used for new annotations (`None` = per-kind default).
+    pub annotation_color: Option<[u8; 3]>,
+    pub selected_annotation: Option<usize>,
+    /// In-progress drag of a shape tool: `(page, start, end)` in unrotated normalized coords.
+    pub shape_drag: Option<(usize, [f32; 2], [f32; 2])>,
+    /// In-progress move of the selected pending annotation: last pointer position.
+    pub move_drag: Option<[f32; 2]>,
+    /// Existing annotations (page, object) removed from the view and to be removed on save.
+    pub deleted_annotations: Vec<(usize, ObjRef)>,
+    existing_annotations: Option<Arc<Vec<ExistingAnnotation>>>,
+    attachments: Option<Arc<Vec<PdfAttachment>>>,
+    pub layers: Vec<LayerState>,
     pub form_fields: Vec<FormField>,
+    pub form_meta: Vec<FormFieldMeta>,
+    /// Center this displayed (rotated) normalized point of a page in the viewport next frame.
+    pub pending_scroll_to_point: Option<(usize, [f32; 2])>,
+    /// Fit mode to apply once the viewport size is known (default zoom preference).
+    pub pending_fit: Option<FitMode>,
 
     pub textures: HashMap<CacheKey, TextureHandle>,
     pub lru: VecDeque<CacheKey>,
@@ -166,7 +422,102 @@ pub struct DocTab {
 impl DocTab {
     pub fn add_annotation(&mut self, annotation: PendingAnnotation) {
         self.annotations.push(annotation);
-        self.annotations_saved = false;
+        self.changes_saved = false;
+    }
+
+    pub fn remove_pending_annotation(&mut self, index: usize) {
+        if index >= self.annotations.len() {
+            return;
+        }
+        self.annotations.remove(index);
+        self.selected_annotation = match self.selected_annotation {
+            Some(sel) if sel == index => None,
+            Some(sel) if sel > index => Some(sel - 1),
+            other => other,
+        };
+        self.move_drag = None;
+        self.changes_saved = false;
+    }
+
+    /// Unsaved annotations, deletions or form input that would be lost on close.
+    pub fn has_unsaved_changes(&self) -> bool {
+        !self.changes_saved && self.has_pending_changes()
+    }
+
+    /// Any modification relative to the file on disk (saved to a copy or not).
+    pub fn has_pending_changes(&self) -> bool {
+        self.has_form_changes()
+            || !self.annotations.is_empty()
+            || !self.deleted_annotations.is_empty()
+    }
+
+    /// Annotations stored in the (view) document, cached.
+    pub fn existing_annotations(&mut self) -> Arc<Vec<ExistingAnnotation>> {
+        if let Some(list) = &self.existing_annotations {
+            return Arc::clone(list);
+        }
+        let list = Arc::new(list_annotations(&self.doc));
+        self.existing_annotations = Some(Arc::clone(&list));
+        list
+    }
+
+    pub fn attachments(&mut self) -> Arc<Vec<PdfAttachment>> {
+        if let Some(list) = &self.attachments {
+            return Arc::clone(list);
+        }
+        let list = Arc::new(list_attachments(&self.doc));
+        self.attachments = Some(Arc::clone(&list));
+        list
+    }
+
+    /// Re-create the on-screen document from the original bytes plus view-only changes
+    /// (removed annotations and layer visibility). `new_id` discards in-flight renders.
+    pub fn rebuild_view(&mut self, new_id: u64) -> Result<(), String> {
+        let mut bytes = self.raw_bytes.clone();
+        if !self.deleted_annotations.is_empty() {
+            bytes = remove_annotations(&bytes, &self.deleted_annotations)
+                .map_err(|e| e.to_string())?;
+        }
+        if self.layers.iter().any(|l| l.visible != l.layer.default_visible) {
+            let states: Vec<(ObjRef, bool)> = self
+                .layers
+                .iter()
+                .map(|l| (l.layer.obj_ref, l.visible))
+                .collect();
+            bytes = apply_layer_visibility(&bytes, &self.password, &states)
+                .map_err(|e| e.to_string())?;
+        }
+        let doc = Document::from_bytes_with_options(Arc::new(bytes), &self.password, Limits::default())
+            .map_err(|e| e.to_string())?;
+        self.doc = Arc::new(doc);
+        self.id = new_id;
+        self.textures.clear();
+        self.lru.clear();
+        self.pending_keys.clear();
+        self.last_page_keys.clear();
+        self.text_cache.clear();
+        self.links_cache.clear();
+        self.text_notes_cache.clear();
+        self.existing_annotations = None;
+        Ok(())
+    }
+
+    /// Names of required form fields that are still empty.
+    pub fn missing_required_fields(&self) -> Vec<String> {
+        self.form_fields
+            .iter()
+            .zip(&self.form_meta)
+            .filter(|(field, meta)| meta.required && azahar_sign::form_value_is_empty(&field.value))
+            .map(|(field, _)| field.display_label().to_string())
+            .collect()
+    }
+
+    /// Reset every field to its default value (`/DV`, or empty).
+    pub fn reset_form(&mut self) {
+        for (field, meta) in self.form_fields.iter_mut().zip(&self.form_meta) {
+            field.value = meta.default_value.clone();
+        }
+        self.changes_saved = false;
     }
 
     pub fn new(
@@ -182,6 +533,14 @@ impl DocTab {
         let page_labels = extract_page_labels(&doc);
         let doc_info = doc.info();
         let form_fields = extract_form_fields(&doc);
+        let form_meta = form_field_meta(&doc, &form_fields);
+        let layers = list_layers(&doc)
+            .into_iter()
+            .map(|layer| LayerState {
+                visible: layer.default_visible,
+                layer,
+            })
+            .collect();
         let page_sizes_pt = (0..page_count)
             .map(|i| {
                 doc.page_info(i)
@@ -242,9 +601,20 @@ impl DocTab {
             search_current: 0,
             selection: None,
             annotations: Vec::new(),
-            annotations_saved: false,
+            changes_saved: false,
             annotation_tool: AnnotationTool::None,
+            annotation_color: None,
+            selected_annotation: None,
+            shape_drag: None,
+            move_drag: None,
+            deleted_annotations: Vec::new(),
+            existing_annotations: None,
+            attachments: None,
+            layers,
             form_fields,
+            form_meta,
+            pending_scroll_to_point: None,
+            pending_fit: None,
             textures: HashMap::new(),
             lru: VecDeque::new(),
             pending_keys: HashMap::new(),
@@ -546,7 +916,10 @@ impl DocTab {
 
     pub fn set_form_value(&mut self, field_idx: usize, value: FormFieldValue) {
         if let Some(field) = self.form_fields.get_mut(field_idx) {
-            field.value = value;
+            if field.value != value {
+                field.value = value;
+                self.changes_saved = false;
+            }
         }
     }
 

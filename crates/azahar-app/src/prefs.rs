@@ -13,6 +13,13 @@ pub struct AppPrefs {
     pub reading_mode: String,
     pub show_sidebar: bool,
     pub ribbon_collapsed: bool,
+    /// "remember" (last used), "width", "page" or "100".
+    pub default_zoom: String,
+    pub high_contrast: bool,
+    /// Ask before opening web links found in documents.
+    pub confirm_links: bool,
+    /// Author written into new annotations; empty uses the OS user name.
+    pub author_name: String,
 }
 
 impl Default for AppPrefs {
@@ -23,6 +30,10 @@ impl Default for AppPrefs {
             reading_mode: "day".to_string(),
             show_sidebar: true,
             ribbon_collapsed: false,
+            default_zoom: "remember".to_string(),
+            high_contrast: false,
+            confirm_links: true,
+            author_name: String::new(),
         }
     }
 }
@@ -102,6 +113,17 @@ impl AppPrefs {
     pub fn set_language(&mut self, lang: &Language) {
         self.language = Some(lang.code().to_string());
     }
+
+    /// Author for new annotations: the configured name or the OS account name.
+    pub fn effective_author(&self) -> String {
+        let name = self.author_name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +150,7 @@ mod tests {
             reading_mode: "day".to_string(),
             show_sidebar: false,
             ribbon_collapsed: true,
+            ..Default::default()
         };
         prefs.set_reading_mode(ReadingMode::Parchment);
         prefs.set_language(&Language::Es);

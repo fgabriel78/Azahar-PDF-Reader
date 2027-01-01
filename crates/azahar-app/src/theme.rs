@@ -383,14 +383,55 @@ impl AppPalette {
             },
         }
     }
+
+    /// Accessibility variant: stronger borders, pure text colours and a more saturated accent.
+    pub fn high_contrast(mut self) -> Self {
+        if self.dark {
+            self.accent = Color32::from_rgb(90, 230, 160);
+            self.surface = Color32::BLACK;
+            self.surface_subtle = Color32::from_rgb(12, 12, 12);
+            self.tab_strip_bg = Color32::BLACK;
+            self.tab_active_bg = Color32::from_rgb(20, 20, 20);
+            self.canvas_bg = Color32::from_rgb(8, 8, 8);
+            self.border = Color32::from_rgb(200, 200, 200);
+            self.border_strong = Color32::WHITE;
+            self.text = Color32::WHITE;
+            self.text_muted = Color32::from_rgb(225, 225, 225);
+            self.hover_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 40);
+        } else {
+            self.accent = Color32::from_rgb(0, 84, 46);
+            self.surface = Color32::WHITE;
+            self.surface_subtle = Color32::WHITE;
+            self.tab_strip_bg = Color32::from_rgb(235, 235, 235);
+            self.tab_active_bg = Color32::WHITE;
+            self.canvas_bg = Color32::from_rgb(200, 200, 200);
+            self.border = Color32::from_rgb(70, 70, 70);
+            self.border_strong = Color32::BLACK;
+            self.text = Color32::BLACK;
+            self.text_muted = Color32::from_rgb(35, 35, 35);
+            self.hover_fill = Color32::from_rgba_unmultiplied(0, 0, 0, 36);
+        }
+        self.accent_soft = Color32::from_rgba_unmultiplied(
+            self.accent.r(),
+            self.accent.g(),
+            self.accent.b(),
+            60,
+        );
+        self
+    }
+
+    pub fn for_mode(dark_mode: bool, high_contrast: bool) -> Self {
+        let p = if dark_mode { Self::dark() } else { Self::light() };
+        if high_contrast {
+            p.high_contrast()
+        } else {
+            p
+        }
+    }
 }
 
-pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> AppPalette {
-    let p = if dark_mode {
-        AppPalette::dark()
-    } else {
-        AppPalette::light()
-    };
+pub fn apply_theme(ctx: &egui::Context, dark_mode: bool, high_contrast: bool) -> AppPalette {
+    let p = AppPalette::for_mode(dark_mode, high_contrast);
 
     let mut visuals = if dark_mode {
         Visuals::dark()
@@ -450,6 +491,20 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> AppPalette {
     } else {
         FontColorTransferFunction::LIGHT_MODE_DEFAULT
     };
+
+    if high_contrast {
+        for w in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            w.bg_stroke.width = 1.5;
+            w.fg_stroke.width = w.fg_stroke.width.max(1.5);
+        }
+        visuals.selection.stroke = Stroke::new(2.0_f32, p.accent);
+    }
 
     let theme = if dark_mode {
         egui::Theme::Dark

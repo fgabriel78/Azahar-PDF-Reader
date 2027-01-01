@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 use azahar_engine::{pdf_rect_from_norm, Document, Limits, PdfError};
 use azahar_i18n::{TextKey, Translator};
 use azahar_sign::{
-    add_annotations, fill_form_fields, verify_pdf, PdfAnnotation, PdfAnnotationKind,
+    add_annotations, fill_form_fields, read_attachment, remove_annotations, verify_pdf,
+    PdfAnnotation, PdfAnnotationKind,
 };
 use eframe::egui::{self, ColorImage, CornerRadius, Key, Margin, Stroke, TextureHandle, TextureOptions};
 
 use crate::bottom_bar::render_bottom_bar;
+use crate::confirm_dialog::{render_confirm_dialog, ConfirmChoice, ConfirmDialog, ConfirmKind};
 use crate::document_tab::{
-    AnnotationTool, CacheKey, DocTab, NoteDraft, PendingAnnotationKind,
+    AnnotationTool, CacheKey, DocTab, FitMode, NoteDraft, PendingAnnotationKind,
 };
 use crate::file_watch::{FileStamp, FileWatcher};
 use crate::home::render_home;
@@ -30,7 +32,9 @@ use crate::recent::{paths_equal, RecentFiles};
 use crate::ribbon::{render_top_chrome, RibbonTab};
 use crate::shortcuts::render_shortcuts_dialog;
 use crate::sidebar::{render_left_rail_and_sidebar, SidebarTab};
+use crate::settings_dialog::render_settings_dialog;
 use crate::sign_dialog::{render_sign_dialog, SignDialogState};
+use crate::system_actions;
 use crate::theme::{
     apply_theme, composite_page_rgba, configure_fonts, rich_semibold, AppPalette, ReadingMode,
 };
@@ -53,6 +57,13 @@ pub struct RenderResponse {
     pub error: Option<String>,
 }
 
+/// Result of a background snapshot / page export job.
+pub enum ImageJobResult {
+    Clipboard(ColorImage),
+    Saved(PathBuf),
+    Failed(String),
+}
+
 pub struct AzaharPdfApp {
     pub tr: Translator,
     pub prefs: AppPrefs,
@@ -73,6 +84,9 @@ pub struct AzaharPdfApp {
     pub sig_place_drag: Option<(usize, [f32; 2], [f32; 2])>,
     pub print_in_progress: bool,
     pub recent: RecentFiles,
+    pub pending_confirm: Option<ConfirmDialog>,
+    pub settings_open: bool,
+    quit_requested: bool,
 
     pub tabs: Vec<DocTab>,
     pub active_tab: Option<usize>,
@@ -82,7 +96,9 @@ pub struct AzaharPdfApp {
     last_window_title: String,
     toast: Option<(String, bool, Instant)>,
     palette: AppPalette,
-    applied_dark_mode: Option<bool>,
+    applied_theme: Option<(bool, bool)>,
+    image_tx: Sender<ImageJobResult>,
+    image_rx: Receiver<ImageJobResult>,
 
     tx: Sender<RenderRequest>,
     rx: Receiver<RenderResponse>,
@@ -135,6 +151,7 @@ impl AzaharPdfApp {
         let (req_tx, req_rx) = mpsc::channel::<RenderRequest>();
         let (res_tx, res_rx) = mpsc::channel::<RenderResponse>();
         let (print_tx, print_rx) = mpsc::channel::<PrintJobResult>();
+        let (image_tx, image_rx) = mpsc::channel::<ImageJobResult>();
         #[cfg(not(target_os = "windows"))]
         let (print_options_tx, print_options_rx) = mpsc::channel::<PrintOptionsResponse>();
 
@@ -208,18 +225,19 @@ impl AzaharPdfApp {
             sig_place_drag: None,
             print_in_progress: false,
             recent: RecentFiles::load(),
+            pending_confirm: None,
+            settings_open: false,
+            quit_requested: false,
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 1,
             app_icon_tex,
             last_window_title: "Azahar PDF Reader".to_string(),
             toast: None,
-            palette: if dark_mode {
-                AppPalette::dark()
-            } else {
-                AppPalette::light()
-            },
-            applied_dark_mode: None,
+            palette: AppPalette::for_mode(dark_mode, false),
+            applied_theme: None,
+            image_tx,
+            image_rx,
             tx: req_tx,
             rx: res_rx,
             ipc_rx,
@@ -295,8 +313,8 @@ impl AzaharPdfApp {
             if tab.page_count == 0 {
                 return;
             }
-            if tab.has_form_changes() || !tab.annotations.is_empty() {
-                if let Ok(mod_bytes) = build_modified_pdf_bytes(tab) {
+            if tab.has_pending_changes() {
+                if let Ok(mod_bytes) = build_modified_pdf_bytes(tab, &self.prefs.effective_author()) {
                     if let Ok(mod_doc) = Document::from_bytes(Arc::new(mod_bytes.clone())) {
                         (
                             Arc::new(mod_doc),
@@ -499,8 +517,14 @@ impl AzaharPdfApp {
         tab.password = password;
         tab.file_stamp = file_stamp;
         tab.set_reading_mode(self.default_reading_mode);
+        match self.prefs.default_zoom.as_str() {
+            "width" => tab.pending_fit = Some(FitMode::Width),
+            "page" => tab.pending_fit = Some(FitMode::Page),
+            "100" => tab.set_zoom(100),
+            _ => {}
+        }
         if let Some((last_page, saved_zoom)) = saved_pos {
-            if let Some(z) = saved_zoom {
+            if let (Some(z), "remember") = (saved_zoom, self.prefs.default_zoom.as_str()) {
                 tab.set_zoom(z);
             }
             if page_count > 0 && last_page > 0 {
@@ -533,9 +557,7 @@ impl AzaharPdfApp {
     pub fn reload_tab(&mut self, idx: usize, manual: bool) {
         let Some(tab) = self.tabs.get(idx) else { return };
         let Some(path) = tab.path.clone() else { return };
-        let has_unsaved = tab.has_form_changes()
-            || (!tab.annotations.is_empty() && !tab.annotations_saved);
-        if !manual && has_unsaved {
+        if !manual && tab.has_unsaved_changes() {
             let msg = self
                 .tr
                 .t_fmt(TextKey::ReloadChangedUnsaved, &[("file", &tab.title)]);
@@ -648,157 +670,455 @@ impl AzaharPdfApp {
         }
     }
 
+    /// Close a tab, asking first when it has unsaved annotations or form input.
+    pub fn request_close_tab(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if tab.has_unsaved_changes() {
+            self.active_tab = Some(idx);
+            self.pending_confirm = Some(ConfirmDialog::new(ConfirmKind::CloseUnsaved {
+                tab_id: tab.id,
+                title: tab.title.clone(),
+            }));
+        } else {
+            self.close_tab(idx);
+        }
+    }
+
+    fn tab_index_by_id(&self, tab_id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == tab_id)
+    }
+
+    /// Ctrl+S: write the changes into the open file (incremental update, atomic replace).
+    pub fn save_active_tab(&mut self) {
+        let Some(idx) = self.active_tab else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if tab.path.is_none() {
+            self.save_copy_active_tab();
+            return;
+        }
+        if !tab.has_pending_changes() {
+            let msg = self.tr.t(TextKey::SaveNothingToSave).to_string();
+            self.show_toast(msg, true);
+            return;
+        }
+        let missing = tab.missing_required_fields();
+        if !missing.is_empty() {
+            self.pending_confirm = Some(ConfirmDialog::new(ConfirmKind::SaveMissingRequired {
+                tab_id: tab.id,
+                copy: false,
+                fields: missing,
+            }));
+            return;
+        }
+        self.save_tab_in_place(idx);
+    }
+
+    /// Ctrl+Shift+S: write the document (with any pending changes) to a new file.
     pub fn save_copy_active_tab(&mut self) {
         let Some(idx) = self.active_tab else { return };
         let Some(tab) = self.tabs.get(idx) else { return };
-        if tab.has_form_changes() {
-            self.save_filled_form_copy_active_tab();
+        let missing = if tab.has_pending_changes() {
+            tab.missing_required_fields()
+        } else {
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            self.pending_confirm = Some(ConfirmDialog::new(ConfirmKind::SaveMissingRequired {
+                tab_id: tab.id,
+                copy: true,
+                fields: missing,
+            }));
             return;
         }
-        if !tab.annotations.is_empty() {
-            self.save_annotated_copy_active_tab();
-            return;
+        self.save_tab_copy(idx);
+    }
+
+    fn modified_bytes_or_toast(&mut self, idx: usize) -> Option<Vec<u8>> {
+        let author = self.prefs.effective_author();
+        let tab = self.tabs.get(idx)?;
+        match build_modified_pdf_bytes(tab, &author) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
+                self.show_toast(msg, false);
+                None
+            }
         }
-        let default_name = tab
-            .path
+    }
+
+    fn save_tab_in_place(&mut self, idx: usize) -> bool {
+        let Some(path) = self.tabs.get(idx).and_then(|t| t.path.clone()) else {
+            return self.save_tab_copy(idx);
+        };
+        let Some(bytes) = self.modified_bytes_or_toast(idx) else {
+            return false;
+        };
+        if let Err(err) = write_file_atomically(&path, &bytes) {
+            let msg = self.tr.t_fmt(TextKey::ErrorSave, &[("msg", &err)]);
+            self.show_toast(msg, false);
+            return false;
+        }
+        let password = self.tabs[idx].password.clone();
+        match Document::from_bytes_with_options(Arc::new(bytes.clone()), &password, Limits::default())
+        {
+            Ok(doc) => self.rebuild_tab(idx, path, bytes, Arc::new(doc)),
+            Err(_) => self.reload_tab(idx, true),
+        }
+        let msg = self.tr.t(TextKey::SaveSuccess).to_string();
+        self.show_toast(msg, true);
+        true
+    }
+
+    fn save_tab_copy(&mut self, idx: usize) -> bool {
+        let Some(tab) = self.tabs.get(idx) else { return false };
+        let has_changes = tab.has_pending_changes();
+        let source_path = tab.path.clone();
+        let default_name = source_path
             .as_ref()
             .and_then(|p| p.file_stem())
             .map(|s| format!("{}_copy.pdf", s.to_string_lossy()))
             .unwrap_or_else(|| "document_copy.pdf".to_string());
-        if let Some(save_path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        {
-            match std::fs::write(&save_path, &tab.raw_bytes) {
-                Ok(()) => {
-                    let msg = self.tr.t(TextKey::SaveCopySuccess).to_string();
-                    self.show_toast(msg, true);
-                }
-                Err(e) => {
-                    let msg = self.tr.t_fmt(TextKey::ErrorSave, &[("msg", &e.to_string())]);
-                    self.show_toast(msg, false);
-                }
+        let bytes = if has_changes {
+            match self.modified_bytes_or_toast(idx) {
+                Some(bytes) => bytes,
+                None => return false,
             }
-        }
-    }
-
-    pub fn save_annotated_copy_active_tab(&mut self) {
-        let Some(idx) = self.active_tab else { return };
-        let Some(tab) = self.tabs.get(idx) else { return };
-        if tab.annotations.is_empty() {
-            let msg = self.tr.t(TextKey::AnnotationNothingToSave).to_string();
-            self.show_toast(msg, false);
-            return;
-        }
-
-        let modified_bytes = match build_modified_pdf_bytes(tab) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let msg = self
-                    .tr
-                    .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
-                self.show_toast(msg, false);
-                return;
-            }
+        } else {
+            self.tabs[idx].raw_bytes.clone()
         };
-
-        let default_name = tab
-            .path
-            .as_ref()
-            .and_then(|path| path.file_stem())
-            .map(|stem| format!("{}_annotated.pdf", stem.to_string_lossy()))
-            .unwrap_or_else(|| "annotated.pdf".to_string());
-        let source_path = tab.path.clone();
-        if let Some(save_path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_file_name(&default_name)
-            .add_filter("PDF", &["pdf"])
-            .save_file()
+            .add_filter("PDF", &["pdf"]);
+        if let Some(dir) = source_path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(save_path) = dialog.save_file() else {
+            return false;
+        };
+        if source_path
+            .as_ref()
+            .is_some_and(|source| paths_equal(source, &save_path))
         {
-            if source_path
-                .as_ref()
-                .is_some_and(|source| paths_equal(source, &save_path))
-            {
-                let msg = self.tr.t_fmt(
-                    TextKey::ErrorSave,
-                    &[("msg", "choose a different path to preserve the original PDF")],
-                );
-                self.show_toast(msg, false);
-                return;
-            }
-            match std::fs::write(&save_path, &modified_bytes) {
-                Ok(()) => {
+            let msg = self.tr.t(TextKey::SaveCopySamePath).to_string();
+            self.show_toast(msg, false);
+            return false;
+        }
+        match write_file_atomically(&save_path, &bytes) {
+            Ok(()) => {
+                if has_changes {
                     if let Some(tab) = self.tabs.get_mut(idx) {
-                        tab.annotations_saved = true;
+                        tab.changes_saved = true;
                     }
-                    let msg = self.tr.t(TextKey::AnnotationSaveSuccess).to_string();
-                    self.show_toast(msg, true);
                 }
-                Err(err) => {
-                    let msg = self
-                        .tr
-                        .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
-                    self.show_toast(msg, false);
+                let msg = self.tr.t(TextKey::SaveCopySuccess).to_string();
+                self.show_toast(msg, true);
+                true
+            }
+            Err(err) => {
+                let msg = self.tr.t_fmt(TextKey::ErrorSave, &[("msg", &err)]);
+                self.show_toast(msg, false);
+                false
+            }
+        }
+    }
+
+    /// Re-create the displayed document after deleting annotations or toggling layers.
+    pub fn rebuild_tab_view(&mut self, idx: usize) {
+        let new_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if let Err(err) = tab.rebuild_view(new_id) {
+            let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &err)]);
+            self.show_toast(msg, false);
+        }
+    }
+
+    /// Hide an annotation stored in the file; it is removed from the PDF on save.
+    pub fn delete_existing_annotation(&mut self, idx: usize, page: usize, obj_ref: azahar_engine::ObjRef) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.deleted_annotations.contains(&(page, obj_ref)) {
+            return;
+        }
+        tab.deleted_annotations.push((page, obj_ref));
+        tab.changes_saved = false;
+        self.rebuild_tab_view(idx);
+    }
+
+    /// Undo the last annotation change: remove the newest pending annotation, otherwise
+    /// restore the most recently deleted one.
+    pub fn undo_annotation(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if !tab.annotations.is_empty() {
+            let last = tab.annotations.len() - 1;
+            tab.remove_pending_annotation(last);
+        } else if tab.deleted_annotations.pop().is_some() {
+            self.rebuild_tab_view(idx);
+        }
+    }
+
+    pub fn delete_selected_annotation(&mut self) {
+        let Some(idx) = self.active_tab else { return };
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if let Some(sel) = tab.selected_annotation {
+            tab.remove_pending_annotation(sel);
+        }
+    }
+
+    pub fn request_open_link(&mut self, url: String) {
+        if !system_actions::is_safe_uri(&url) {
+            return;
+        }
+        if self.prefs.confirm_links {
+            self.pending_confirm = Some(ConfirmDialog::new(ConfirmKind::OpenLink { url }));
+        } else {
+            system_actions::open_uri(&url);
+        }
+    }
+
+    pub fn request_open_attachment(&mut self, idx: usize, att_index: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let list = tab.attachments();
+        let Some(att) = list.get(att_index) else { return };
+        let name = system_actions::sanitize_file_name(&att.name);
+        self.pending_confirm = Some(ConfirmDialog::new(ConfirmKind::OpenAttachment {
+            tab_id: tab.id,
+            index: att_index,
+            dangerous: system_actions::is_dangerous_extension(&name),
+            name,
+        }));
+    }
+
+    fn attachment_bytes(&mut self, idx: usize, att_index: usize) -> Option<(String, Vec<u8>)> {
+        let tab = self.tabs.get_mut(idx)?;
+        let list = tab.attachments();
+        let att = list.get(att_index)?;
+        match read_attachment(&tab.doc, att) {
+            Ok(bytes) => Some((system_actions::sanitize_file_name(&att.name), bytes)),
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::AttachmentError, &[("msg", &err.to_string())]);
+                self.show_toast(msg, false);
+                None
+            }
+        }
+    }
+
+    pub fn save_attachment(&mut self, idx: usize, att_index: usize) {
+        let Some((name, bytes)) = self.attachment_bytes(idx, att_index) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                let msg = self.tr.t(TextKey::AttachmentSaved).to_string();
+                self.show_toast(msg, true);
+            }
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::AttachmentError, &[("msg", &err.to_string())]);
+                self.show_toast(msg, false);
+            }
+        }
+    }
+
+    fn open_attachment(&mut self, idx: usize, att_index: usize) {
+        let Some((name, bytes)) = self.attachment_bytes(idx, att_index) else {
+            return;
+        };
+        if system_actions::is_dangerous_extension(&name) {
+            return;
+        }
+        let dir = std::env::temp_dir()
+            .join("azahar-attachments")
+            .join(format!("{}-{}", std::process::id(), self.tabs[idx].id));
+        let path = dir.join(&name);
+        let result = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, bytes));
+        match result {
+            Ok(()) => system_actions::open_path(&path),
+            Err(err) => {
+                let msg = self
+                    .tr
+                    .t_fmt(TextKey::AttachmentError, &[("msg", &err.to_string())]);
+                self.show_toast(msg, false);
+            }
+        }
+    }
+
+    pub fn email_active_tab(&mut self) {
+        let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        let Some(path) = tab.path.clone() else { return };
+        let unsaved = tab.has_unsaved_changes();
+        let subject = tab.title.clone();
+        match system_actions::email_file(&path, &subject) {
+            Ok(()) if unsaved => {
+                let msg = self.tr.t(TextKey::EmailUnsavedWarning).to_string();
+                self.show_toast(msg, false);
+            }
+            Ok(()) => {}
+            Err(err) => {
+                let msg = self.tr.t_fmt(TextKey::EmailError, &[("msg", &err)]);
+                self.show_toast(msg, false);
+            }
+        }
+    }
+
+    pub fn reveal_active_tab(&mut self) {
+        let Some(path) = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .and_then(|t| t.path.clone())
+        else {
+            return;
+        };
+        if let Err(err) = system_actions::reveal_in_folder(&path) {
+            let msg = self.tr.t_fmt(TextKey::ErrorOpen, &[("msg", &err)]);
+            self.show_toast(msg, false);
+        }
+    }
+
+    /// Copy a page area (displayed, rotated normalized coords) to the clipboard as an image.
+    pub fn copy_area_as_image(&mut self, ctx: &egui::Context, page_idx: usize, area: [f32; 4]) {
+        let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        let doc = Arc::clone(&tab.doc);
+        let rot = tab.extra_rot;
+        let zoom = tab.zoom_pct;
+        let tx = self.image_tx.clone();
+        let ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("azahar-snapshot".to_string())
+            .spawn(move || {
+                // Twice the on-screen resolution (at least 150 dpi) for a crisp paste.
+                let scale = (zoom as f64 / 100.0 * 2.0).max(150.0 / 72.0);
+                let result = render_page_rgba(&doc, page_idx, rot, scale, 6000).map(
+                    |(w, h, rgba)| {
+                        let x0 = ((area[0].clamp(0.0, 1.0) * w as f32) as usize).min(w - 1);
+                        let y0 = ((area[1].clamp(0.0, 1.0) * h as f32) as usize).min(h - 1);
+                        let x1 = ((area[2].clamp(0.0, 1.0) * w as f32).ceil() as usize).clamp(x0 + 1, w);
+                        let y1 = ((area[3].clamp(0.0, 1.0) * h as f32).ceil() as usize).clamp(y0 + 1, h);
+                        let cw = x1 - x0;
+                        let mut out = Vec::with_capacity(cw * (y1 - y0) * 4);
+                        for y in y0..y1 {
+                            out.extend_from_slice(&rgba[(y * w + x0) * 4..(y * w + x1) * 4]);
+                        }
+                        ColorImage::from_rgba_unmultiplied([cw, y1 - y0], &out)
+                    },
+                );
+                let _ = tx.send(match result {
+                    Ok(img) => ImageJobResult::Clipboard(img),
+                    Err(e) => ImageJobResult::Failed(e),
+                });
+                ctx.request_repaint();
+            });
+    }
+
+    /// Export one page as a 200 dpi PNG image.
+    pub fn export_page_png(&mut self, ctx: &egui::Context, page_idx: usize) {
+        let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        let stem = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "page".to_string());
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}_p{}.png", page_idx + 1))
+            .add_filter("PNG", &["png"]);
+        if let Some(dir) = tab.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        let doc = Arc::clone(&tab.doc);
+        let rot = tab.extra_rot;
+        let tx = self.image_tx.clone();
+        let ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("azahar-export".to_string())
+            .spawn(move || {
+                let result = render_page_rgba(&doc, page_idx, rot, 200.0 / 72.0, 8000)
+                    .and_then(|(w, h, rgba)| encode_png(&path, w as u32, h as u32, &rgba));
+                let _ = tx.send(match result {
+                    Ok(()) => ImageJobResult::Saved(path),
+                    Err(e) => ImageJobResult::Failed(e),
+                });
+                ctx.request_repaint();
+            });
+    }
+
+    fn handle_confirm_choice(&mut self, kind: ConfirmKind, choice: ConfirmChoice, dont_ask: bool) {
+        match kind {
+            ConfirmKind::OpenLink { url } => {
+                if choice == ConfirmChoice::Primary {
+                    if dont_ask {
+                        self.prefs.confirm_links = false;
+                        self.save_prefs();
+                    }
+                    system_actions::open_uri(&url);
+                }
+            }
+            ConfirmKind::OpenAttachment { tab_id, index, .. } => {
+                let Some(idx) = self.tab_index_by_id(tab_id) else { return };
+                match choice {
+                    ConfirmChoice::Primary => self.open_attachment(idx, index),
+                    ConfirmChoice::Secondary => self.save_attachment(idx, index),
+                    ConfirmChoice::Cancel => {}
+                }
+            }
+            ConfirmKind::SaveMissingRequired { tab_id, copy, .. } => {
+                if choice == ConfirmChoice::Primary {
+                    if let Some(idx) = self.tab_index_by_id(tab_id) {
+                        if copy {
+                            self.save_tab_copy(idx);
+                        } else {
+                            self.save_tab_in_place(idx);
+                        }
+                    }
+                }
+            }
+            ConfirmKind::CloseUnsaved { tab_id, .. } => {
+                let Some(idx) = self.tab_index_by_id(tab_id) else { return };
+                match choice {
+                    ConfirmChoice::Primary => {
+                        if self.save_tab_in_place(idx) {
+                            self.close_tab(idx);
+                        } else {
+                            self.quit_requested = false;
+                        }
+                    }
+                    ConfirmChoice::Secondary => self.close_tab(idx),
+                    ConfirmChoice::Cancel => self.quit_requested = false,
                 }
             }
         }
     }
 
-    pub fn save_filled_form_copy_active_tab(&mut self) {
-        let Some(idx) = self.active_tab else { return };
-        let Some(tab) = self.tabs.get(idx) else { return };
-        if !tab.has_form_changes() {
-            let msg = self.tr.t(TextKey::FormNothingToSave).to_string();
-            self.show_toast(msg, false);
+    /// Intercept window close while documents have unsaved changes and ask tab by tab.
+    fn handle_quit_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.tabs.iter().any(DocTab::has_unsaved_changes)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_requested = true;
+        }
+        if !self.quit_requested || self.pending_confirm.is_some() {
             return;
         }
-
-        let modified_bytes = match build_modified_pdf_bytes(tab) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let msg = self
-                    .tr
-                    .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
-                self.show_toast(msg, false);
-                return;
-            }
-        };
-
-        let default_name = tab
-            .path
-            .as_ref()
-            .and_then(|path| path.file_stem())
-            .map(|stem| format!("{}_filled.pdf", stem.to_string_lossy()))
-            .unwrap_or_else(|| "filled.pdf".to_string());
-        let source_path = tab.path.clone();
-        if let Some(save_path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        {
-            if source_path
-                .as_ref()
-                .is_some_and(|source| paths_equal(source, &save_path))
-            {
-                let msg = self.tr.t_fmt(
-                    TextKey::ErrorSave,
-                    &[("msg", "choose a different path to preserve the original PDF")],
-                );
-                self.show_toast(msg, false);
-                return;
-            }
-            match std::fs::write(&save_path, &modified_bytes) {
-                Ok(()) => {
-                    let msg = self.tr.t(TextKey::FormSaveSuccess).to_string();
-                    self.show_toast(msg, true);
-                }
-                Err(err) => {
-                    let msg = self
-                        .tr
-                        .t_fmt(TextKey::ErrorSave, &[("msg", &err.to_string())]);
-                    self.show_toast(msg, false);
-                }
-            }
+        if let Some(idx) = self.tabs.iter().position(DocTab::has_unsaved_changes) {
+            self.request_close_tab(idx);
+        } else {
+            self.quit_requested = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -874,6 +1194,28 @@ impl AzaharPdfApp {
             }
         }
 
+        while let Ok(res) = self.image_rx.try_recv() {
+            match res {
+                ImageJobResult::Clipboard(img) => {
+                    ctx.copy_image(img);
+                    let msg = self.tr.t(TextKey::SnapshotCopied).to_string();
+                    self.show_toast(msg, true);
+                }
+                ImageJobResult::Saved(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let msg = self.tr.t_fmt(TextKey::ExportPageSuccess, &[("file", &name)]);
+                    self.show_toast(msg, true);
+                }
+                ImageJobResult::Failed(err) => {
+                    let msg = self.tr.t_fmt(TextKey::ErrorSave, &[("msg", &err)]);
+                    self.show_toast(msg, false);
+                }
+            }
+        }
+
         #[cfg(not(target_os = "windows"))]
         while let Ok(response) = self.print_options_rx.try_recv() {
             self.print_options.apply_response(response);
@@ -923,7 +1265,11 @@ impl AzaharPdfApp {
     }
 
     fn handle_shortcuts_and_drop(&mut self, ctx: &egui::Context) {
-        if self.print_options.open || self.annotation_note.is_some() {
+        if self.print_options.open
+            || self.annotation_note.is_some()
+            || self.pending_confirm.is_some()
+            || self.settings_open
+        {
             return;
         }
 
@@ -975,6 +1321,7 @@ impl AzaharPdfApp {
             ctrl_o,
             ctrl_w,
             ctrl_s,
+            ctrl_shift_s,
             ctrl_p,
             ctrl_f,
             ctrl_g,
@@ -996,13 +1343,15 @@ impl AzaharPdfApp {
             nav_back,
             nav_forward,
             f5,
+            delete_key,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd;
             let alt = i.modifiers.alt;
             (
                 cmd && i.key_pressed(Key::O),
                 cmd && i.key_pressed(Key::W),
-                cmd && i.key_pressed(Key::S),
+                cmd && !i.modifiers.shift && i.key_pressed(Key::S),
+                cmd && i.modifiers.shift && i.key_pressed(Key::S),
                 cmd && i.key_pressed(Key::P),
                 cmd && i.key_pressed(Key::F),
                 cmd && i.key_pressed(Key::G),
@@ -1030,6 +1379,7 @@ impl AzaharPdfApp {
                     || (cfg!(target_os = "macos") && cmd && i.key_pressed(Key::CloseBracket))
                     || i.pointer.button_pressed(egui::PointerButton::Extra2),
                 i.key_pressed(Key::F5),
+                !wants_kb && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)),
             )
         });
 
@@ -1038,11 +1388,17 @@ impl AzaharPdfApp {
         }
         if ctrl_w {
             if let Some(i) = self.active_tab {
-                self.close_tab(i);
+                self.request_close_tab(i);
             }
         }
         if ctrl_s && self.active_tab.is_some() {
+            self.save_active_tab();
+        }
+        if ctrl_shift_s && self.active_tab.is_some() {
             self.save_copy_active_tab();
+        }
+        if delete_key {
+            self.delete_selected_annotation();
         }
         if ctrl_p && self.active_tab.is_some() {
             self.print_active_tab(ctx);
@@ -1111,6 +1467,9 @@ impl AzaharPdfApp {
                         }
                     } else if tab.annotation_tool != AnnotationTool::None {
                         tab.annotation_tool = AnnotationTool::None;
+                        tab.shape_drag = None;
+                    } else if tab.selected_annotation.is_some() {
+                        tab.selected_annotation = None;
                     } else if tab.search_open {
                         tab.close_search();
                     } else if tab.selection.is_some() {
@@ -1183,10 +1542,12 @@ impl AzaharPdfApp {
 impl eframe::App for AzaharPdfApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.applied_dark_mode != Some(self.dark_mode) {
-            self.palette = apply_theme(&ctx, self.dark_mode);
-            self.applied_dark_mode = Some(self.dark_mode);
+        let theme_state = (self.dark_mode, self.prefs.high_contrast);
+        if self.applied_theme != Some(theme_state) {
+            self.palette = apply_theme(&ctx, self.dark_mode, self.prefs.high_contrast);
+            self.applied_theme = Some(theme_state);
         }
+        self.handle_quit_request(&ctx);
         let palette = self.palette;
 
         // Keep native window title in sync
@@ -1215,6 +1576,14 @@ impl eframe::App for AzaharPdfApp {
         self.sync_file_watcher();
         render_sign_dialog(self, &ctx, &palette);
         render_shortcuts_dialog(&mut self.shortcuts_open, &self.tr, &palette, &ctx);
+        if self.settings_open && render_settings_dialog(self, &ctx) {
+            self.save_prefs();
+        }
+        if let Some((kind, choice, dont_ask)) =
+            render_confirm_dialog(&mut self.pending_confirm, &self.tr, &palette, &ctx)
+        {
+            self.handle_confirm_choice(kind, choice, dont_ask);
+        }
         match render_password_dialog(&mut self.password_dialog, &self.tr, &palette, &ctx) {
             PasswordDialogAction::Submit {
                 path,
@@ -1285,17 +1654,27 @@ impl eframe::App for AzaharPdfApp {
     }
 }
 
-fn build_modified_pdf_bytes(tab: &DocTab) -> azahar_sign::Result<Vec<u8>> {
+/// Apply every pending change (removed annotations, form input, new annotations) to the
+/// original bytes as incremental updates.
+fn build_modified_pdf_bytes(tab: &DocTab, author: &str) -> azahar_sign::Result<Vec<u8>> {
     let mut bytes = tab.raw_bytes.clone();
+    if !tab.deleted_annotations.is_empty() {
+        bytes = remove_annotations(&bytes, &tab.deleted_annotations)?;
+    }
     if tab.has_form_changes() {
         bytes = fill_form_fields(&bytes, &tab.form_fields)?;
     }
     if !tab.annotations.is_empty() {
+        let author = author.trim();
         let mut annotations = Vec::with_capacity(tab.annotations.len());
         for annotation in &tab.annotations {
             let page = tab.doc.page_info(annotation.page_idx).map_err(|_| {
                 azahar_sign::SignError::InvalidPdf("could not read the annotated page".to_string())
             })?;
+            let point = |[x, y]: [f32; 2]| {
+                let pdf = pdf_rect_from_norm(&page, [x, y, x, y]);
+                [pdf[0], pdf[1]]
+            };
             let quads = |rects: &[[f32; 4]]| {
                 rects
                     .iter()
@@ -1318,13 +1697,7 @@ fn build_modified_pdf_bytes(tab: &DocTab) -> azahar_sign::Result<Vec<u8>> {
                     PdfAnnotationKind::StrikeOut { quads: quads(rects) }
                 }
                 PendingAnnotationKind::Ink { points } => PdfAnnotationKind::Ink {
-                    points: points
-                        .iter()
-                        .map(|&[x, y]| {
-                            let pdf = pdf_rect_from_norm(&page, [x, y, x, y]);
-                            [pdf[0], pdf[1]]
-                        })
-                        .collect(),
+                    points: points.iter().map(|&p| point(p)).collect(),
                 },
                 PendingAnnotationKind::TextNote { point, contents } => {
                     let (w_pt, h_pt) = page.size_pt();
@@ -1339,15 +1712,115 @@ fn build_modified_pdf_bytes(tab: &DocTab) -> azahar_sign::Result<Vec<u8>> {
                         contents: contents.clone(),
                     }
                 }
+                PendingAnnotationKind::Square { rect } => PdfAnnotationKind::Square {
+                    rect: pdf_rect_from_norm(&page, *rect),
+                    width: 2.0,
+                },
+                PendingAnnotationKind::Arrow { start, end } => PdfAnnotationKind::Arrow {
+                    start: point(*start),
+                    end: point(*end),
+                    width: 2.0,
+                },
+                PendingAnnotationKind::FreeText { rect, text } => PdfAnnotationKind::FreeText {
+                    rect: pdf_rect_from_norm(&page, *rect),
+                    text: text.clone(),
+                    font_size: FREE_TEXT_FONT_PT,
+                },
+                PendingAnnotationKind::Stamp {
+                    rect,
+                    stamp,
+                    label,
+                    date,
+                } => PdfAnnotationKind::Stamp {
+                    rect: pdf_rect_from_norm(&page, *rect),
+                    name: stamp.pdf_name().to_string(),
+                    label: label.clone(),
+                    subtitle: Some(if author.is_empty() {
+                        date.clone()
+                    } else {
+                        format!("{author}, {date}")
+                    }),
+                },
             };
-            annotations.push(PdfAnnotation {
-                page_index: annotation.page_idx,
-                kind,
-            });
+            let mut pdf_annotation = PdfAnnotation::new(annotation.page_idx, kind);
+            pdf_annotation.color = annotation
+                .color
+                .map(|[r, g, b]| [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0]);
+            if !author.is_empty() {
+                pdf_annotation.author = Some(author.to_string());
+            }
+            annotations.push(pdf_annotation);
         }
         bytes = add_annotations(&bytes, &annotations)?;
     }
     Ok(bytes)
+}
+
+/// Font size of new text boxes, in points (also used for the on-screen preview).
+pub const FREE_TEXT_FONT_PT: f64 = 12.0;
+
+/// Write to a sibling temporary file and rename it over `path`, so a failure never leaves a
+/// truncated PDF behind.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.pdf".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.azahar-{}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::write(&tmp, bytes)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// Render a page (with the view rotation) at `scale` px/pt, flattened on white.
+fn render_page_rgba(
+    doc: &Document,
+    page_idx: usize,
+    extra_rot: i32,
+    scale: f64,
+    max_side: u32,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let info = doc.page_info(page_idx).map_err(|e| e.to_string())?;
+    let (wpt, hpt) = info.size_pt();
+    let (eff_w, eff_h) = if extra_rot == 90 || extra_rot == 270 {
+        (hpt, wpt)
+    } else {
+        (wpt, hpt)
+    };
+    let side = ((eff_w.max(eff_h) * scale).round() as u32).clamp(16, max_side);
+    let (wpx, hpx) = azahar_engine::fit_dimensions(eff_w, eff_h, side);
+    let pix = doc
+        .render_page_size(page_idx, wpx, hpx, extra_rot)
+        .map_err(|e| e.to_string())?;
+    if pix.width == 0 || pix.height == 0 {
+        return Err("empty page".to_string());
+    }
+    let rgba = composite_page_rgba(&pix.data, ReadingMode::Day);
+    Ok((pix.width as usize, pix.height as usize, rgba))
+}
+
+fn encode_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_pixel_dims(Some(png::PixelDimensions {
+        xppu: 7874, // 200 dpi
+        yppu: 7874,
+        unit: png::Unit::Meter,
+    }));
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
 }
 
 fn is_pdf_path(path: &Path) -> bool {

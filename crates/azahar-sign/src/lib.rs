@@ -4,13 +4,20 @@
 
 pub mod pkcs12;
 pub mod annotations;
+pub mod attachments;
+pub mod layers;
 pub mod forms;
 pub mod sign;
 pub mod verify;
 
 pub use pkcs12::{generate_test_p12, load_pkcs12, SigningIdentity};
-pub use annotations::{add_annotations, PdfAnnotation, PdfAnnotationKind};
-pub use forms::fill_form_fields;
+pub use annotations::{
+    add_annotations, list_annotations, remove_annotations, ExistingAnnotation, PdfAnnotation,
+    PdfAnnotationKind,
+};
+pub use attachments::{list_attachments, read_attachment, PdfAttachment};
+pub use forms::{fill_form_fields, form_field_meta, form_value_is_empty, FormFieldMeta};
+pub use layers::{apply_layer_visibility, list_layers, PdfLayer};
 pub use sign::{sign_pdf, SignOptions, SignatureSubFilter, VisibleSignatureRect};
 pub use verify::{verify_pdf, SignatureInfo, SignatureStatus, VerifyReport};
 

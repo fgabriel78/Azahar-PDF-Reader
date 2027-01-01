@@ -6,7 +6,7 @@ use azahar_i18n::TextKey;
 use azahar_sign::SignatureStatus;
 
 use crate::app::AzaharPdfApp;
-use crate::document_tab::{format_bytes, CacheKey, SigSummaryKind};
+use crate::document_tab::{format_bytes, CacheKey, DocTab, PendingAnnotationKind, SigSummaryKind};
 use crate::icons::{icon_button, paint_icon, rail_button, Icon};
 use crate::outline::OutlineItem;
 use crate::theme::{font_regular, font_semibold, rich_regular, rich_semibold, AppPalette, ReadingMode};
@@ -18,6 +18,17 @@ pub enum SidebarTab {
     Signatures,
     Properties,
     Search,
+    Comments,
+    Attachments,
+    Layers,
+}
+
+/// Deferred sidebar actions that need the whole app.
+enum SidebarAction {
+    DeleteExisting(usize, azahar_engine::ObjRef),
+    RebuildView,
+    OpenAttachment(usize),
+    SaveAttachment(usize),
 }
 
 pub fn render_left_rail_and_sidebar(
@@ -38,6 +49,17 @@ pub fn render_left_rail_and_sidebar(
         }
     });
 
+    let (has_attachments, has_layers) = app
+        .active_tab
+        .and_then(|i| app.tabs.get_mut(i))
+        .map(|tab| (!tab.attachments().is_empty(), !tab.layers.is_empty()))
+        .unwrap_or((false, false));
+    if (app.sidebar_tab == SidebarTab::Attachments && !has_attachments)
+        || (app.sidebar_tab == SidebarTab::Layers && !has_layers)
+    {
+        app.sidebar_tab = SidebarTab::Thumbnails;
+    }
+
     // Far-left navigation icon rail (44px wide)
     egui::Panel::left("nav_rail")
         .resizable(false)
@@ -51,13 +73,28 @@ pub fn render_left_rail_and_sidebar(
         .show(root_ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                for (st, icon, tip_key, dot) in [
+                let mut entries = vec![
                     (SidebarTab::Thumbnails, Icon::Thumbnails, TextKey::TabThumbnails, None),
                     (SidebarTab::Bookmarks, Icon::Bookmarks, TextKey::TabBookmarks, None),
+                    (SidebarTab::Comments, Icon::Comments, TextKey::TabComments, None),
+                ];
+                if has_attachments {
+                    entries.push((
+                        SidebarTab::Attachments,
+                        Icon::Paperclip,
+                        TextKey::TabAttachments,
+                        Some(palette.accent),
+                    ));
+                }
+                if has_layers {
+                    entries.push((SidebarTab::Layers, Icon::Layers, TextKey::TabLayers, None));
+                }
+                entries.extend([
                     (SidebarTab::Signatures, Icon::Signatures, TextKey::TabSignatures, sig_dot),
                     (SidebarTab::Properties, Icon::Info, TextKey::TabProperties, None),
                     (SidebarTab::Search, Icon::Search, TextKey::TabSearchResults, None),
-                ] {
+                ]);
+                for (st, icon, tip_key, dot) in entries {
                     let active = app.show_sidebar && app.sidebar_tab == st;
                     if rail_button(ui, palette, icon, app.tr.t(tip_key), active, dot).clicked() {
                         if active {
@@ -78,6 +115,7 @@ pub fn render_left_rail_and_sidebar(
     let mut close_drawer = false;
     let mut open_sign = false;
     let mut open_search = false;
+    let mut action: Option<SidebarAction> = None;
     let mut render_requests: Vec<(u64, std::sync::Arc<azahar_engine::Document>, CacheKey, u32)> =
         Vec::new();
 
@@ -98,6 +136,9 @@ pub fn render_left_rail_and_sidebar(
                 SidebarTab::Signatures => TextKey::TabSignatures,
                 SidebarTab::Properties => TextKey::TabProperties,
                 SidebarTab::Search => TextKey::TabSearchResults,
+                SidebarTab::Comments => TextKey::TabComments,
+                SidebarTab::Attachments => TextKey::TabAttachments,
+                SidebarTab::Layers => TextKey::TabLayers,
             };
             egui::Frame::default()
                 .fill(palette.surface_subtle)
@@ -151,6 +192,15 @@ pub fn render_left_rail_and_sidebar(
                         open_search = true;
                     }
                 }
+                SidebarTab::Comments => {
+                    action = render_comments(tab, ui, palette, &app.tr);
+                }
+                SidebarTab::Attachments => {
+                    action = render_attachments(tab, ui, palette, &app.tr);
+                }
+                SidebarTab::Layers => {
+                    action = render_layers(tab, ui, palette, &app.tr);
+                }
             }
         });
 
@@ -159,6 +209,16 @@ pub fn render_left_rail_and_sidebar(
     }
     if close_drawer {
         app.show_sidebar = false;
+    }
+    if let (Some(action), Some(idx)) = (action, app.active_tab) {
+        match action {
+            SidebarAction::DeleteExisting(page, obj) => {
+                app.delete_existing_annotation(idx, page, obj)
+            }
+            SidebarAction::RebuildView => app.rebuild_tab_view(idx),
+            SidebarAction::OpenAttachment(i) => app.request_open_attachment(idx, i),
+            SidebarAction::SaveAttachment(i) => app.save_attachment(idx, i),
+        }
     }
     if open_search {
         if let Some(tab) = app.active_tab.and_then(|i| app.tabs.get_mut(i)) {
@@ -796,4 +856,338 @@ fn render_signatures(
         tab.jump_to_page(p);
     }
     sign_clicked
+}
+
+fn sidebar_empty_state(ui: &mut egui::Ui, palette: &AppPalette, icon: Icon, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(36.0);
+        let (ir, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        paint_icon(ui.painter(), ir, icon, palette.text_muted.linear_multiply(0.5));
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(rich_regular(text, 13.0, palette.text_muted)).wrap());
+    });
+}
+
+fn pending_kind_key(kind: &PendingAnnotationKind) -> TextKey {
+    match kind {
+        PendingAnnotationKind::Highlight { .. } => TextKey::AnnotationHighlight,
+        PendingAnnotationKind::Underline { .. } => TextKey::AnnotationUnderline,
+        PendingAnnotationKind::StrikeOut { .. } => TextKey::AnnotationStrikeOut,
+        PendingAnnotationKind::Ink { .. } => TextKey::AnnotationFreehand,
+        PendingAnnotationKind::TextNote { .. } => TextKey::AnnotationTextNote,
+        PendingAnnotationKind::Square { .. } => TextKey::AnnotationRect,
+        PendingAnnotationKind::Arrow { .. } => TextKey::AnnotationArrow,
+        PendingAnnotationKind::FreeText { .. } => TextKey::AnnotationTextBox,
+        PendingAnnotationKind::Stamp { .. } => TextKey::AnnotationStamp,
+    }
+}
+
+fn existing_kind_label(tr: &azahar_i18n::Translator, subtype: &str) -> String {
+    let key = match subtype {
+        "Highlight" => TextKey::AnnotationHighlight,
+        "Underline" => TextKey::AnnotationUnderline,
+        "StrikeOut" => TextKey::AnnotationStrikeOut,
+        "Ink" => TextKey::AnnotationFreehand,
+        "Text" => TextKey::AnnotationTextNote,
+        "Square" => TextKey::AnnotationRect,
+        "Line" => TextKey::AnnotationArrow,
+        "FreeText" => TextKey::AnnotationTextBox,
+        "Stamp" => TextKey::AnnotationStamp,
+        other => return other.to_string(),
+    };
+    tr.t(key).to_string()
+}
+
+/// Format a PDF date (`D:YYYYMMDDHHmmSS...`) as `DD/MM/YYYY HH:mm`.
+fn format_pdf_date(raw: &str) -> String {
+    let d = raw.trim().trim_start_matches("D:");
+    let digits: String = d.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 8 {
+        let mut out = format!("{}/{}/{}", &digits[6..8], &digits[4..6], &digits[0..4]);
+        if digits.len() >= 12 {
+            out.push_str(&format!(" {}:{}", &digits[8..10], &digits[10..12]));
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Jump to a page and centre an (unrotated) normalized rectangle on screen.
+fn jump_to_rect(tab: &mut DocTab, page: usize, rect: Option<[f32; 4]>) {
+    tab.go_to_page(page);
+    if let Some(r) = rect {
+        let d = azahar_engine::rotate_norm_rect(r, tab.extra_rot);
+        tab.pending_scroll_to_point = Some((page, [(d[0] + d[2]) * 0.5, (d[1] + d[3]) * 0.5]));
+    }
+}
+
+struct CommentRow {
+    pending_index: Option<usize>,
+    existing: Option<(usize, Option<azahar_engine::ObjRef>)>,
+    page: usize,
+    rect: Option<[f32; 4]>,
+    kind: String,
+    author: Option<String>,
+    date: Option<String>,
+    text: Option<String>,
+    color: Color32,
+}
+
+fn render_comments(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tr: &azahar_i18n::Translator,
+) -> Option<SidebarAction> {
+    let existing = tab.existing_annotations();
+    let mut rows: Vec<CommentRow> = Vec::new();
+    for (i, a) in tab.annotations.iter().enumerate() {
+        let c = a.effective_color();
+        rows.push(CommentRow {
+            pending_index: Some(i),
+            existing: None,
+            page: a.page_idx,
+            rect: a.bounds(),
+            kind: tr.t(pending_kind_key(&a.kind)).to_string(),
+            author: None,
+            date: None,
+            text: a.summary_text().map(str::to_string),
+            color: Color32::from_rgb(c[0], c[1], c[2]),
+        });
+    }
+    for a in existing.iter() {
+        rows.push(CommentRow {
+            pending_index: None,
+            existing: Some((a.page_index, a.obj_ref)),
+            page: a.page_index,
+            rect: a.rect,
+            kind: existing_kind_label(tr, &a.subtype),
+            author: a.author.clone(),
+            date: a.modified.as_deref().map(format_pdf_date),
+            text: a.contents.clone(),
+            color: palette.text_muted,
+        });
+    }
+    rows.sort_by_key(|r| (r.page, r.pending_index.is_some()));
+
+    if rows.is_empty() {
+        sidebar_empty_state(ui, palette, Icon::Comments, tr.t(TextKey::CommentsEmpty));
+        return None;
+    }
+
+    let filter_id = egui::Id::unique(("comments_filter", tab.id));
+    let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+    egui::Frame::default()
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text(tr.t(TextKey::CommentsFilter))
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+            }
+        });
+    let needle = filter.trim().to_lowercase();
+    if !needle.is_empty() {
+        rows.retain(|r| {
+            [Some(&r.kind), r.author.as_ref(), r.text.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|s| s.to_lowercase().contains(&needle))
+        });
+    }
+
+    let mut action = None;
+    let mut select: Option<(usize, Option<[f32; 4]>, Option<usize>)> = None;
+    let mut delete_pending: Option<usize> = None;
+    let unsaved = tr.t(TextKey::CommentsUnsaved);
+    let delete_tip = tr.t(TextKey::AnnotationDelete);
+    egui::ScrollArea::vertical()
+        .id_salt(("comments_scroll", tab.id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (row_i, r) in rows.iter().enumerate() {
+                let selected =
+                    r.pending_index.is_some() && r.pending_index == tab.selected_annotation;
+                let frame = egui::Frame::default()
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .outer_margin(Margin::symmetric(6, 2))
+                    .corner_radius(CornerRadius::same(5))
+                    .fill(if selected { palette.accent_soft } else { Color32::TRANSPARENT });
+                let inner = frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, r.color);
+                        ui.label(rich_semibold(&r.kind, 12.0, palette.text));
+                        ui.label(rich_regular(
+                            tr.t_fmt(TextKey::SearchResultPage, &[("page", &tab.page_label(r.page))]),
+                            11.0,
+                            palette.text_muted,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let can_delete = r.pending_index.is_some()
+                                || r.existing.is_some_and(|(_, o)| o.is_some());
+                            if can_delete
+                                && icon_button(ui, palette, Icon::Eraser, 18.0, false, true, delete_tip)
+                                    .clicked()
+                            {
+                                if let Some(i) = r.pending_index {
+                                    delete_pending = Some(i);
+                                } else if let Some((page, Some(obj))) = r.existing {
+                                    action = Some(SidebarAction::DeleteExisting(page, obj));
+                                }
+                            }
+                            if r.pending_index.is_some() {
+                                ui.label(rich_regular(unsaved, 10.5, palette.status_warn));
+                            }
+                        });
+                    });
+                    let meta: Vec<&str> = [r.author.as_deref(), r.date.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    if !meta.is_empty() {
+                        ui.label(rich_regular(meta.join(" · "), 11.0, palette.text_muted));
+                    }
+                    if let Some(text) = r.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                        ui.add(egui::Label::new(rich_regular(text, 12.0, palette.text)).wrap());
+                    }
+                });
+                let resp = ui.interact(
+                    inner.response.rect,
+                    egui::Id::unique(("comment_row", tab.id, row_i)),
+                    Sense::click(),
+                );
+                if resp.hovered() && !selected {
+                    ui.painter().rect_stroke(
+                        inner.response.rect,
+                        CornerRadius::same(5),
+                        Stroke::new(1.0_f32, palette.border),
+                        StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    select = Some((r.page, r.rect, r.pending_index));
+                }
+            }
+        });
+
+    if let Some(i) = delete_pending {
+        tab.remove_pending_annotation(i);
+    } else if let Some((page, rect, pending)) = select {
+        tab.selected_annotation = pending;
+        jump_to_rect(tab, page, rect);
+    }
+    action
+}
+
+fn render_attachments(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tr: &azahar_i18n::Translator,
+) -> Option<SidebarAction> {
+    let list = tab.attachments();
+    if list.is_empty() {
+        sidebar_empty_state(ui, palette, Icon::Paperclip, tr.t(TextKey::AttachmentsEmpty));
+        return None;
+    }
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("attachments_scroll", tab.id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, att) in list.iter().enumerate() {
+                egui::Frame::default()
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .outer_margin(Margin::symmetric(6, 2))
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, Icon::Paperclip, palette.text_muted);
+                            ui.add(
+                                egui::Label::new(rich_semibold(&att.name, 12.0, palette.text))
+                                    .truncate(),
+                            );
+                        });
+                        let mut meta = Vec::new();
+                        if let Some(size) = att.size {
+                            meta.push(format_bytes(size));
+                        }
+                        if let Some(p) = att.page_index {
+                            meta.push(tr.t_fmt(
+                                TextKey::SearchResultPage,
+                                &[("page", &tab.page_label(p))],
+                            ));
+                        }
+                        if !meta.is_empty() {
+                            ui.label(rich_regular(meta.join(" · "), 11.0, palette.text_muted));
+                        }
+                        if let Some(desc) = att.description.as_deref().filter(|d| !d.is_empty()) {
+                            ui.add(egui::Label::new(rich_regular(desc, 11.5, palette.text)).wrap());
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button(tr.t(TextKey::ConfirmOpen)).clicked() {
+                                action = Some(SidebarAction::OpenAttachment(i));
+                            }
+                            if ui.small_button(tr.t(TextKey::AttachmentSaveAs)).clicked() {
+                                action = Some(SidebarAction::SaveAttachment(i));
+                            }
+                        });
+                    });
+            }
+        });
+    action
+}
+
+fn render_layers(
+    tab: &mut DocTab,
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tr: &azahar_i18n::Translator,
+) -> Option<SidebarAction> {
+    if tab.layers.is_empty() {
+        sidebar_empty_state(ui, palette, Icon::Layers, tr.t(TextKey::LayersEmpty));
+        return None;
+    }
+    let mut changed = false;
+    egui::Frame::default()
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(rich_regular(tr.t(TextKey::LayersHint), 11.5, palette.text_muted))
+                    .wrap(),
+            );
+        });
+    egui::ScrollArea::vertical()
+        .id_salt(("layers_scroll", tab.id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::default()
+                .inner_margin(Margin::symmetric(12, 0))
+                .show(ui, |ui| {
+                    for layer in tab.layers.iter_mut() {
+                        ui.horizontal(|ui| {
+                            let icon = if layer.visible { Icon::Eye } else { Icon::EyeOff };
+                            let col = if layer.visible { palette.text } else { palette.text_muted };
+                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, icon, col);
+                            if ui
+                                .checkbox(&mut layer.visible, rich_regular(&layer.layer.name, 12.5, col))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+        });
+    changed.then_some(SidebarAction::RebuildView)
 }

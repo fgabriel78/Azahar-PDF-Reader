@@ -5,7 +5,10 @@ use eframe::egui::{
 use azahar_i18n::{Language, TextKey};
 
 use crate::app::AzaharPdfApp;
-use crate::document_tab::{AnnotationTool, LayoutMode, PendingAnnotation, PendingAnnotationKind, SigSummaryKind};
+use crate::document_tab::{
+    AnnotationTool, DocTab, LayoutMode, PendingAnnotation, PendingAnnotationKind, SigSummaryKind,
+    StampKind, ANNOTATION_COLORS,
+};
 use crate::icons::{icon_button, paint_icon, ribbon_button, ribbon_divider, Icon};
 use crate::sidebar::SidebarTab;
 use crate::theme::{
@@ -332,7 +335,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
         app.active_tab = Some(i);
     }
     if let Some(i) = close_tab {
-        app.close_tab(i);
+        app.request_close_tab(i);
     }
     if open_new {
         app.prompt_open_file(false);
@@ -429,6 +432,19 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                         app.ribbon_collapsed = !app.ribbon_collapsed;
                         app.save_prefs();
                     }
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::Settings,
+                        22.0,
+                        app.settings_open,
+                        true,
+                        app.tr.t(TextKey::SettingsTitle),
+                    )
+                    .clicked()
+                    {
+                        app.settings_open = true;
+                    }
                 });
             });
         });
@@ -437,8 +453,12 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
     let mut ribbon_open = false;
     let mut ribbon_save = false;
     let mut ribbon_print = false;
-    let mut ribbon_save_annotations = false;
-    let mut ribbon_save_forms = false;
+    let mut ribbon_save_copy = false;
+    let mut ribbon_email = false;
+    let mut ribbon_reveal = false;
+    let mut ribbon_export_page = false;
+    let mut ribbon_undo = false;
+    let mut ribbon_delete_annotation = false;
     let mut ribbon_copy = false;
     let mut ribbon_sign = false;
     let mut ribbon_verify = false;
@@ -489,13 +509,25 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                     ui,
                                     palette,
                                     Icon::Save,
+                                    app.tr.t(TextKey::ToolSave),
+                                    false,
+                                    tab.has_unsaved_changes(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
                                     app.tr.t(TextKey::ToolSaveCopy),
                                     false,
                                     true,
                                 )
                                 .clicked()
                                 {
-                                    ribbon_save = true;
+                                    ribbon_save_copy = true;
                                 }
                                 if ribbon_button(
                                     ui,
@@ -508,6 +540,30 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                                 {
                                     ribbon_print = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Mail,
+                                    app.tr.t(TextKey::ToolEmail),
+                                    false,
+                                    tab.path.is_some(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_email = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Reveal,
+                                    app.tr.t(TextKey::ToolReveal),
+                                    false,
+                                    tab.path.is_some(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_reveal = true;
                                 }
                                 ribbon_divider(ui, palette);
 
@@ -535,6 +591,14 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 {
                                     tab.hand_tool = true;
                                 }
+                                tool_toggle_button(
+                                    ui,
+                                    palette,
+                                    tab,
+                                    Icon::Camera,
+                                    app.tr.t(TextKey::ToolSnapshot),
+                                    AnnotationTool::Snapshot,
+                                );
                                 let has_sel = tab.selected_text().is_some();
                                 if ribbon_button(
                                     ui,
@@ -623,6 +687,14 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 {
                                     tab.set_zoom(tab.zoom_pct.saturating_add(25));
                                 }
+                                tool_toggle_button(
+                                    ui,
+                                    palette,
+                                    tab,
+                                    Icon::ZoomArea,
+                                    app.tr.t(TextKey::ToolZoomArea),
+                                    AnnotationTool::ZoomArea,
+                                );
                                 if ribbon_button(
                                     ui,
                                     palette,
@@ -825,6 +897,18 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 if ribbon_button(
                                     ui,
                                     palette,
+                                    Icon::Camera,
+                                    app.tr.t(TextKey::ToolExportPage),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_export_page = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
                                     Icon::Sidebar,
                                     app.tr.t(TextKey::ToolbarSidebar),
                                     app.show_sidebar,
@@ -855,10 +939,13 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                                 {
                                     if let Some((page_idx, rects)) = selection.clone() {
-                                        tab.add_annotation(PendingAnnotation {
-                                            page_idx,
-                                            kind: PendingAnnotationKind::Highlight { rects },
-                                        });
+                                        tab.add_annotation(
+                                            PendingAnnotation::new(
+                                                page_idx,
+                                                PendingAnnotationKind::Highlight { rects },
+                                            )
+                                            .with_color(tab.annotation_color),
+                                        );
                                         tab.selection = None;
                                     }
                                 }
@@ -873,10 +960,13 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                                 {
                                     if let Some((page_idx, rects)) = selection.clone() {
-                                        tab.add_annotation(PendingAnnotation {
-                                            page_idx,
-                                            kind: PendingAnnotationKind::Underline { rects },
-                                        });
+                                        tab.add_annotation(
+                                            PendingAnnotation::new(
+                                                page_idx,
+                                                PendingAnnotationKind::Underline { rects },
+                                            )
+                                            .with_color(tab.annotation_color),
+                                        );
                                         tab.selection = None;
                                     }
                                 }
@@ -891,50 +981,86 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 .clicked()
                                 {
                                     if let Some((page_idx, rects)) = selection {
-                                        tab.add_annotation(PendingAnnotation {
-                                            page_idx,
-                                            kind: PendingAnnotationKind::StrikeOut { rects },
-                                        });
+                                        tab.add_annotation(
+                                            PendingAnnotation::new(
+                                                page_idx,
+                                                PendingAnnotationKind::StrikeOut { rects },
+                                            )
+                                            .with_color(tab.annotation_color),
+                                        );
                                         tab.selection = None;
                                     }
                                 }
                                 ribbon_divider(ui, palette);
-                                let ink_active = tab.annotation_tool == AnnotationTool::Ink;
-                                if ribbon_button(
+                                tool_toggle_button(
                                     ui,
                                     palette,
+                                    tab,
                                     Icon::Sign,
                                     app.tr.t(TextKey::AnnotationFreehand),
-                                    ink_active,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    tab.annotation_tool = if ink_active {
-                                        AnnotationTool::None
-                                    } else {
-                                        AnnotationTool::Ink
-                                    };
-                                    tab.hand_tool = false;
-                                }
-                                let note_active = tab.annotation_tool == AnnotationTool::TextNote;
-                                if ribbon_button(
+                                    AnnotationTool::Ink,
+                                );
+                                tool_toggle_button(
                                     ui,
                                     palette,
+                                    tab,
                                     Icon::TextNote,
                                     app.tr.t(TextKey::AnnotationTextNote),
-                                    note_active,
+                                    AnnotationTool::TextNote,
+                                );
+                                tool_toggle_button(
+                                    ui,
+                                    palette,
+                                    tab,
+                                    Icon::TextBox,
+                                    app.tr.t(TextKey::AnnotationTextBox),
+                                    AnnotationTool::FreeText,
+                                );
+                                tool_toggle_button(
+                                    ui,
+                                    palette,
+                                    tab,
+                                    Icon::Square,
+                                    app.tr.t(TextKey::AnnotationRect),
+                                    AnnotationTool::Rect,
+                                );
+                                tool_toggle_button(
+                                    ui,
+                                    palette,
+                                    tab,
+                                    Icon::Arrow,
+                                    app.tr.t(TextKey::AnnotationArrow),
+                                    AnnotationTool::Arrow,
+                                );
+                                let stamp_active =
+                                    matches!(tab.annotation_tool, AnnotationTool::Stamp(_));
+                                let stamp_resp = ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Stamp,
+                                    app.tr.t(TextKey::AnnotationStamp),
+                                    stamp_active,
                                     true,
-                                )
-                                .clicked()
-                                {
-                                    tab.annotation_tool = if note_active {
-                                        AnnotationTool::None
-                                    } else {
-                                        AnnotationTool::TextNote
-                                    };
-                                    tab.hand_tool = false;
-                                }
+                                );
+                                egui::Popup::menu(&stamp_resp).show(|ui| {
+                                    for kind in StampKind::ALL {
+                                        let selected =
+                                            tab.annotation_tool == AnnotationTool::Stamp(kind);
+                                        let c = kind.color();
+                                        let text = egui::RichText::new(
+                                            app.tr.t(kind.text_key()).to_uppercase(),
+                                        )
+                                        .color(Color32::from_rgb(c[0], c[1], c[2]))
+                                        .strong();
+                                        if ui.selectable_label(selected, text).clicked() {
+                                            tab.annotation_tool = AnnotationTool::Stamp(kind);
+                                            tab.hand_tool = false;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ribbon_divider(ui, palette);
+                                color_swatches(ui, palette, tab, app.tr.t(TextKey::AnnotationColor));
                                 ribbon_divider(ui, palette);
                                 if ribbon_button(
                                     ui,
@@ -946,20 +1072,44 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 )
                                 .clicked()
                                 {
-                                    tab.annotations.pop();
-                                    tab.annotations_saved = false;
+                                    ribbon_undo = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Eraser,
+                                    app.tr.t(TextKey::AnnotationDelete),
+                                    false,
+                                    tab.selected_annotation.is_some(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_delete_annotation = true;
+                                }
+                                ribbon_divider(ui, palette);
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
+                                    app.tr.t(TextKey::ToolSave),
+                                    false,
+                                    tab.has_unsaved_changes(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save = true;
                                 }
                                 if ribbon_button(
                                     ui,
                                     palette,
                                     Icon::Save,
-                                    app.tr.t(TextKey::AnnotationSaveCopy),
+                                    app.tr.t(TextKey::ToolSaveCopy),
                                     false,
-                                    !tab.annotations.is_empty() && !tab.annotations_saved,
+                                    true,
                                 )
                                 .clicked()
                                 {
-                                    ribbon_save_annotations = true;
+                                    ribbon_save_copy = true;
                                 }
                             }
                             RibbonTab::Fill => {
@@ -967,13 +1117,37 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                     ui,
                                     palette,
                                     Icon::Save,
+                                    app.tr.t(TextKey::ToolSave),
+                                    false,
+                                    tab.has_unsaved_changes(),
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Save,
                                     app.tr.t(TextKey::FormSaveCopy),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ribbon_save_copy = true;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Eraser,
+                                    app.tr.t(TextKey::FormClear),
                                     false,
                                     tab.has_form_changes(),
                                 )
                                 .clicked()
                                 {
-                                    ribbon_save_forms = true;
+                                    tab.reset_form();
                                 }
                                 ribbon_divider(ui, palette);
                                 ui.label(rich_regular(
@@ -1029,7 +1203,7 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
                                 )
                                 .clicked()
                                 {
-                                    ribbon_save = true;
+                                    ribbon_save_copy = true;
                                 }
                                 if ribbon_button(
                                     ui,
@@ -1094,13 +1268,29 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
         app.prompt_open_file(false);
     }
     if ribbon_save {
+        app.save_active_tab();
+    }
+    if ribbon_save_copy {
         app.save_copy_active_tab();
     }
-    if ribbon_save_annotations {
-        app.save_annotated_copy_active_tab();
+    if ribbon_email {
+        app.email_active_tab();
     }
-    if ribbon_save_forms {
-        app.save_filled_form_copy_active_tab();
+    if ribbon_reveal {
+        app.reveal_active_tab();
+    }
+    if ribbon_export_page {
+        if let Some(page) = app.active_tab.and_then(|i| app.tabs.get(i).map(|t| t.current_page)) {
+            app.export_page_png(&ctx, page);
+        }
+    }
+    if ribbon_undo {
+        if let Some(idx) = app.active_tab {
+            app.undo_annotation(idx);
+        }
+    }
+    if ribbon_delete_annotation {
+        app.delete_selected_annotation();
     }
     if ribbon_print {
         app.print_active_tab(&ctx);
@@ -1433,6 +1623,69 @@ pub fn render_top_chrome(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette
 }
 
 /// Small on/off pill used for the search options (case, whole word, accents).
+/// Ribbon button that toggles an annotation/tool mode on the active tab.
+fn tool_toggle_button(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    tab: &mut DocTab,
+    icon: Icon,
+    label: &str,
+    tool: AnnotationTool,
+) {
+    let active = tab.annotation_tool == tool;
+    if ribbon_button(ui, palette, icon, label, active, true).clicked() {
+        tab.annotation_tool = if active { AnnotationTool::None } else { tool };
+        tab.shape_drag = None;
+        tab.hand_tool = false;
+    }
+}
+
+/// Colour picker for new annotations; recolours the selected annotation when there is one.
+fn color_swatches(ui: &mut egui::Ui, palette: &AppPalette, tab: &mut DocTab, label: &str) {
+    let selected = tab
+        .selected_annotation
+        .and_then(|i| tab.annotations.get(i))
+        .filter(|a| a.supports_color())
+        .map(|a| a.effective_color());
+    let current = selected.or(tab.annotation_color);
+    ui.vertical(|ui| {
+        ui.add_space(4.0);
+        ui.label(rich_regular(label, 11.0, palette.text_muted));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for c in ANNOTATION_COLORS {
+                let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                let col = Color32::from_rgb(c[0], c[1], c[2]);
+                let is_current = current == Some(c);
+                ui.painter().circle_filled(rect.center(), 7.0, col);
+                let ring = if is_current {
+                    Stroke::new(2.0_f32, palette.accent)
+                } else if resp.hovered() {
+                    Stroke::new(1.5_f32, palette.text_muted)
+                } else {
+                    Stroke::new(1.0_f32, palette.border)
+                };
+                ui.painter().circle_stroke(rect.center(), 8.5, ring);
+                let name = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, true, is_current, &name)
+                });
+                if resp.on_hover_text(&name).clicked() {
+                    if let Some(a) = tab
+                        .selected_annotation
+                        .and_then(|i| tab.annotations.get_mut(i))
+                        .filter(|a| a.supports_color())
+                    {
+                        a.color = Some(c);
+                        tab.changes_saved = false;
+                    }
+                    tab.annotation_color = Some(c);
+                }
+            }
+        });
+    });
+}
+
 fn search_toggle(ui: &mut egui::Ui, palette: &AppPalette, label: &str, value: &mut bool, tip: &str) {
     let on = *value;
     let btn = egui::Button::new(rich_semibold(

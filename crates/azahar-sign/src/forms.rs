@@ -433,7 +433,7 @@ fn render_listbox_ap(
     }
 }
 
-fn approx_text_width(text: &str, fs: f32) -> f32 {
+pub(crate) fn approx_text_width(text: &str, fs: f32) -> f32 {
     let mut units = 0.0_f32;
     for ch in text.chars() {
         let w = match ch {
@@ -457,7 +457,7 @@ fn aligned_x(pad: f32, inner_w: f32, text_w: f32, alignment: u8) -> f32 {
     }
 }
 
-fn wrap_lines(text: &str, max_w: f32, fs: f32) -> Vec<String> {
+pub(crate) fn wrap_lines(text: &str, max_w: f32, fs: f32) -> Vec<String> {
     let mut out = Vec::new();
     let max_w = max_w.max(fs);
     for raw_line in text.split('\n') {
@@ -521,7 +521,7 @@ fn char_to_winansi(ch: char) -> u8 {
     }
 }
 
-fn encode_winansi_literal(text: &str) -> String {
+pub(crate) fn encode_winansi_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let b = char_to_winansi(ch);
@@ -534,6 +534,82 @@ fn encode_winansi_literal(text: &str) -> String {
         }
     }
     out
+}
+
+/// Field properties not exposed by the engine's `FormField`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormFieldMeta {
+    /// `/Ff` bit 2 (`Required`), inherited through `/Parent`.
+    pub required: bool,
+    /// Value that "reset form" should restore: `/DV` (inherited) or an empty value.
+    pub default_value: FormFieldValue,
+}
+
+/// Read the required flag and default value for each field (same order as `fields`).
+pub fn form_field_meta(doc: &Document, fields: &[FormField]) -> Vec<FormFieldMeta> {
+    fields
+        .iter()
+        .map(|field| {
+            let mut flags: Option<i64> = None;
+            let mut dv: Option<PdfObject> = None;
+            let mut current = doc.get_object(field.object_ref).ok();
+            for _ in 0..16 {
+                let Some(node) = current.take() else { break };
+                if flags.is_none() {
+                    flags = node
+                        .dict_get("Ff")
+                        .and_then(|v| doc.resolve(v).ok())
+                        .and_then(|v| v.as_int());
+                }
+                if dv.is_none() {
+                    dv = node.dict_get("DV").and_then(|v| doc.resolve(v).ok());
+                }
+                if flags.is_some() && dv.is_some() {
+                    break;
+                }
+                current = node.dict_get("Parent").and_then(|p| doc.resolve(p).ok());
+            }
+            FormFieldMeta {
+                required: flags.unwrap_or(0) & 0x2 != 0,
+                default_value: default_from_dv(&field.value, dv.as_ref()),
+            }
+        })
+        .collect()
+}
+
+fn default_from_dv(current: &FormFieldValue, dv: Option<&PdfObject>) -> FormFieldValue {
+    let text = |obj: &PdfObject| -> Option<String> {
+        obj.as_text_string()
+            .or_else(|| obj.as_name().map(str::to_owned))
+    };
+    match current {
+        FormFieldValue::Text(_) => {
+            FormFieldValue::Text(dv.and_then(text).unwrap_or_default())
+        }
+        FormFieldValue::CheckBox(_) => FormFieldValue::CheckBox(
+            dv.and_then(|v| v.as_name()).is_some_and(|n| n != "Off"),
+        ),
+        FormFieldValue::Radio(_) => FormFieldValue::Radio(
+            dv.and_then(|v| v.as_name())
+                .filter(|n| *n != "Off")
+                .map(str::to_owned),
+        ),
+        FormFieldValue::Choice(_) => FormFieldValue::Choice(match dv {
+            Some(PdfObject::Array(items)) => items.iter().filter_map(text).collect(),
+            Some(other) => text(other).into_iter().collect(),
+            None => Vec::new(),
+        }),
+    }
+}
+
+/// True if a value counts as "filled" for required-field validation.
+pub fn form_value_is_empty(value: &FormFieldValue) -> bool {
+    match value {
+        FormFieldValue::Text(s) => s.trim().is_empty(),
+        FormFieldValue::CheckBox(checked) => !checked,
+        FormFieldValue::Radio(choice) => choice.is_none(),
+        FormFieldValue::Choice(items) => items.iter().all(|s| s.trim().is_empty()),
+    }
 }
 
 #[cfg(test)]

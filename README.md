@@ -55,12 +55,17 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
   - Page labels (`/PageLabels`): roman numerals and prefixed labels appear in the page box, the thumbnails, and go-to-page input.
   - Open documents reload automatically when the file changes on disk, keeping the page and zoom; unsaved annotations or form input are never discarded without asking (`F5` reloads manually).
   - Search with match case, whole words and ignore accents options, plus a sidebar list of every match with its surrounding text.
+  - Annotations: highlight, underline, strike-out, freehand, sticky notes, text boxes, rectangles, arrows and stamps (Approved, Reviewed, Confidential…) with a colour palette and a configurable author. Pending annotations can be selected, moved, recoloured and deleted; existing ones can be deleted too.
+  - Comments sidebar listing every annotation (author, date, text) with a filter and jump-to; embedded attachments sidebar (open or save, with a safety prompt and executables only saveable); optional content (layers) sidebar to show/hide layers.
+  - `Save` writes changes (annotations, deletions, form input) back to the file atomically; `Save copy` writes elsewhere. Required form fields are checked before saving, forms can be reset, and closing a tab or the app with unsaved changes asks first.
+  - Snapshot tool (copy an area or page as an image), export page as PNG, zoom-to-area tool, email the document (system mail client) and show it in the file manager.
+  - External links ask for confirmation before opening (configurable). Preferences dialog: default zoom on open, annotation author, high-contrast mode and link confirmation. Screen-reader labels and keyboard focus rings on toolbar buttons.
   - Keyboard shortcuts (`Cmd` replaces `Ctrl` on macOS); press `F1` or the keyboard button in the top bar to see them in the app:
 
     | Shortcut | Action |
     | --- | --- |
     | `Ctrl+O` / `Ctrl+W` | Open a PDF / close the current tab |
-    | `Ctrl+S` / `Ctrl+P` | Save a copy / print |
+    | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+P` | Save / save a copy / print |
     | `Ctrl+F`, `F3` / `Shift+F3` | Find in document, next / previous match |
     | `Ctrl+G` | Go to page |
     | `Ctrl+A` / `Ctrl+C` | Select all text on the page / copy selection |
@@ -68,6 +73,8 @@ Lightweight, cross-platform PDF reader (Windows, macOS, Linux) written in **pure
     | `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl`+scroll wheel | Zoom in / out / actual size, smooth zoom |
     | `PgDn` / `PgUp`, `→` / `←` | Next / previous page |
     | `Home` / `End` | First / last page |
+    | `↑` / `↓` | Scroll the page |
+    | `Del` / `⌫` | Delete the selected annotation |
     | `Alt+←` / `Alt+→` (also `Cmd+[` / `Cmd+]` on macOS, mouse back/forward buttons) | Back / forward in navigation history |
     | `F5` | Reload the document from disk |
     | `F11` | Slideshow (full screen) |

@@ -2,6 +2,7 @@
 
 mod app;
 mod bottom_bar;
+mod confirm_dialog;
 mod document_tab;
 mod file_watch;
 mod home;
@@ -17,8 +18,10 @@ mod recent;
 mod ribbon;
 mod shortcuts;
 mod sidebar;
+mod settings_dialog;
 mod sign_dialog;
 mod single_instance;
+mod system_actions;
 mod theme;
 mod viewport;
 
@@ -387,7 +390,7 @@ mod tests {
     fn long_tab_title_truncates_to_single_line_with_ellipsis() {
         let ctx = egui::Context::default();
         theme::configure_fonts(&ctx);
-        let _ = theme::apply_theme(&ctx, false);
+        let _ = theme::apply_theme(&ctx, false, false);
 
         let mut job = egui::text::LayoutJob::single_section(
             "Martin_Jacques_-__8203_When_China_Rules_the_World.pdf".to_string(),

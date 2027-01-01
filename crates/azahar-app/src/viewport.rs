@@ -6,15 +6,15 @@ use eframe::egui::{
 };
 use azahar_engine::{
     pdf_rect_from_norm, rotate_norm_rect, unrotate_norm_point, Document, FormFieldKind,
-    FormFieldValue, LinkTarget,
+    FormFieldValue, LinkTarget, ObjRef,
 };
 use azahar_i18n::TextKey;
 use azahar_sign::SignatureStatus;
 
 use crate::app::AzaharPdfApp;
 use crate::document_tab::{
-    AnnotationTool, CacheKey, DocTab, LayoutMode, NoteDraft, PendingAnnotation,
-    PendingAnnotationKind, TextSelection,
+    AnnotationTool, CacheKey, DocTab, DraftTarget, FitMode, LayoutMode, NoteDraft,
+    PendingAnnotation, PendingAnnotationKind, TextSelection,
 };
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::sidebar::SidebarTab;
@@ -37,6 +37,10 @@ struct ViewportActions {
     note_draft: Option<NoteDraft>,
     fit_width_avail: Option<f32>,
     fit_page_avail: Option<(f32, f32)>,
+    open_link: Option<String>,
+    delete_existing: Option<(usize, ObjRef)>,
+    snapshot: Option<(usize, [f32; 4])>,
+    export_page: Option<usize>,
 }
 
 impl Default for ViewportActions {
@@ -51,58 +55,11 @@ impl Default for ViewportActions {
             note_draft: None,
             fit_width_avail: None,
             fit_page_avail: None,
+            open_link: None,
+            delete_existing: None,
+            snapshot: None,
+            export_page: None,
         }
-    }
-}
-
-fn open_external_uri(url: &str) {
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:"))
-    {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut core::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = url
-            .chars()
-            .filter(|&c| c != '\0')
-            .chain(std::iter::once('\0'))
-            .collect::<String>()
-            .encode_utf16()
-            .collect();
-        // SAFETY: Both strings are valid NUL-terminated UTF-16 buffers outliving the call.
-        unsafe {
-            ShellExecuteW(
-                core::ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                core::ptr::null(),
-                core::ptr::null(),
-                1, // SW_SHOWNORMAL
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 
@@ -156,6 +113,11 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
             let avail_rect = ui.available_rect_before_wrap();
             let viewport_w = avail_rect.width().max(100.0);
             let viewport_h = avail_rect.height().max(100.0);
+            match tab.pending_fit.take() {
+                Some(FitMode::Width) => tab.fit_width(viewport_w),
+                Some(FitMode::Page) => tab.fit_page(viewport_w, viewport_h),
+                None => {}
+            }
 
             match tab.layout_mode {
                 LayoutMode::SinglePage => {
@@ -226,6 +188,20 @@ pub fn render_viewport(app: &mut AzaharPdfApp, root_ui: &mut egui::Ui, palette: 
     if let Some(note_draft) = actions.note_draft {
         app.annotation_note = Some(note_draft);
     }
+    if let Some(url) = actions.open_link {
+        app.request_open_link(url);
+    }
+    if let Some((page, obj)) = actions.delete_existing {
+        if let Some(idx) = app.active_tab {
+            app.delete_existing_annotation(idx, page, obj);
+        }
+    }
+    if let Some((page, area)) = actions.snapshot {
+        app.copy_area_as_image(&ctx, page, area);
+    }
+    if let Some(page) = actions.export_page {
+        app.export_page_png(&ctx, page);
+    }
     if let Some((page_idx, pdf_rect)) = actions.picked_sig_rect {
         app.sig_place_mode = false;
         app.sig_place_drag = None;
@@ -259,6 +235,12 @@ fn render_annotation_note_dialog(
     let Some(draft) = app.annotation_note.as_mut() else {
         return;
     };
+    let is_text_box = !matches!(draft.target, DraftTarget::TextNote { .. });
+    let (title_key, prompt_key) = if is_text_box {
+        (TextKey::AnnotationTextBoxTitle, TextKey::AnnotationTextBoxPrompt)
+    } else {
+        (TextKey::AnnotationNoteTitle, TextKey::AnnotationNotePrompt)
+    };
     let mut add_note = false;
     let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let ctrl_enter = ctx.input(|input| {
@@ -268,7 +250,7 @@ fn render_annotation_note_dialog(
         add_note = true;
     }
 
-    egui::Window::new(app.tr.t(TextKey::AnnotationNoteTitle))
+    egui::Window::new(app.tr.t(title_key))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -288,7 +270,7 @@ fn render_annotation_note_dialog(
         .show(ctx, |ui| {
             ui.set_min_width(340.0);
             ui.label(rich_regular(
-                app.tr.t(TextKey::AnnotationNotePrompt),
+                app.tr.t(prompt_key),
                 13.0,
                 palette.text,
             ));
@@ -328,37 +310,150 @@ fn render_annotation_note_dialog(
     } else if add_note {
         if let Some(draft) = app.annotation_note.take() {
             if let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == draft.tab_id) {
-                tab.add_annotation(PendingAnnotation {
-                    page_idx: draft.page_idx,
-                    kind: PendingAnnotationKind::TextNote {
-                        point: draft.point,
-                        contents: draft.contents.trim().to_string(),
-                    },
-                });
+                let text = draft.contents.trim().to_string();
+                match draft.target {
+                    DraftTarget::TextNote { point } => {
+                        tab.add_annotation(PendingAnnotation::new(
+                            draft.page_idx,
+                            PendingAnnotationKind::TextNote {
+                                point,
+                                contents: text,
+                            },
+                        ));
+                    }
+                    DraftTarget::FreeText { rect } => {
+                        let color = tab.annotation_color;
+                        tab.add_annotation(
+                            PendingAnnotation::new(
+                                draft.page_idx,
+                                PendingAnnotationKind::FreeText { rect, text },
+                            )
+                            .with_color(color),
+                        );
+                        tab.selected_annotation = Some(tab.annotations.len() - 1);
+                    }
+                    DraftTarget::EditFreeText { index } => {
+                        if let Some(PendingAnnotationKind::FreeText { text: old, .. }) =
+                            tab.annotations.get_mut(index).map(|a| &mut a.kind)
+                        {
+                            *old = text;
+                            tab.changes_saved = false;
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Screen pixels per PDF point for `page_idx` as currently displayed.
+fn px_per_pt(tab: &DocTab, page_rect: Rect, page_idx: usize) -> f32 {
+    // `page_size_pt` is already in displayed (rotated) orientation.
+    let (disp_w, _) = tab.page_size_pt(page_idx);
+    page_rect.width() / (disp_w.max(1.0) as f32)
+}
+
+fn norm_point_to_screen(page_rect: Rect, p: [f32; 2], extra_rot: i32) -> egui::Pos2 {
+    let r = rotate_norm_rect([p[0], p[1], p[0], p[1]], extra_rot);
+    pos2(
+        page_rect.left() + r[0] * page_rect.width(),
+        page_rect.top() + r[1] * page_rect.height(),
+    )
+}
+
+fn paint_arrow(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, stroke: Stroke, head: f32) {
+    painter.line_segment([from, to], stroke);
+    let dir = to - from;
+    let len = dir.length();
+    if len < 1.0 {
+        return;
+    }
+    let d = dir / len;
+    let n = vec2(-d.y, d.x);
+    let back = to - d * head;
+    painter.line_segment([to, back + n * head * 0.5], stroke);
+    painter.line_segment([to, back - n * head * 0.5], stroke);
+}
+
+fn paint_stamp(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    label: &str,
+    subtitle: &str,
+    scale: f32,
+) {
+    let radius = (rect.height() * 0.18).clamp(2.0, 14.0) as u8;
+    painter.rect_filled(rect, CornerRadius::same(radius), color.gamma_multiply(0.08));
+    painter.rect_stroke(
+        rect.shrink(1.0 * scale),
+        CornerRadius::same(radius),
+        Stroke::new((2.0 * scale).max(1.0), color),
+        StrokeKind::Inside,
+    );
+    let has_sub = !subtitle.is_empty();
+    let label_size = if has_sub { rect.height() * 0.40 } else { rect.height() * 0.52 };
+    let label_size = label_size.min(rect.width() / (label.chars().count().max(1) as f32 * 0.66));
+    let label_y = if has_sub { rect.top() + rect.height() * 0.40 } else { rect.center().y };
+    painter.text(
+        pos2(rect.center().x, label_y),
+        Align2::CENTER_CENTER,
+        label,
+        font_semibold(label_size.max(4.0)),
+        color,
+    );
+    if has_sub {
+        painter.text(
+            pos2(rect.center().x, rect.top() + rect.height() * 0.78),
+            Align2::CENTER_CENTER,
+            subtitle,
+            font_regular((rect.height() * 0.2).max(3.0)),
+            color,
+        );
+    }
+}
+
+fn paint_free_text(ui: &egui::Ui, rect: Rect, text: &str, color: Color32, scale: f32) {
+    let font = font_regular(((crate::app::FREE_TEXT_FONT_PT as f32) * scale).max(3.0));
+    let pad = 2.0 * scale;
+    let galley = ui.painter().layout(
+        text.to_string(),
+        font,
+        color,
+        (rect.width() - 2.0 * pad).max(1.0),
+    );
+    ui.painter()
+        .with_clip_rect(rect)
+        .galley(rect.min + vec2(pad, pad), galley, color);
+}
+
 fn paint_pending_markup_and_ink(
     tab: &DocTab,
     ui: &egui::Ui,
+    palette: &AppPalette,
     page_rect: Rect,
     page_idx: usize,
     extra_rot: i32,
 ) {
-    for annotation in tab
+    let scale = px_per_pt(tab, page_rect, page_idx);
+    for (index, annotation) in tab
         .annotations
         .iter()
-        .filter(|annotation| annotation.page_idx == page_idx)
+        .enumerate()
+        .filter(|(_, annotation)| annotation.page_idx == page_idx)
     {
+        let color = rgb(annotation.effective_color());
         match &annotation.kind {
             PendingAnnotationKind::Highlight { rects } => {
                 for &nr in rects {
                     ui.painter().rect_filled(
                         norm_rect_to_screen(page_rect, nr, extra_rot),
                         CornerRadius::same(1),
-                        Color32::from_rgba_unmultiplied(255, 218, 0, 88),
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88),
                     );
                 }
             }
@@ -367,7 +462,7 @@ fn paint_pending_markup_and_ink(
                     let rect = norm_rect_to_screen(page_rect, nr, extra_rot);
                     ui.painter().line_segment(
                         [rect.left_bottom(), rect.right_bottom()],
-                        Stroke::new(1.8, Color32::from_rgb(25, 82, 205)),
+                        Stroke::new(1.8, color),
                     );
                 }
             }
@@ -379,32 +474,124 @@ fn paint_pending_markup_and_ink(
                             pos2(rect.left(), rect.center().y),
                             pos2(rect.right(), rect.center().y),
                         ],
-                        Stroke::new(1.8, Color32::from_rgb(205, 38, 38)),
+                        Stroke::new(1.8, color),
                     );
                 }
             }
             PendingAnnotationKind::Ink { points } => {
                 let screen_points = points
                     .iter()
-                    .map(|&point| {
-                        let r =
-                            rotate_norm_rect([point[0], point[1], point[0], point[1]], extra_rot);
-                        pos2(
-                            page_rect.left() + r[0] * page_rect.width(),
-                            page_rect.top() + r[1] * page_rect.height(),
-                        )
-                    })
+                    .map(|&point| norm_point_to_screen(page_rect, point, extra_rot))
                     .collect::<Vec<_>>();
                 if screen_points.len() >= 2 {
-                    ui.painter().add(egui::Shape::line(
-                        screen_points,
-                        Stroke::new(2.2, Color32::from_rgb(25, 82, 205)),
-                    ));
+                    ui.painter()
+                        .add(egui::Shape::line(screen_points, Stroke::new(2.2, color)));
                 }
             }
             PendingAnnotationKind::TextNote { .. } => {}
+            PendingAnnotationKind::Square { rect } => {
+                ui.painter().rect_stroke(
+                    norm_rect_to_screen(page_rect, *rect, extra_rot),
+                    CornerRadius::ZERO,
+                    Stroke::new((2.0 * scale).max(1.0), color),
+                    StrokeKind::Inside,
+                );
+            }
+            PendingAnnotationKind::Arrow { start, end } => {
+                paint_arrow(
+                    ui.painter(),
+                    norm_point_to_screen(page_rect, *start, extra_rot),
+                    norm_point_to_screen(page_rect, *end, extra_rot),
+                    Stroke::new((2.0 * scale).max(1.0), color),
+                    (9.0 * scale).max(6.0),
+                );
+            }
+            PendingAnnotationKind::FreeText { rect, text } => {
+                let screen = norm_rect_to_screen(page_rect, *rect, extra_rot);
+                paint_free_text(ui, screen, text, color, scale);
+                if tab.selected_annotation != Some(index) {
+                    ui.painter().rect_stroke(
+                        screen,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, color.gamma_multiply(0.25)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            PendingAnnotationKind::Stamp {
+                rect, label, date, ..
+            } => {
+                paint_stamp(
+                    ui.painter(),
+                    norm_rect_to_screen(page_rect, *rect, extra_rot),
+                    color,
+                    label,
+                    date,
+                    scale,
+                );
+            }
+        }
+        if tab.selected_annotation == Some(index) {
+            if let Some(bounds) = annotation.bounds() {
+                let r = norm_rect_to_screen(page_rect, bounds, extra_rot).expand(4.0);
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::same(2),
+                    Stroke::new(1.5, palette.accent),
+                    StrokeKind::Outside,
+                );
+                for corner in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(corner, vec2(6.0, 6.0)),
+                        CornerRadius::same(1),
+                        palette.accent,
+                    );
+                }
+            }
         }
     }
+
+    // Live preview while dragging a shape / area tool.
+    if let Some((drag_page, start, end)) = tab.shape_drag {
+        if drag_page != page_idx {
+            return;
+        }
+        let color = tab
+            .annotation_color
+            .map(rgb)
+            .unwrap_or(Color32::from_rgb(205, 38, 38));
+        let rect = norm_rect_to_screen(page_rect, norm_rect_from_points(start, end), extra_rot);
+        let stroke = Stroke::new((2.0 * scale).max(1.0), color);
+        match tab.annotation_tool {
+            AnnotationTool::Rect => {
+                ui.painter()
+                    .rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
+            }
+            AnnotationTool::Arrow => paint_arrow(
+                ui.painter(),
+                norm_point_to_screen(page_rect, start, extra_rot),
+                norm_point_to_screen(page_rect, end, extra_rot),
+                stroke,
+                (9.0 * scale).max(6.0),
+            ),
+            AnnotationTool::Stamp(kind) => {
+                paint_stamp(ui.painter(), rect, rgb(kind.color()), "", "", scale);
+            }
+            _ => {
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, palette.accent_soft);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.5, palette.accent),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
+fn norm_rect_from_points(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
 }
 
 fn paint_text_note_badge(
@@ -525,7 +712,8 @@ fn paint_interactive_text_notes(
     page_idx: usize,
     extra_rot: i32,
 ) {
-    let interactive = tab.annotation_tool != AnnotationTool::Ink;
+    let interactive = tab.annotation_tool == AnnotationTool::None
+        || tab.annotation_tool == AnnotationTool::TextNote;
     let default_title = tr
         .map(|t| t.t(TextKey::AnnotationNoteTitle))
         .unwrap_or("Text note");
@@ -743,14 +931,11 @@ fn paint_interactive_text_notes(
         }) = tab.annotations.get_mut(idx)
         {
             *contents = new_text;
-            tab.annotations_saved = false;
+            tab.changes_saved = false;
         }
     }
     if let Some(idx) = delete_idx {
-        if idx < tab.annotations.len() {
-            tab.annotations.remove(idx);
-            tab.annotations_saved = false;
-        }
+        tab.remove_pending_annotation(idx);
     }
 }
 
@@ -886,7 +1071,7 @@ fn draw_page_card(
     }
 
     // 2. Paint pending markup/ink annotations and interactive text selection highlights
-    paint_pending_markup_and_ink(tab, ui, rect, page_idx, extra_rot);
+    paint_pending_markup_and_ink(tab, ui, palette, rect, page_idx, extra_rot);
     if let Some(ref sel) = tab.selection {
         if sel.page_idx == page_idx {
             let sel_fill = Color32::from_rgba_unmultiplied(
@@ -1136,7 +1321,7 @@ fn draw_page_card(
             if lresp.on_hover_text(tip).clicked() {
                 match &link.target {
                     LinkTarget::Page(p) => jump_to_page = Some(*p),
-                    LinkTarget::Uri(url) => open_external_uri(url),
+                    LinkTarget::Uri(url) => actions.open_link = Some(url.clone()),
                 }
             }
         }
@@ -1146,7 +1331,10 @@ fn draw_page_card(
     }
 
     // 4. Annotation tools take pointer input before text selection.
-    let mut ctx_resp: Option<egui::Response> = None;
+    // Assigned by whichever tool branch handles the pointer below.
+    #[allow(clippy::needless_late_init)]
+    let ctx_resp: Option<egui::Response>;
+    let hit_tol = 6.0 / rect.width().max(1.0);
     if tab.annotation_tool == AnnotationTool::Ink {
         let resp = ui.interact(
             rect,
@@ -1159,12 +1347,16 @@ fn draw_page_card(
         if let Some(pos) = resp.interact_pointer_pos() {
             let point = to_norm(pos);
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                tab.add_annotation(PendingAnnotation {
-                    page_idx,
-                    kind: PendingAnnotationKind::Ink {
-                        points: vec![point],
-                    },
-                });
+                let color = tab.annotation_color;
+                tab.add_annotation(
+                    PendingAnnotation::new(
+                        page_idx,
+                        PendingAnnotationKind::Ink {
+                            points: vec![point],
+                        },
+                    )
+                    .with_color(color),
+                );
             } else if resp.dragged_by(egui::PointerButton::Primary) {
                 if let Some(PendingAnnotation {
                     kind: PendingAnnotationKind::Ink { points },
@@ -1192,7 +1384,7 @@ fn draw_page_card(
                         && matches!(&annotation.kind, PendingAnnotationKind::Ink { points } if points.len() < 2)
                 });
             if let Some(index) = remove_single_point {
-                tab.annotations.remove(index);
+                tab.remove_pending_annotation(index);
             }
         }
         ctx_resp = Some(resp);
@@ -1207,91 +1399,200 @@ fn draw_page_card(
         }
         if resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
+                let point = to_norm(pos);
                 actions.note_draft = Some(NoteDraft {
                     tab_id: tab.id,
                     page_idx,
-                    point: {
-                        let point = to_norm(pos);
-                        [point[0].min(0.965), point[1].min(0.965)]
+                    target: DraftTarget::TextNote {
+                        point: [point[0].min(0.965), point[1].min(0.965)],
                     },
                     contents: String::new(),
                 });
             }
         }
         ctx_resp = Some(resp);
-    } else if !tab.hand_tool {
+    } else if tab.annotation_tool.is_drag_shape() {
         let resp = ui.interact(
             rect,
-            ui.scope_id().with(("text_sel", tab.id, page_idx)),
+            ui.scope_id().with(("shape_tool", tab.id, page_idx)),
             Sense::click_and_drag(),
         );
         if resp.hovered() || resp.dragged() {
+            let icon = if tab.annotation_tool == AnnotationTool::ZoomArea {
+                CursorIcon::ZoomIn
+            } else {
+                CursorIcon::Crosshair
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
+        let mut finished: Option<([f32; 2], [f32; 2])> = None;
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let p = to_norm(pos);
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                tab.shape_drag = Some((page_idx, p, p));
+            } else if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some((dp, start, _)) = tab.shape_drag {
+                    if dp == page_idx {
+                        tab.shape_drag = Some((page_idx, start, p));
+                    }
+                }
+            } else if resp.clicked_by(egui::PointerButton::Primary) {
+                finished = Some((p, p));
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some((dp, a, b)) = tab.shape_drag.take() {
+                if dp == page_idx {
+                    finished = Some((a, b));
+                }
+            }
+        }
+        if let Some((a, b)) = finished {
+            finish_shape_tool(
+                tab, tr, page_idx, a, b, rect, extra_rot, viewport_w, viewport_h, actions,
+            );
+        }
+        ctx_resp = Some(resp);
+    } else {
+        // Selection mode (text or hand): pending annotations can be picked, moved, edited.
+        let sense = if tab.hand_tool {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let id_salt = if tab.hand_tool { "ctx_hand" } else { "text_sel" };
+        let resp = ui.interact(rect, ui.scope_id().with((id_salt, tab.id, page_idx)), sense);
+        let hover_hit = resp
+            .hover_pos()
+            .and_then(|pos| hit_pending_annotation(tab, page_idx, to_norm(pos), hit_tol));
+        if tab.move_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if hover_hit.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        } else if !tab.hand_tool && (resp.hovered() || resp.dragged()) {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        let press_hit = resp
+            .interact_pointer_pos()
+            .and_then(|pos| hit_pending_annotation(tab, page_idx, to_norm(pos), hit_tol));
+
+        if resp.secondary_clicked() {
+            let hit = resp.interact_pointer_pos().and_then(|pos| {
+                let p = to_norm(pos);
+                if let Some(i) = hit_pending_annotation(tab, page_idx, p, hit_tol) {
+                    tab.selected_annotation = Some(i);
+                    return Some(ContextHit::Pending(i));
+                }
+                hit_existing_annotation(tab, page_idx, p)
+                    .map(|obj| ContextHit::Existing(page_idx, obj))
+            });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(ui.scope_id().with("ctx_hit"), hit));
         }
 
         if resp.double_clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let pt_norm = to_norm(pos);
-                let page_text = tab.page_text(page_idx);
-                if let Some((rects, text)) = page_text.word_at(pt_norm) {
-                    tab.selection = Some(TextSelection {
+            if let Some(i) = press_hit {
+                if matches!(
+                    tab.annotations[i].kind,
+                    PendingAnnotationKind::FreeText { .. }
+                ) {
+                    let text = match &tab.annotations[i].kind {
+                        PendingAnnotationKind::FreeText { text, .. } => text.clone(),
+                        _ => String::new(),
+                    };
+                    actions.note_draft = Some(NoteDraft {
+                        tab_id: tab.id,
                         page_idx,
-                        anchor_norm: pt_norm,
-                        rects,
-                        text,
-                        dragging: false,
+                        target: DraftTarget::EditFreeText { index: i },
+                        contents: text,
                     });
+                }
+            } else if !tab.hand_tool {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let pt_norm = to_norm(pos);
+                    let page_text = tab.page_text(page_idx);
+                    if let Some((rects, text)) = page_text.word_at(pt_norm) {
+                        tab.selection = Some(TextSelection {
+                            page_idx,
+                            anchor_norm: pt_norm,
+                            rects,
+                            text,
+                            dragging: false,
+                        });
+                    }
                 }
             }
         } else if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let pt_norm = to_norm(pos);
-                tab.selection = Some(TextSelection {
-                    page_idx,
-                    anchor_norm: pt_norm,
-                    rects: Vec::new(),
-                    text: String::new(),
-                    dragging: true,
-                });
-            }
-        } else if resp.dragged_by(egui::PointerButton::Primary) {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let pt_norm = to_norm(pos);
-                let anchor = tab
-                    .selection
-                    .as_ref()
-                    .filter(|s| s.page_idx == page_idx && s.dragging)
-                    .map(|s| s.anchor_norm)
-                    .unwrap_or(pt_norm);
-                let page_text = tab.page_text(page_idx);
-                if let Some((rects, text)) = page_text.selection_between(anchor, pt_norm) {
+                if let Some(i) = press_hit {
+                    tab.selected_annotation = Some(i);
+                    tab.move_drag = Some(pt_norm);
+                    tab.selection = None;
+                } else {
+                    tab.selected_annotation = None;
                     tab.selection = Some(TextSelection {
                         page_idx,
-                        anchor_norm: anchor,
-                        rects,
-                        text,
+                        anchor_norm: pt_norm,
+                        rects: Vec::new(),
+                        text: String::new(),
                         dragging: true,
                     });
                 }
             }
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let pt_norm = to_norm(pos);
+                if let (Some(last), Some(sel)) = (tab.move_drag, tab.selected_annotation) {
+                    if let Some(annotation) = tab.annotations.get_mut(sel) {
+                        annotation.translate(pt_norm[0] - last[0], pt_norm[1] - last[1]);
+                    }
+                    tab.move_drag = Some(pt_norm);
+                    tab.changes_saved = false;
+                } else {
+                    let anchor = tab
+                        .selection
+                        .as_ref()
+                        .filter(|s| s.page_idx == page_idx && s.dragging)
+                        .map(|s| s.anchor_norm)
+                        .unwrap_or(pt_norm);
+                    let page_text = tab.page_text(page_idx);
+                    if let Some((rects, text)) = page_text.selection_between(anchor, pt_norm) {
+                        tab.selection = Some(TextSelection {
+                            page_idx,
+                            anchor_norm: anchor,
+                            rects,
+                            text,
+                            dragging: true,
+                        });
+                    }
+                }
+            }
         } else if resp.drag_stopped() {
-            if let Some(ref mut sel) = tab.selection {
-                sel.dragging = false;
-                if sel.text.is_empty() {
-                    tab.selection = None;
+            if tab.move_drag.take().is_none() {
+                if let Some(ref mut sel) = tab.selection {
+                    sel.dragging = false;
+                    if sel.text.is_empty() {
+                        tab.selection = None;
+                    }
                 }
             }
         } else if resp.clicked_by(egui::PointerButton::Primary) {
             tab.selection = None;
+            tab.selected_annotation = press_hit;
         }
         ctx_resp = Some(resp);
-    } else if tr.is_some() {
-        let resp = ui.interact(
-            rect,
-            ui.scope_id().with(("ctx_hand", tab.id, page_idx)),
-            Sense::click(),
+    }
+
+    if let (Some(resp), Some(tr)) = (&ctx_resp, tr) {
+        let label = tr.t_fmt(
+            TextKey::PageAccessibleLabel,
+            &[
+                ("page", &(page_idx + 1).to_string()),
+                ("total", &tab.page_count.to_string()),
+            ],
         );
-        ctx_resp = Some(resp);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Document, true, label.clone()));
     }
 
     let forms_interactive = tab.annotation_tool == AnnotationTool::None && !tab.hand_tool;
@@ -1308,7 +1609,22 @@ fn draw_page_card(
 
     // 5. Right-click context menu on page
     if let (Some(resp), Some(tr)) = (ctx_resp, tr) {
+        let hit_id = ui.scope_id().with("ctx_hit");
         resp.context_menu(|ui| {
+            let hit: Option<ContextHit> = ui.ctx().data(|d| d.get_temp(hit_id)).flatten();
+            if let Some(hit) = hit {
+                let label = tr.t(TextKey::AnnotationDelete);
+                if ui.button(label).clicked() {
+                    match hit {
+                        ContextHit::Pending(i) => tab.remove_pending_annotation(i),
+                        ContextHit::Existing(page, obj) => {
+                            actions.delete_existing = Some((page, obj));
+                        }
+                    }
+                    ui.close();
+                }
+                ui.separator();
+            }
             let has_sel = tab.selected_text().is_some();
             if ui
                 .add_enabled(has_sel, egui::Button::new(tr.t(TextKey::CtxCopy)))
@@ -1348,11 +1664,179 @@ fn draw_page_card(
                 ui.close();
             }
             ui.separator();
+            if ui.button(tr.t(TextKey::CtxCopyPageImage)).clicked() {
+                actions.snapshot = Some((page_idx, [0.0, 0.0, 1.0, 1.0]));
+                ui.close();
+            }
+            if ui.button(tr.t(TextKey::CtxExportPagePng)).clicked() {
+                actions.export_page = Some(page_idx);
+                ui.close();
+            }
             if ui.button(tr.t(TextKey::CtxPrint)).clicked() {
                 actions.print_doc = true;
                 ui.close();
             }
         });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ContextHit {
+    Pending(usize),
+    Existing(usize, ObjRef),
+}
+
+/// Topmost pending annotation (except sticky notes, which have their own badge) under `p`.
+fn hit_pending_annotation(tab: &DocTab, page_idx: usize, p: [f32; 2], tol: f32) -> Option<usize> {
+    tab.annotations
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, a)| {
+            a.page_idx == page_idx && !matches!(a.kind, PendingAnnotationKind::TextNote { .. })
+        })
+        .find(|(_, a)| {
+            a.bounds().is_some_and(|b| {
+                p[0] >= b[0] - tol && p[0] <= b[2] + tol && p[1] >= b[1] - tol && p[1] <= b[3] + tol
+            })
+        })
+        .map(|(i, _)| i)
+}
+
+/// Smallest removable annotation stored in the file under `p`.
+fn hit_existing_annotation(tab: &mut DocTab, page_idx: usize, p: [f32; 2]) -> Option<ObjRef> {
+    tab.existing_annotations()
+        .iter()
+        .filter(|a| a.page_index == page_idx)
+        .filter_map(|a| Some((a.obj_ref?, a.rect?)))
+        .filter(|(_, r)| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])
+        .min_by(|(_, a), (_, b)| {
+            let area = |r: &[f32; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+            area(a).total_cmp(&area(b))
+        })
+        .map(|(obj, _)| obj)
+}
+
+/// Complete a drag (or click, when `a == b`) of a rectangle-based tool.
+#[allow(clippy::too_many_arguments)]
+fn finish_shape_tool(
+    tab: &mut DocTab,
+    tr: Option<&azahar_i18n::Translator>,
+    page_idx: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    page_rect: Rect,
+    extra_rot: i32,
+    viewport_w: f32,
+    viewport_h: f32,
+    actions: &mut ViewportActions,
+) {
+    let (base_w, base_h) = tab
+        .page_sizes_pt
+        .get(page_idx)
+        .copied()
+        .unwrap_or((612.0, 792.0));
+    let (base_w, base_h) = (base_w.max(1.0) as f32, base_h.max(1.0) as f32);
+    let nr = norm_rect_from_points(a, b);
+    let w_pt = (nr[2] - nr[0]) * base_w;
+    let h_pt = (nr[3] - nr[1]) * base_h;
+    let tiny = w_pt < 6.0 && h_pt < 6.0;
+    // Box of `w`×`h` points with its top-left corner at `a`, kept on the page.
+    let box_at = |w: f32, h: f32, centered: bool| -> [f32; 4] {
+        let dw = (w / base_w).min(1.0);
+        let dh = (h / base_h).min(1.0);
+        let (x, y) = if centered {
+            (a[0] - dw / 2.0, a[1] - dh / 2.0)
+        } else {
+            (a[0], a[1])
+        };
+        let x = x.clamp(0.0, 1.0 - dw);
+        let y = y.clamp(0.0, 1.0 - dh);
+        [x, y, x + dw, y + dh]
+    };
+    let color = tab.annotation_color;
+    match tab.annotation_tool {
+        AnnotationTool::Rect => {
+            if w_pt >= 4.0 && h_pt >= 4.0 {
+                tab.add_annotation(
+                    PendingAnnotation::new(page_idx, PendingAnnotationKind::Square { rect: nr })
+                        .with_color(color),
+                );
+            }
+        }
+        AnnotationTool::Arrow => {
+            if w_pt.hypot(h_pt) >= 8.0 {
+                tab.add_annotation(
+                    PendingAnnotation::new(
+                        page_idx,
+                        PendingAnnotationKind::Arrow { start: a, end: b },
+                    )
+                    .with_color(color),
+                );
+            }
+        }
+        AnnotationTool::FreeText => {
+            let rect = if tiny || w_pt < 24.0 || h_pt < 14.0 {
+                box_at(180.0, 36.0, false)
+            } else {
+                nr
+            };
+            actions.note_draft = Some(NoteDraft {
+                tab_id: tab.id,
+                page_idx,
+                target: DraftTarget::FreeText { rect },
+                contents: String::new(),
+            });
+            tab.annotation_tool = AnnotationTool::None;
+        }
+        AnnotationTool::Stamp(kind) => {
+            let rect = if tiny || w_pt < 30.0 || h_pt < 14.0 {
+                box_at(150.0, 46.0, true)
+            } else {
+                nr
+            };
+            let label = tr
+                .map(|t| t.t(kind.text_key()).to_uppercase())
+                .unwrap_or_else(|| kind.pdf_name().to_uppercase());
+            let date = chrono::Local::now().format("%d/%m/%Y").to_string();
+            tab.add_annotation(PendingAnnotation::new(
+                page_idx,
+                PendingAnnotationKind::Stamp {
+                    rect,
+                    stamp: kind,
+                    label,
+                    date,
+                },
+            ));
+            tab.selected_annotation = Some(tab.annotations.len() - 1);
+            tab.annotation_tool = AnnotationTool::None;
+        }
+        AnnotationTool::Snapshot => {
+            let area = if tiny {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                rotate_norm_rect(nr, extra_rot)
+            };
+            actions.snapshot = Some((page_idx, area));
+            tab.annotation_tool = AnnotationTool::None;
+        }
+        AnnotationTool::ZoomArea => {
+            let shown = rotate_norm_rect(nr, extra_rot);
+            let sw = (shown[2] - shown[0]) * page_rect.width();
+            let sh = (shown[3] - shown[1]) * page_rect.height();
+            let factor = if sw < 8.0 || sh < 8.0 {
+                1.25
+            } else {
+                (0.95 * viewport_w / sw).min(0.95 * viewport_h / sh)
+            };
+            let new_zoom = ((tab.zoom_pct as f32 * factor).round() as u32).clamp(25, 400);
+            tab.set_zoom(new_zoom);
+            tab.pending_scroll_to_point = Some((
+                page_idx,
+                [(shown[0] + shown[2]) / 2.0, (shown[1] + shown[3]) / 2.0],
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -2439,12 +2923,36 @@ fn render_single_or_two_page(
     }
 
     let restore = tab.restore_scroll.take();
-    let scroll_override = if tab.pending_scroll_to_page.take().is_some() {
+    let mut scroll_override = if tab.pending_scroll_to_page.take().is_some() {
         tab.scroll_offset_y = 0.0;
         Some(vec2(tab.scroll_offset_x, 0.0))
     } else {
         restore.map(|(x, y)| vec2(x, y))
     };
+    if let Some((target_page, point)) = tab.pending_scroll_to_point.take() {
+        if let Some(i) = pages.iter().position(|&p| p == target_page) {
+            let content_w = viewport_w.max(total_w + 48.0);
+            let x0 = content_w * 0.5 - total_w * 0.5
+                + sizes[..i].iter().map(|s| s.0 + PAGE_GAP_X).sum::<f32>();
+            let (pw, ph) = sizes[i];
+            let y0 = if max_h + CANVAS_PAD_Y * 2.0 <= viewport_h {
+                (viewport_h - ph) * 0.5
+            } else {
+                CANVAS_PAD_Y + (max_h - ph) * 0.5
+            };
+            let off = vec2(
+                (x0 + point[0] * pw - viewport_w * 0.5).max(0.0),
+                (y0 + point[1] * ph - viewport_h * 0.5).max(0.0),
+            );
+            scroll_override = Some(off);
+        }
+    }
+    if scroll_override.is_none() {
+        let dy = keyboard_scroll_delta(ui.ctx());
+        if dy != 0.0 {
+            scroll_override = Some(vec2(tab.scroll_offset_x, (tab.scroll_offset_y + dy).max(0.0)));
+        }
+    }
 
     let mut scroll = egui::ScrollArea::both()
         .id_salt(("single_scroll", tab.id, two_page))
@@ -2568,6 +3076,35 @@ fn render_continuous(
         }
     }
 
+    if let Some((target_page, point)) = tab.pending_scroll_to_point.take() {
+        let row_idx = if two_page { target_page / 2 } else { target_page };
+        if let Some(r) = rows.get(row_idx) {
+            if let Some(i) = r.pages.iter().position(|&p| p == target_page) {
+                let x0 = content_w * 0.5 - r.total_w * 0.5
+                    + r.sizes[..i].iter().map(|s| s.0 + PAGE_GAP_X).sum::<f32>();
+                let (pw, ph) = r.sizes[i];
+                let y0 = r.y_top + (r.height - ph) * 0.5;
+                let off = vec2(
+                    (x0 + point[0] * pw - viewport_w * 0.5).max(0.0),
+                    (y0 + point[1] * ph - viewport_h * 0.5).max(0.0),
+                );
+                tab.scroll_offset_x = off.x;
+                tab.scroll_offset_y = off.y;
+                forced_offset = Some(off);
+            }
+        }
+    }
+    if forced_offset.is_none() {
+        let dy = keyboard_scroll_delta(ctx);
+        if dy != 0.0 {
+            let max_scroll = (total_h - viewport_h).max(0.0);
+            forced_offset = Some(vec2(
+                tab.scroll_offset_x,
+                (tab.scroll_offset_y + dy).clamp(0.0, max_scroll),
+            ));
+        }
+    }
+
     // Handle Auto-Scroll
     if tab.auto_scroll {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
@@ -2653,6 +3190,26 @@ fn render_continuous(
         tab.scroll_offset_x = off.x;
         tab.scroll_offset_y = off.y;
     }
+}
+
+/// Arrow-key scrolling of the page canvas (when no text field has focus).
+fn keyboard_scroll_delta(ctx: &egui::Context) -> f32 {
+    if ctx.egui_wants_keyboard_input() {
+        return 0.0;
+    }
+    ctx.input(|i| {
+        if i.modifiers.any() {
+            return 0.0;
+        }
+        let mut dy = 0.0;
+        if i.key_pressed(egui::Key::ArrowDown) {
+            dy += 60.0;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            dy -= 60.0;
+        }
+        dy
+    })
 }
 
 fn render_slideshow_page(
